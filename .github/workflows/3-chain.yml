@@ -77,18 +77,18 @@ jobs:
           echo "✅ No duplicate Chain 3 or X runs found — proceeding."
 
       # ============================================================
-      # Cancel the old 40-minute restarter watchdog
+      # Cancel old Restarter run
       # ============================================================
-      - name: Cancel old 40-minute restarter run
+      - name: Cancel old Restarter
         if: always()
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PAT_TOKEN: ${{ secrets.PAT_TOKEN }}
-          WORKFLOW_RESTARTER_FILE: ${{ vars.WORKFLOW_RESTARTER_FILE || 'chain_3_restarter.yml' }}
+          WORKFLOW_RESTARTER_FILE: ${{ vars.WORKFLOW_RESTARTER_FILE || 'restarter.yml' }}
         run: |
           set +e
           REPO="${{ github.repository }}"
-          echo "🔍 Looking for active 40-minute restarter runs to cancel..."
+          echo "🔍 Looking for active Restarter runs to cancel..."
           RESP=$(curl -s -m 10 -w "\nHTTP_STATUS:%{http_code}" \
             -H "Authorization: Bearer $GH_TOKEN" \
             -H "Accept: application/vnd.github+json" \
@@ -107,10 +107,10 @@ jobs:
 
           ALL_IDS="$IDS $QIDS"
           if [ -z "$(echo $ALL_IDS | xargs)" ]; then
-            echo "✅ No old restarter runs found (or workflow file not found — check WORKFLOW_RESTARTER_FILE name!)."
+            echo "✅ No old Restarter runs found (or workflow file not found — check WORKFLOW_RESTARTER_FILE name!)."
           else
             for id in $ALL_IDS; do
-              echo "Cancelling old restarter run $id..."
+              echo "Cancelling old Restarter run $id..."
               curl -s -m 10 -o /dev/null -w "Cancel HTTP status: %{http_code}\n" -X POST \
                 -H "Authorization: Bearer $PAT_TOKEN" \
                 -H "Accept: application/vnd.github+json" \
@@ -256,25 +256,25 @@ jobs:
           echo "⏭️ run_x=false → X was NOT triggered this cycle."
 
       # ============================================================
-      # REPLACED "Restart Chain 1" — now triggers the 40-minute restarter instead
+      # Trigger Restarter (replaces old "Restart Chain 1" step)
       # ============================================================
-      - name: Trigger new 40-minute restarter
+      - name: Trigger Restarter
         if: always()
         env:
           PAT: ${{ secrets.PAT_TOKEN }}
         run: |
-          echo "🕐 Starting a fresh 40-minute restarter watchdog..."
+          echo "🕐 Triggering Restarter..."
           HTTP_CODE=$(curl -s -o response.json -w "%{http_code}" -m 10 -X POST \
             -H "Authorization: Bearer $PAT" \
             -H "Accept: application/vnd.github+json" \
             https://api.github.com/repos/${{ github.repository }}/dispatches \
-            -d '{"event_type":"start_restarter"}')
+            -d '{"event_type":"run_restarter"}')
           echo "HTTP status: $HTTP_CODE"
           echo "Response body (if any):"
           cat response.json 2>/dev/null || echo "(empty — 204 expected on success)"
           if [ "$HTTP_CODE" != "204" ]; then
-            echo "❌ Dispatch FAILED! Expected 204, got $HTTP_CODE"
+            echo "❌ Restarter dispatch FAILED! Expected 204, got $HTTP_CODE"
             echo "Possible causes: workflow file not on default branch, wrong event_type, or PAT missing 'actions:write' / 'repo' scope."
             exit 1
           fi
-          echo "✅ Restarter dispatched successfully (204 confirmed)."
+          echo "✅ Restarter triggered successfully (204 confirmed)."
