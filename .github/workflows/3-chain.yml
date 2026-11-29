@@ -1,126 +1,54 @@
 name: 3 — Chain End
+
 on:
   repository_dispatch:
     types: [run_3]
+
 concurrency:
-  group: chain-3          # Only one run active at a time
-  cancel-in-progress: false  # Queue, never cancel queued jobs
+  group: chain-3
+  cancel-in-progress: false
+
 jobs:
   run:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      # ============================================================
-      # Self-cancel if another Chain 3 or X run is already active
-      # ============================================================
-      - name: Check for duplicate Chain 3 or X runs
-        id: dup_check
+      # =========================================================================
+      # STEP 1: CHECK IF ANOTHER CHAIN 3 OR WORKFLOW X IS RUNNING -> CANCEL SELF
+      # =========================================================================
+      - name: Check if another Chain 3 or Workflow X is active
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PAT_TOKEN: ${{ secrets.PAT_TOKEN }}
-          WORKFLOW_X_FILE: ${{ vars.WORKFLOW_X_FILE || 'x.yml' }}
+          GH_TOKEN: ${{ secrets.PAT_TOKEN || secrets.GITHUB_TOKEN }}
         run: |
-          set +e
-          REPO="${{ github.repository }}"
-          CUR_RUN_ID=${{ github.run_id }}
+          echo "🔍 Checking for active runs of Chain 3 or Workflow X..."
 
-          echo "🔍 Resolving own workflow id..."
-          OWN_WORKFLOW_ID=$(curl -s -m 10 \
-            -H "Authorization: Bearer $GH_TOKEN" \
-            -H "Accept: application/vnd.github+json" \
-            "https://api.github.com/repos/$REPO/actions/runs/$CUR_RUN_ID" \
-            | jq -r '.workflow_id // empty')
+          # 1. Check for another Chain 3 run currently queued or in-progress
+          OTHER_3_RUNS=$(gh run list --workflow="${{ github.workflow }}" --json databaseId,status \
+            -q '.[] | select((.status == "in_progress" or .status == "queued") and .databaseId != '${{ github.run_id }}') | .databaseId')
 
-          CHAIN3_ACTIVE="false"
-          CHAIN3_QUEUED="false"
-          if [ -n "$OWN_WORKFLOW_ID" ]; then
-            CHAIN3_ACTIVE=$(curl -s -m 10 \
-              -H "Authorization: Bearer $GH_TOKEN" \
-              -H "Accept: application/vnd.github+json" \
-              "https://api.github.com/repos/$REPO/actions/workflows/$OWN_WORKFLOW_ID/runs?status=in_progress&per_page=20" \
-              | jq --argjson cur "$CUR_RUN_ID" '[.workflow_runs[] | select(.id != $cur)] | length > 0')
-            CHAIN3_QUEUED=$(curl -s -m 10 \
-              -H "Authorization: Bearer $GH_TOKEN" \
-              -H "Accept: application/vnd.github+json" \
-              "https://api.github.com/repos/$REPO/actions/workflows/$OWN_WORKFLOW_ID/runs?status=queued&per_page=20" \
-              | jq --argjson cur "$CUR_RUN_ID" '[.workflow_runs[] | select(.id != $cur)] | length > 0')
-          fi
+          # 2. Check for active Workflow X runs (checks workflow name 'X' or file 'x.yml')
+          X_RUNS=$(gh run list --workflow="X" --json databaseId,status \
+            -q '.[] | select(.status == "in_progress" or .status == "queued") | .databaseId' 2>/dev/null || true)
 
-          echo "🔍 Checking for active X runs (file: $WORKFLOW_X_FILE)..."
-          X_ACTIVE=$(curl -s -m 10 \
-            -H "Authorization: Bearer $GH_TOKEN" \
-            -H "Accept: application/vnd.github+json" \
-            "https://api.github.com/repos/$REPO/actions/workflows/$WORKFLOW_X_FILE/runs?status=in_progress&per_page=20" \
-            | jq '[.workflow_runs[]] | length > 0' 2>/dev/null)
-          X_QUEUED=$(curl -s -m 10 \
-            -H "Authorization: Bearer $GH_TOKEN" \
-            -H "Accept: application/vnd.github+json" \
-            "https://api.github.com/repos/$REPO/actions/workflows/$WORKFLOW_X_FILE/runs?status=queued&per_page=20" \
-            | jq '[.workflow_runs[]] | length > 0' 2>/dev/null)
+          # If either is running, abort and self-cancel immediately
+          if [ -n "$OTHER_3_RUNS" ] || [ -n "$X_RUNS" ]; then
+            echo "=========================================================="
+            echo "🛑 CONFLICT DETECTED: CANCELLING THIS RUN IMMEDIATELY"
+            [ -n "$OTHER_3_RUNS" ] && echo " - Another Chain 3 is active (Run ID: $OTHER_3_RUNS)"
+            [ -n "$X_RUNS" ]       && echo " - Workflow X is active (Run ID: $X_RUNS)"
+            echo "=========================================================="
 
-          [ -z "$X_ACTIVE" ] && X_ACTIVE="false"
-          [ -z "$X_QUEUED" ] && X_QUEUED="false"
-
-          echo "Chain3 other in_progress=$CHAIN3_ACTIVE queued=$CHAIN3_QUEUED"
-          echo "X in_progress=$X_ACTIVE queued=$X_QUEUED"
-
-          if [ "$CHAIN3_ACTIVE" = "true" ] || [ "$CHAIN3_QUEUED" = "true" ] || [ "$X_ACTIVE" = "true" ] || [ "$X_QUEUED" = "true" ]; then
-            echo "🛑 Another Chain 3 or X run is already active. Cancelling this run immediately..."
-            curl -s -m 10 -X POST \
-              -H "Authorization: Bearer $PAT_TOKEN" \
-              -H "Accept: application/vnd.github+json" \
-              "https://api.github.com/repos/$REPO/actions/runs/$CUR_RUN_ID/cancel"
-            sleep 30
+            # Self-cancel via GitHub CLI
+            gh run cancel "${{ github.run_id }}"
+            sleep 5
             exit 1
           fi
 
-          echo "✅ No duplicate Chain 3 or X runs found — proceeding."
-
-      # ============================================================
-      # Cancel old Restarter run
-      # ============================================================
-      - name: Cancel old Restarter
-        if: always()
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PAT_TOKEN: ${{ secrets.PAT_TOKEN }}
-          WORKFLOW_RESTARTER_FILE: ${{ vars.WORKFLOW_RESTARTER_FILE || 'restarter.yml' }}
-        run: |
-          set +e
-          REPO="${{ github.repository }}"
-          echo "🔍 Looking for active Restarter runs to cancel..."
-          RESP=$(curl -s -m 10 -w "\nHTTP_STATUS:%{http_code}" \
-            -H "Authorization: Bearer $GH_TOKEN" \
-            -H "Accept: application/vnd.github+json" \
-            "https://api.github.com/repos/$REPO/actions/workflows/$WORKFLOW_RESTARTER_FILE/runs?status=in_progress&per_page=20")
-          echo "List (in_progress) response: $RESP"
-
-          IDS=$(echo "$RESP" | sed '$d' | jq -r '.workflow_runs[].id' 2>/dev/null)
-
-          RESP2=$(curl -s -m 10 -w "\nHTTP_STATUS:%{http_code}" \
-            -H "Authorization: Bearer $GH_TOKEN" \
-            -H "Accept: application/vnd.github+json" \
-            "https://api.github.com/repos/$REPO/actions/workflows/$WORKFLOW_RESTARTER_FILE/runs?status=queued&per_page=20")
-          echo "List (queued) response: $RESP2"
-
-          QIDS=$(echo "$RESP2" | sed '$d' | jq -r '.workflow_runs[].id' 2>/dev/null)
-
-          ALL_IDS="$IDS $QIDS"
-          if [ -z "$(echo $ALL_IDS | xargs)" ]; then
-            echo "✅ No old Restarter runs found (or workflow file not found — check WORKFLOW_RESTARTER_FILE name!)."
-          else
-            for id in $ALL_IDS; do
-              echo "Cancelling old Restarter run $id..."
-              curl -s -m 10 -o /dev/null -w "Cancel HTTP status: %{http_code}\n" -X POST \
-                -H "Authorization: Bearer $PAT_TOKEN" \
-                -H "Accept: application/vnd.github+json" \
-                "https://api.github.com/repos/$REPO/actions/runs/$id/cancel"
-            done
-          fi
+          echo "✅ No conflicts found. Safe to proceed."
 
       - name: Log trigger source
         run: |
-          echo "Triggered by: ${{ github.event.client_payload.source || 'chain_2' }}"
+          echo "Triggered by: ${{ github.event.client_payload.source || 'chain_1' }}"
 
       - name: Check 5-minute gap
         id: check_gap
@@ -129,7 +57,6 @@ jobs:
           PAT_TOKEN: ${{ secrets.PAT_TOKEN }}
         run: |
           set -e
-          # 1. Resolve numeric workflow ID
           WORKFLOW_ID=$(curl -s -m 10 \
             -H "Authorization: Bearer $GH_TOKEN" \
             -H "Accept: application/vnd.github+json" \
@@ -139,7 +66,7 @@ jobs:
             echo "⚠️ Could not resolve workflow ID. Proceeding safely."
             exit 0
           fi
-          # 2. Find creation timestamp of the previous run
+
           LAST_CREATED=$(curl -s -m 10 \
             -H "Authorization: Bearer $GH_TOKEN" \
             -H "Accept: application/vnd.github+json" \
@@ -153,7 +80,7 @@ jobs:
           LAST_TS=$(date -d "$LAST_CREATED" +%s)
           NOW_TS=$(date +%s)
           DIFF=$(( NOW_TS - LAST_TS ))
-          MIN_GAP=300   # 5 minutes in seconds
+          MIN_GAP=300
           if [ "$DIFF" -lt "$MIN_GAP" ]; then
             echo "⚠️ Rate limit hit: Previous run was ${DIFF}s ago (< 300s)."
             echo "Waiting 120s before cancelling run..."
@@ -163,7 +90,6 @@ jobs:
               -H "Authorization: Bearer $PAT_TOKEN" \
               -H "Accept: application/vnd.github+json" \
               "https://api.github.com/repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/cancel"
-            # Sleep to allow GitHub runner to catch the cancel signal cleanly
             sleep 30
             exit 1
           fi
@@ -183,7 +109,7 @@ jobs:
           echo " HEDGE GATE — decision log"
           echo "=============================================="
           echo "Q1: Is HEDGE_ENABLED true? (value = '$HEDGE_NORM')"
-          # ---------- CASE A: Hedge OFF ----------
+          
           if [ "$HEDGE_NORM" != "true" ] && [ "$HEDGE_NORM" != "on" ]; then
             echo "A1: NO → Hedge is OFF"
             echo "A2: Win-rate check SKIPPED"
@@ -195,7 +121,7 @@ jobs:
             echo "- Result: **X runs ✅**" >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
-          # ---------- CASE B: Hedge ON ----------
+
           echo "A1: YES → Hedge is ON"
           echo "A2: Checking win-rate (needs >= 60%)..."
           set +e
@@ -255,26 +181,14 @@ jobs:
         run: |
           echo "⏭️ run_x=false → X was NOT triggered this cycle."
 
-      # ============================================================
-      # Trigger Restarter (replaces old "Restart Chain 1" step)
-      # ============================================================
-      - name: Trigger Restarter
-        if: always()
+      - name: Restart Chain 1
         env:
           PAT: ${{ secrets.PAT_TOKEN }}
         run: |
-          echo "🕐 Triggering Restarter..."
-          HTTP_CODE=$(curl -s -o response.json -w "%{http_code}" -m 10 -X POST \
+          echo "🔁 Looping back to Chain 1..."
+          curl -s -m 10 -X POST \
             -H "Authorization: Bearer $PAT" \
             -H "Accept: application/vnd.github+json" \
             https://api.github.com/repos/${{ github.repository }}/dispatches \
-            -d '{"event_type":"run_restarter"}')
-          echo "HTTP status: $HTTP_CODE"
-          echo "Response body (if any):"
-          cat response.json 2>/dev/null || echo "(empty — 204 expected on success)"
-          if [ "$HTTP_CODE" != "204" ]; then
-            echo "❌ Restarter dispatch FAILED! Expected 204, got $HTTP_CODE"
-            echo "Possible causes: workflow file not on default branch, wrong event_type, or PAT missing 'actions:write' / 'repo' scope."
-            exit 1
-          fi
-          echo "✅ Restarter triggered successfully (204 confirmed)."
+            -d '{"event_type":"run_1","client_payload":{"source":"chain_3_loop"}}'
+          echo "✅ Chain 1 triggered."
