@@ -1,4 +1,4 @@
-name: 4 — Chain 3 Restarter (40 min watchdog)
+name:  Restarter (40 min watchdog)
 on:
   repository_dispatch:
     types: [start_restarter]
@@ -10,6 +10,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
+      - name: Log start
+        run: |
+          echo "🕐 Restarter started at $(date -u)."
+          echo "Will sleep 40 minutes, then trigger Chain 3."
+
       - name: Wait 40 minutes
         run: sleep 2400
 
@@ -18,9 +23,15 @@ jobs:
           PAT: ${{ secrets.PAT_TOKEN }}
         run: |
           echo "⏰ 40 minutes elapsed — triggering Chain 3..."
-          curl -s -m 10 -X POST \
+          HTTP_CODE=$(curl -s -o response.json -w "%{http_code}" -m 10 -X POST \
             -H "Authorization: Bearer $PAT" \
             -H "Accept: application/vnd.github+json" \
             https://api.github.com/repos/${{ github.repository }}/dispatches \
-            -d '{"event_type":"run_3","client_payload":{"source":"restarter_40min"}}'
+            -d '{"event_type":"run_3","client_payload":{"source":"restarter_40min"}}')
+          echo "HTTP status: $HTTP_CODE"
+          cat response.json 2>/dev/null || true
+          if [ "$HTTP_CODE" != "204" ]; then
+            echo "❌ Failed to trigger Chain 3! HTTP $HTTP_CODE"
+            exit 1
+          fi
           echo "✅ Chain 3 triggered by restarter."
