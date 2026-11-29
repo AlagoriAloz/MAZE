@@ -11,7 +11,7 @@ jobs:
     timeout-minutes: 10
     steps:
       # ============================================================
-      # NEW: Self-cancel if another Chain 3 or X run is already active
+      # Self-cancel if another Chain 3 or X run is already active
       # ============================================================
       - name: Check for duplicate Chain 3 or X runs
         id: dup_check
@@ -77,9 +77,10 @@ jobs:
           echo "✅ No duplicate Chain 3 or X runs found — proceeding."
 
       # ============================================================
-      # NEW: Cancel the old 40-minute restarter watchdog
+      # Cancel the old 40-minute restarter watchdog
       # ============================================================
       - name: Cancel old 40-minute restarter run
+        if: always()
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PAT_TOKEN: ${{ secrets.PAT_TOKEN }}
@@ -88,24 +89,29 @@ jobs:
           set +e
           REPO="${{ github.repository }}"
           echo "🔍 Looking for active 40-minute restarter runs to cancel..."
-          IDS=$(curl -s -m 10 \
+          RESP=$(curl -s -m 10 -w "\nHTTP_STATUS:%{http_code}" \
             -H "Authorization: Bearer $GH_TOKEN" \
             -H "Accept: application/vnd.github+json" \
-            "https://api.github.com/repos/$REPO/actions/workflows/$WORKFLOW_RESTARTER_FILE/runs?status=in_progress&per_page=20" \
-            | jq -r '.workflow_runs[].id' 2>/dev/null)
-          QIDS=$(curl -s -m 10 \
+            "https://api.github.com/repos/$REPO/actions/workflows/$WORKFLOW_RESTARTER_FILE/runs?status=in_progress&per_page=20")
+          echo "List (in_progress) response: $RESP"
+
+          IDS=$(echo "$RESP" | sed '$d' | jq -r '.workflow_runs[].id' 2>/dev/null)
+
+          RESP2=$(curl -s -m 10 -w "\nHTTP_STATUS:%{http_code}" \
             -H "Authorization: Bearer $GH_TOKEN" \
             -H "Accept: application/vnd.github+json" \
-            "https://api.github.com/repos/$REPO/actions/workflows/$WORKFLOW_RESTARTER_FILE/runs?status=queued&per_page=20" \
-            | jq -r '.workflow_runs[].id' 2>/dev/null)
+            "https://api.github.com/repos/$REPO/actions/workflows/$WORKFLOW_RESTARTER_FILE/runs?status=queued&per_page=20")
+          echo "List (queued) response: $RESP2"
+
+          QIDS=$(echo "$RESP2" | sed '$d' | jq -r '.workflow_runs[].id' 2>/dev/null)
 
           ALL_IDS="$IDS $QIDS"
           if [ -z "$(echo $ALL_IDS | xargs)" ]; then
-            echo "✅ No old restarter runs found."
+            echo "✅ No old restarter runs found (or workflow file not found — check WORKFLOW_RESTARTER_FILE name!)."
           else
             for id in $ALL_IDS; do
               echo "Cancelling old restarter run $id..."
-              curl -s -m 10 -X POST \
+              curl -s -m 10 -o /dev/null -w "Cancel HTTP status: %{http_code}\n" -X POST \
                 -H "Authorization: Bearer $PAT_TOKEN" \
                 -H "Accept: application/vnd.github+json" \
                 "https://api.github.com/repos/$REPO/actions/runs/$id/cancel"
@@ -115,6 +121,7 @@ jobs:
       - name: Log trigger source
         run: |
           echo "Triggered by: ${{ github.event.client_payload.source || 'chain_2' }}"
+
       - name: Check 5-minute gap
         id: check_gap
         env:
@@ -161,8 +168,10 @@ jobs:
             exit 1
           fi
           echo "✅ Previous run was ${DIFF}s ago — 5-minute gap satisfied."
+
       - name: Sleep 1 minute
         run: sleep 60
+
       - name: Check hedge win-rate (Worker 1) — gate X
         id: winrate
         env:
@@ -227,6 +236,7 @@ jobs:
           echo "- Win-rate (last5): **${RATE:-n/a}%** (total trades: $TOTAL)" >> "$GITHUB_STEP_SUMMARY"
           echo "- Result: **$RESULT**" >> "$GITHUB_STEP_SUMMARY"
           exit 0
+
       - name: Trigger X
         if: steps.winrate.outputs.run_x == 'true'
         env:
@@ -239,10 +249,12 @@ jobs:
             https://api.github.com/repos/${{ github.repository }}/dispatches \
             -d '{"event_type":"run_X"}'
           echo "✅ run_X dispatched."
+
       - name: X skipped (log only)
         if: steps.winrate.outputs.run_x != 'true'
         run: |
           echo "⏭️ run_x=false → X was NOT triggered this cycle."
+
       - name: Restart Chain 1
         env:
           PAT: ${{ secrets.PAT_TOKEN }}
@@ -256,16 +268,25 @@ jobs:
           echo "✅ Chain 1 triggered."
 
       # ============================================================
-      # NEW: Trigger a fresh 40-minute restarter watchdog
+      # Trigger a fresh 40-minute restarter watchdog
       # ============================================================
       - name: Trigger new 40-minute restarter
+        if: always()
         env:
           PAT: ${{ secrets.PAT_TOKEN }}
         run: |
           echo "🕐 Starting a fresh 40-minute restarter watchdog..."
-          curl -s -m 10 -X POST \
+          HTTP_CODE=$(curl -s -o response.json -w "%{http_code}" -m 10 -X POST \
             -H "Authorization: Bearer $PAT" \
             -H "Accept: application/vnd.github+json" \
             https://api.github.com/repos/${{ github.repository }}/dispatches \
-            -d '{"event_type":"start_restarter"}'
-          echo "✅ Restarter dispatched."
+            -d '{"event_type":"start_restarter"}')
+          echo "HTTP status: $HTTP_CODE"
+          echo "Response body (if any):"
+          cat response.json 2>/dev/null || echo "(empty — 204 expected on success)"
+          if [ "$HTTP_CODE" != "204" ]; then
+            echo "❌ Dispatch FAILED! Expected 204, got $HTTP_CODE"
+            echo "Possible causes: workflow file not on default branch, wrong event_type, or PAT missing 'actions:write' / 'repo' scope."
+            exit 1
+          fi
+          echo "✅ Restarter dispatched successfully (204 confirmed)."
