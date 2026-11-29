@@ -1,13 +1,17 @@
-name: Trend Analyzer (Simple Entry/Exit v4.8 - Full Visibility)
+name: Trend Analyzer (Simple Entry/Exit v4.9 - Full Visibility)
+
 on:
   repository_dispatch:
     types: [run_X]
   workflow_dispatch: {}
+
 permissions:
   contents: read
+
 concurrency:
   group: trend-analyzer
   cancel-in-progress: true
+
 jobs:
   analyze:
     runs-on: ubuntu-latest
@@ -37,36 +41,45 @@ jobs:
       REVERSE_MARGIN_PCT: ${{ vars.ANALYZER_REVERSE_MARGIN_PCT || vars.REVERSE_MARGIN_PCT }}
       MAX_ADVERSE_GUARD: ${{ vars.ANALYZER_MAX_ADVERSE_GUARD || vars.MAX_ADVERSE_GUARD }}
       PAIR_GATE: ${{ vars.ANALYZER_PAIR_GATE || vars.PAIR_GATE }}
+      PAIR_GATE_FALLBACK_PCT: ${{ vars.ANALYZER_PAIR_GATE_FALLBACK_PCT || vars.PAIR_GATE_FALLBACK_PCT }}
       LIVE_SOURCE: ${{ vars.ANALYZER_LIVE_SOURCE || vars.LIVE_SOURCE }}
     steps:
       - name: Setup Node 20
         uses: actions/setup-node@v4
         with:
           node-version: 20
+
       - name: Install watch-phase dependencies (ws)
         run: npm install ws@8 --no-save
+
       - name: Run Simple Entry/Exit Analyzer
         shell: bash
         run: |
           set -euo pipefail
+
           if [[ -z "${WORKER_URL:-}" ]]; then
             echo "[analyzer] Missing WORKER_URL"; exit 1
           fi
           if [[ -z "${ANALYSIS_GIST_ID:-}" || -z "${GIST_TOKEN:-}" ]]; then
             echo "[analyzer] Missing ANALYSIS_GIST_ID or GIST_TOKEN"; exit 1
           fi
+
           set +e
           node - <<'NODE'
           (async () => {
           'use strict';
+
           const crypto = require('crypto');
           const WebSocket = require('ws');
-          const VERSION = '4.8.0';
+
+          const VERSION = '4.9.0';
           const UA = `trend-analyzer/${VERSION}`;
+
           const log = (...a) => console.log('[analyzer]', ...a);
           const J = (o, n = 400) => { let s; try { s = JSON.stringify(o); } catch { s = String(o); } return s && s.length > n ? s.slice(0, n) + '…' : s; };
           const step = (title) => { log(''); log(`━━━ ${title} ━━━`); };
           const iso = ms => (ms > 0 ? new Date(ms).toISOString() : 'n/a');
+
           // ================================================================
           //  CONFIGURATION
           // ================================================================
@@ -76,6 +89,7 @@ jobs:
           const GIST_TOKEN = process.env.GIST_TOKEN || '';
           const PUSH_URL = process.env.WORKER_PUSH_URL || '';
           const PUSH_TOKEN = process.env.PUSH_TOKEN || '';
+
           const TOP_N = Math.max(1, Math.min(10, Number(process.env.TOP_N || '3')));
           const MAX_SL_BPS = Math.max(10, Math.min(300, Number(process.env.MAX_SL_BPS || '80')));
           const TP_BPS_CFG = Math.max(10, Number(process.env.TP_BPS || '100'));
@@ -84,6 +98,7 @@ jobs:
           const BINANCE_PUBLIC = (process.env.BINANCE_BASE_URL || 'https://fapi.binance.com').replace(/\/+$/, '');
           const BINANCE_WS_BASE = (process.env.BINANCE_WS_BASE || 'wss://fstream.binance.com').replace(/\/+$/, '');
           const MIN_MOVE_BPS = Math.max(0, Number(process.env.MIN_MOVE_BPS || '5'));
+
           // --- Watch phase ---
           const WATCH_MIN = Math.max(0, Math.min(15, Number(process.env.WATCH_MIN || '3')));
           const ARTIFICIAL_SL_PCT = Math.max(0.01, Math.min(5, Number(process.env.ARTIFICIAL_SL_PCT || '0.3')));
@@ -97,11 +112,13 @@ jobs:
           const REST_FALLBACK_TICKS = 2;
           const TICKLOG_CAP = 60;
           const PNL_LIMIT = Math.max(100, Number(process.env.PNL_LIMIT || '1000'));
+
           // --- Worker mode ---
           const WORKER_MODE_RAW = String(process.env.WORKER_MODE || '').trim().toLowerCase();
           const WORKER_MODE = ['1', '2', 'both'].includes(WORKER_MODE_RAW) ? WORKER_MODE_RAW : 'both';
           const USE_W1 = WORKER_MODE === '1' || WORKER_MODE === 'both';
           const USE_W2 = WORKER_MODE === '2' || WORKER_MODE === 'both';
+
           // --- Hedge / Reverse / Guard ---
           const HEDGE_RAW = String(process.env.HEDGE || '').trim().toLowerCase();
           const IS_HEDGE = ['on', 'true', '1'].includes(HEDGE_RAW);
@@ -110,17 +127,27 @@ jobs:
           const REVERSE_MARGIN_PCT = Math.max(0, Number(process.env.REVERSE_MARGIN_PCT || '0.6'));
           const MAX_ADVERSE_GUARD_RAW = String(process.env.MAX_ADVERSE_GUARD || '').trim().toLowerCase();
           const IS_MAX_ADVERSE_GUARD = ['on', 'true', '1'].includes(MAX_ADVERSE_GUARD_RAW);
+
           // --- Live source (default ON; 'off' restores original trend scan) ---
           const LIVE_SOURCE_RAW = String(process.env.LIVE_SOURCE || 'on').trim().toLowerCase();
           const LIVE_MODE = !['off', 'false', '0'].includes(LIVE_SOURCE_RAW);
+
           // --- Pair gate ---
           const PAIR_GATE_RAW = String(process.env.PAIR_GATE || '').trim().toLowerCase();
           const IS_PAIR_GATE = ['on', 'true', '1'].includes(PAIR_GATE_RAW);
           const LEG_LOOKBACK_MS = 6 * 3600e3;
+
+          // --- Pair gate FALLBACK (v4.9): no closed opposite leg -> pass if live position is >= X% in our favor ---
+          const FALLBACK_RAW = String(process.env.PAIR_GATE_FALLBACK_PCT || '').trim().toLowerCase();
+          const FALLBACK_ON = !['off', 'false', 'no'].includes(FALLBACK_RAW);
+          const FALLBACK_PCT = (FALLBACK_RAW !== '' && Number.isFinite(+FALLBACK_RAW) && +FALLBACK_RAW > 0) ? +FALLBACK_RAW : 1.3;
+
           // --- Cooldown ---
           const TTL_SEC = 300;
           const PUSHED_KEEP_MS = Math.max(30 * 60e3, TTL_SEC * 1000 * 2);
+
           const sleep = ms => new Promise(r => setTimeout(r, ms));
+
           // ================================================================
           //  HTTP HELPERS (failures are always logged)
           // ================================================================
@@ -143,6 +170,7 @@ jobs:
               }
             }
           }
+
           // ================================================================
           //  EXCHANGE TIME SYNC
           // ================================================================
@@ -161,8 +189,9 @@ jobs:
           }
           const exchNow = () => Date.now() + serverOffsetMs;
           const exchISO = () => new Date(exchNow()).toISOString();
+
           // ================================================================
-          //  GIST I/O  (v4.8: logs response body + rate-limit headers, retries, returns success flag)
+          //  GIST I/O  (logs response body + rate-limit headers, retries, returns success flag)
           // ================================================================
           async function readAnalysisGist() {
             try {
@@ -226,8 +255,9 @@ jobs:
             }
             return false;
           }
+
           // ================================================================
-          //  BINANCE FUTURES REST  (v4.8: real bid/ask via bookTicker)
+          //  BINANCE FUTURES REST  (real bid/ask via bookTicker)
           // ================================================================
           async function getBinanceTicker(symbol) {
             try {
@@ -266,6 +296,7 @@ jobs:
             }
             return map;
           }
+
           // ================================================================
           //  CORE: direction = compare current price vs last exit price
           // ================================================================
@@ -284,6 +315,7 @@ jobs:
             }
             return { direction: 'neutral', reason: 'too_close_to_last_exit', lastExit, moveBps };
           }
+
           // ================================================================
           //  NORMALIZE TRADES
           // ================================================================
@@ -326,6 +358,7 @@ jobs:
             log(`  W2 trades normalized: kept=${kept} dropped(no symbol)=${noSym} dropped(missing entry/exit/time)=${badFields} symbols=${Object.keys(bySymbol).length}`);
             return bySymbol;
           }
+
           // ================================================================
           //  LIVE POSITIONS + PAIR GATE HELPERS
           // ================================================================
@@ -346,6 +379,11 @@ jobs:
           const LIVE_PNL_KEYS = ['unrealisedPnl', 'unrealizedPnl', 'unrealizedProfit', 'unRealizedProfit', 'unrealised_pnl', 'upnl', 'uPnl', 'pnl'];
           const CLOSED_PNL_KEYS = ['closedPnl', 'realisedPnl', 'realizedPnl', 'realizedPnL', 'netPnl', 'pnl', 'profit'];
           const OPEN_TIME_KEYS = ['createdTime', 'createdAt', 'openedAt', 'openTime', 'entryTime'];
+          // v4.9: keys used by the fallback favorable-% calculation
+          const ENTRY_PRICE_KEYS = ['entryPrice', 'avgEntryPrice', 'avgPrice'];
+          const MARK_PRICE_KEYS = ['markPrice', 'mark', 'lastPrice'];
+          const POS_VALUE_KEYS = ['positionValue', 'notional', 'positionNotional'];
+
           function posSideInfo(p) {
             let s = sideFromText(p.side);
             if (s) return { side: s, via: `side="${p.side}"` };
@@ -356,7 +394,8 @@ jobs:
             if (a.value < 0) return { side: 'short', via: `${a.key}<0` };
             return { side: null, via: 'none' };
           }
-          // v4.8: closed-leg side comes from the trade's own `side` field first (position side in worker 1 /pnl)
+
+          // closed-leg side comes from the trade's own `side` field first (position side in worker 1 /pnl)
           function normalizeClosedLegs(pnlData) {
             const bySymbol = {};
             let kept = 0, sideUnknown = 0, pnlUnknown = 0, sideDerived = 0;
@@ -391,7 +430,28 @@ jobs:
             log(`  Closed legs (for pair gate): kept=${kept} sideUnknown=${sideUnknown} sideDerivedFromPnl=${sideDerived} pnlUnknown=${pnlUnknown} symbols=${Object.keys(bySymbol).length}`);
             return bySymbol;
           }
+
           let closedLegs1 = {};
+
+          // v4.9: favorable % of the live position (positive = in our favor)
+          //   Option A (primary): price movement  LONG (mark-entry)/entry, SHORT (entry-mark)/entry
+          //   Option B (backup / info): unrealisedPnl / positionValue
+          function calcFavorable(e) {
+            let priceMovePct = null, pnlPct = null;
+            if (e.entryPrice > 0 && e.markPrice > 0) {
+              priceMovePct = e.side === 'long'
+                ? (e.markPrice - e.entryPrice) / e.entryPrice * 100
+                : (e.entryPrice - e.markPrice) / e.entryPrice * 100;
+            }
+            if (e.livePnl !== null && e.positionValue > 0) {
+              pnlPct = e.livePnl / e.positionValue * 100;
+            }
+            if (priceMovePct !== null) return { pct: priceMovePct, basis: 'price_move', priceMovePct, pnlPct };
+            if (pnlPct !== null) return { pct: pnlPct, basis: 'pnl_over_position_value', priceMovePct, pnlPct };
+            return { pct: null, basis: 'unavailable', priceMovePct, pnlPct };
+          }
+          const fmtPct = v => (v === null || v === undefined) ? 'n/a' : `${v >= 0 ? '+' : ''}${v.toFixed(3)}%`;
+
           function evalPairGate(e) {
             const opp = e.side === 'long' ? 'short' : 'long';
             const floor = e.openedAt || (exchNow() - LEG_LOOKBACK_MS);
@@ -404,7 +464,34 @@ jobs:
             }
             const legs = all.filter(l => l.side === opp && l.closedAt >= floor);
             log(`    gate[3] matching closed ${opp.toUpperCase()} legs: ${legs.length}`);
-            if (!legs.length) return { pass: false, reason: 'no_closed_opposite_leg', closedPnl: null };
+
+            // ---------- v4.9 FALLBACK: no closed opposite leg ----------
+            if (!legs.length) {
+              if (!FALLBACK_ON) {
+                log(`    gate[4] no closed ${opp.toUpperCase()} leg found and fallback is OFF -> BLOCK`);
+                return { pass: false, reason: 'no_closed_opposite_leg', closedPnl: null };
+              }
+              log(`    gate[4] no closed ${opp.toUpperCase()} leg found -> FALLBACK: check live favorable move (need >= ${FALLBACK_PCT}% in our favor)`);
+              const f = calcFavorable(e);
+              log(`    gate[fallback] side=${e.side.toUpperCase()} entry=${e.entryPrice ?? 'n/a'} mark=${e.markPrice ?? 'n/a'} livePnl=${e.livePnl ?? 'n/a'} positionValue=${e.positionValue ?? 'n/a'}`);
+              log(`    gate[fallback] priceMove(A)=${fmtPct(f.priceMovePct)} | pnl/positionValue(B)=${fmtPct(f.pnlPct)} | using=${f.basis}`);
+              if (f.pct === null) {
+                log(`    gate[fallback] cannot compute favorable % (no entry/mark/positionValue) -> BLOCK`);
+                return { pass: false, reason: 'no_closed_opposite_leg_favorable_unknown', closedPnl: null, fallback: true, favorablePct: null, favorableBasis: f.basis };
+              }
+              const ok = f.pct >= FALLBACK_PCT;
+              log(`    gate[fallback] favorable ${fmtPct(f.pct)} ${ok ? '>=' : '<'} ${FALLBACK_PCT}% -> ${ok ? 'PASS (keep, continue process)' : 'BLOCK (skip)'}`);
+              return {
+                pass: ok,
+                reason: ok ? 'fallback_favorable_pct_reached' : 'no_closed_opposite_leg_favorable_below_threshold',
+                closedPnl: null,
+                fallback: true,
+                favorablePct: +f.pct.toFixed(3),
+                favorableBasis: f.basis,
+                fallbackThresholdPct: FALLBACK_PCT
+              };
+            }
+
             const leg = legs.at(-1);
             log(`    gate[4] using most recent matching leg: closed ${iso(leg.closedAt)} pnl=${leg.pnl ?? 'n/a'}`);
             if (leg.pnl === null) return { pass: false, reason: 'closed_leg_pnl_unknown', closedPnl: null, closedAt: leg.closedAt };
@@ -415,6 +502,7 @@ jobs:
             }
             return { pass: false, reason: 'live_pnl_not_greater', closedPnl: leg.pnl, closedAt: leg.closedAt };
           }
+
           function buildLiveSelection() {
             const considered = [];
             const best = new Map();
@@ -427,18 +515,26 @@ jobs:
               if (!si.side) { log(`    ${p.symbol}: side unknown (checked side, positionSide, positionAmt/size/qty) — skipped`); continue; }
               const pp = pickNum(p, LIVE_PNL_KEYS);
               const ot = pickNum(p, OPEN_TIME_KEYS);
+              const en = pickNum(p, ENTRY_PRICE_KEYS);
+              const mk = pickNum(p, MARK_PRICE_KEYS);
+              const pv = pickNum(p, POS_VALUE_KEYS);
               const openedAt = ot.value ? toMs(ot.value) : null;
               const e = {
                 symbol: p.symbol, side: si.side,
                 livePnl: pp.value,
                 openedAt,
+                entryPrice: en.value,
+                markPrice: mk.value,
+                positionValue: pv.value !== null ? Math.abs(pv.value) : null,
                 gate: null, passed: true
               };
               log(`    ${e.symbol}: side=${e.side.toUpperCase()} [via ${si.via}] livePnl=${e.livePnl ?? 'n/a'}${pp.key ? ` (field "${pp.key}")` : ' (NO pnl field matched)'} openedAt=${openedAt ? iso(openedAt) : 'n/a'}${ot.key ? ` (field "${ot.key}")` : ' (NO open-time field matched)'}`);
+              log(`    ${e.symbol}: entry=${e.entryPrice ?? 'n/a'}${en.key ? ` (${en.key})` : ''} mark=${e.markPrice ?? 'n/a'}${mk.key ? ` (${mk.key})` : ''} positionValue=${e.positionValue ?? 'n/a'}${pv.key ? ` (${pv.key})` : ''}`);
               if (IS_PAIR_GATE) {
                 log(`    pair gate: ON — evaluating`);
                 e.gate = evalPairGate(e); e.passed = e.gate.pass;
-                log(`    pair gate RESULT: ${e.gate.pass ? '✅ PASS' : '⛔ BLOCK'} reason=${e.gate.reason} livePnl=${e.livePnl ?? 'n/a'} closedLegPnl=${e.gate.closedPnl ?? 'n/a'}`);
+                const favTxt = e.gate.fallback ? ` favorable=${fmtPct(e.gate.favorablePct)} (threshold ${FALLBACK_PCT}%, basis=${e.gate.favorableBasis})` : '';
+                log(`    pair gate RESULT: ${e.gate.pass ? '✅ PASS' : '⛔ BLOCK'} reason=${e.gate.reason} livePnl=${e.livePnl ?? 'n/a'} closedLegPnl=${e.gate.closedPnl ?? 'n/a'}${favTxt}`);
               } else {
                 log(`    pair gate: OFF — position accepted without PnL / closed-leg check`);
               }
@@ -457,6 +553,7 @@ jobs:
             }
             return { gate: IS_PAIR_GATE, considered, selected: [...best.values()] };
           }
+
           const pushedPrevRef = { v: {} };
           const cooldownLeftSec = (sym, side) => {
             const ts = pushedPrevRef.v[sym + '|' + side];
@@ -465,16 +562,19 @@ jobs:
           };
           const cooldownActive = (sym, side) => cooldownLeftSec(sym, side) > 0;
           const cdText = (sym, side) => { const s = cooldownLeftSec(sym, side); return s > 0 ? `ACTIVE (${s}s left)` : 'none'; };
+
           // ================================================================
           //  MAIN EXECUTION
           // ================================================================
           log('==================================================');
           log(`  Simple Entry/Exit Analyzer v${VERSION}  (full visibility)`);
           log('==================================================');
+
           step('STEP 0: Configuration');
           log(`  WORKER_MODE        = ${WORKER_MODE}   (raw="${process.env.WORKER_MODE || ''}") useW1=${USE_W1} useW2=${USE_W2}`);
           log(`  LIVE_SOURCE        = ${LIVE_MODE ? 'ON' : 'OFF'}   (raw="${process.env.LIVE_SOURCE || ''}", default on)`);
           log(`  PAIR_GATE          = ${IS_PAIR_GATE ? 'ON' : 'OFF'}   (raw="${process.env.PAIR_GATE || ''}") ${LIVE_MODE ? '' : '[ignored: LIVE_SOURCE off]'}`);
+          log(`  PAIR_GATE_FALLBACK = ${FALLBACK_ON ? `ON (pass if no closed opposite leg AND favorable >= ${FALLBACK_PCT}%)` : 'OFF'}   (raw="${process.env.PAIR_GATE_FALLBACK_PCT || ''}", default 1.3)`);
           log(`  HEDGE              = ${IS_HEDGE ? 'ON' : 'OFF'}   (raw="${process.env.HEDGE || ''}")`);
           log(`  REVERSE            = ${IS_REVERSE ? 'ON' : 'OFF'}   (raw="${process.env.REVERSE || ''}") marginPct=${REVERSE_MARGIN_PCT}`);
           log(`  MAX_ADVERSE_GUARD  = ${IS_MAX_ADVERSE_GUARD ? 'ON' : 'OFF'}   (raw="${process.env.MAX_ADVERSE_GUARD || ''}")`);
@@ -482,7 +582,8 @@ jobs:
           log(`  TP_BPS=${TP_BPS_CFG} SL_BPS=${SL_BPS_CFG} MAX_SL_BPS=${MAX_SL_BPS} MIN_MOVE_BPS=${MIN_MOVE_BPS} NOTIONAL=${NOTIONAL}`);
           log(`  PNL_LIMIT=${PNL_LIMIT} cooldown=${TTL_SEC}s pollMs=${POLL_MS} wsStaleMs=${WS_STALE_MS} debounceTicks=${DEBOUNCE_TICKS} (1 strike max per ${WS_STRIKE_GAP_MS}ms) restFallbackTicks=${REST_FALLBACK_TICKS}`);
           log(`  Worker2 URL configured: ${WORKER_URL_2 ? 'yes' : 'no'} | Push configured: ${PUSH_URL && PUSH_TOKEN ? 'yes' : 'no'} | Binance REST: ${BINANCE_PUBLIC} | Binance WS base: ${BINANCE_WS_BASE}`);
-          log(`  Flow: ${LIVE_MODE ? `LIVE positions of worker 1 ${IS_PAIR_GATE ? '+ PAIR GATE (closed opposite leg & live pnl > closed pnl)' : '(no gate)'} -> score -> watch -> guard -> cooldown -> topN` : 'ORIGINAL trend scan (+ fallback to worker 1)'}`);
+          log(`  Flow: ${LIVE_MODE ? `LIVE positions of worker 1 ${IS_PAIR_GATE ? `+ PAIR GATE (closed opposite leg & live pnl > closed pnl${FALLBACK_ON ? `; OR no closed leg & favorable >= ${FALLBACK_PCT}%` : ''})` : '(no gate)'} -> score -> watch -> guard -> cooldown -> topN` : 'ORIGINAL trend scan (+ fallback to worker 1)'}`);
+
           step('STEP 0b: Exchange time sync + previous gist');
           await syncServerTime();
           const prev = await readAnalysisGist();
@@ -494,11 +595,13 @@ jobs:
             const ageS = Math.round((Date.now() - pushedPrev[k]) / 1000);
             log(`  cooldown key ${k}: pushed ${ageS}s ago -> ${ageS < TTL_SEC ? `ACTIVE (${TTL_SEC - ageS}s left)` : 'expired'}`);
           }
+
           // ---- STEP 1: Fetch trades ----
           step('STEP 1: Fetch worker data');
           let pnlData = [];
           let stateData = {};
           const NEED_W1_PNL = USE_W1 || LIVE_MODE;
+
           if (NEED_W1_PNL) {
             log(`GET ${WORKER_URL}/pnl?limit=${PNL_LIMIT}`);
             try {
@@ -521,6 +624,7 @@ jobs:
           } else {
             log('Worker 1 trades: skipped (WORKER_MODE=2 and live source off)');
           }
+
           log(`GET ${WORKER_URL}/json`);
           try {
             stateData = await fetchRetry(`${WORKER_URL}/json`);
@@ -528,6 +632,7 @@ jobs:
           } catch (e) {
             log('WARN: Cannot reach worker state /json:', e?.message);
           }
+
           let pnlData2 = [];
           if (USE_W2) {
             if (WORKER_URL_2) {
@@ -546,6 +651,7 @@ jobs:
           } else {
             log('Worker 2 trades: skipped (WORKER_MODE=1)');
           }
+
           const regime = stateData?.regime?.regime || 'Unknown';
           const extractOpenSyms = st => {
             const pos = Array.isArray(st?.positions)
@@ -556,19 +662,23 @@ jobs:
           const initialOpenCount = positions.length;
           log(`Regime: ${regime} | Raw positions in /json: ${Array.isArray(stateData?.positions) ? stateData.positions.length : 'n/a (no positions array)'} | Open (size!=0): ${positions.length}`);
           log(`Open symbols: ${[...openSyms].join(', ') || '(none)'}`);
+
           step('STEP 1b: Normalize trade history');
           const bySymbol1 = (USE_W1 || LIVE_MODE) ? normalizeWorker1Trades(pnlData) : {};
           const bySymbol2 = USE_W2 ? normalizeWorker2Trades(pnlData2) : {};
           closedLegs1 = (LIVE_MODE && IS_PAIR_GATE) ? normalizeClosedLegs(pnlData) : {};
+
           const sl_bps = Math.min(SL_BPS_CFG, MAX_SL_BPS);
           const tp_bps = TP_BPS_CFG;
           log(`Effective TP=${tp_bps}bps SL=${sl_bps}bps (SL capped by MAX_SL_BPS=${MAX_SL_BPS}) RRR=${(tp_bps / sl_bps).toFixed(2)}`);
+
           const arrow = d => d === 'long' ? '🔼 UP' : d === 'short' ? '🔽 DOWN' : d === 'n/a' ? '— N/A' : '⏸ FLAT';
+
           // ================================================================
           //  WATCH PHASE ENGINE
-          //  v4.8: WS uses bookTicker (real bid/ask), accepts combined AND raw message shapes,
-          //        counts every raw message, logs the first raw one, and auto-switches to the
-          //        next WS endpoint if nothing arrives; reconnects if the socket closes.
+          //  WS uses bookTicker (real bid/ask), accepts combined AND raw message shapes,
+          //  counts every raw message, logs the first raw one, and auto-switches to the
+          //  next WS endpoint if nothing arrives; reconnects if the socket closes.
           // ================================================================
           async function runWatchPhase(pool, tag) {
             const watch = pool.map(c => {
@@ -596,12 +706,15 @@ jobs:
                 tickLog: []
               };
             });
+
             log(`${tag}Watching ${watch.length} candidate(s) for ${WATCH_MIN} min. Elimination when adverse >= ${ARTIFICIAL_SL_PCT}% (needs WS ${DEBOUNCE_TICKS} strikes + REST confirm, or REST ${REST_FALLBACK_TICKS} strikes if WS stale)`);
             for (const w of watch) {
               log(`  ${w.symbol} ${w.side.toUpperCase()} ref=${w.refEntry} elimLine=${w.elimLine} score=${w.score.toFixed(1)}bps`);
             }
             if (!watch.length) { log(`${tag}Nothing to watch.`); return { watch, polls: 0, wsConnected: false }; }
+
             const byId = new Map(watch.map(w => [w.symbol, w]));
+
             const eliminate = (w, price, reason) => {
               w.eliminated = true;
               w.elimPrice = +price;
@@ -609,6 +722,7 @@ jobs:
               w.elimReason = reason;
               log(`  ❌ ${tag}${w.symbol} ${w.side.toUpperCase()} ELIMINATED @ ${price} reason=${reason} maxAdverse=${w.maxAdversePct.toFixed(3)}%`);
             };
+
             // ---- WebSocket manager ----
             const streams = watch.map(w => `${w.symbol.toLowerCase()}@bookTicker`).join('/');
             const wsCandidates = [
@@ -618,11 +732,13 @@ jobs:
             let ws = null, wsAlive = false, pingTimer = null, wsEverConnected = false;
             let wsIdx = 0, wsRawTotal = 0, wsConnRaw = 0, wsConnClosed = false, wsStartedAt = 0;
             let wsReconnects = 0, wsNoDataWarned = false;
+
             const closeWs = () => {
               if (pingTimer) { clearInterval(pingTimer); pingTimer = null; }
               const old = ws; ws = null; wsAlive = false;
               if (old) { try { old.terminate(); } catch {} }
             };
+
             const openWs = () => {
               const url = wsCandidates[wsIdx];
               wsConnRaw = 0; wsConnClosed = false; wsAlive = false; wsStartedAt = Date.now();
@@ -631,6 +747,7 @@ jobs:
               try { mine = new WebSocket(url); }
               catch (e) { log(`  ${tag}WS setup failed:`, e?.message); wsConnClosed = true; return; }
               ws = mine;
+
               mine.on('open', () => {
                 if (mine !== ws) return;
                 wsAlive = true; wsEverConnected = true;
@@ -652,20 +769,24 @@ jobs:
                 if (!w || w.eliminated) return;
                 w.wsMsgs++;
                 if (w.wsMsgs === 1) log(`  ${tag}WS first message for ${d.s}: bid=${d.b} ask=${d.a} last=${d.c ?? 'n/a'}`);
+
                 w.wsCache = w.wsCache || {};
                 if (d.b) w.wsCache.bid = +d.b;
                 if (d.a) w.wsCache.ask = +d.a;
                 if (d.c) w.wsCache.last = +d.c;
                 w.wsCache.ts = Date.now();
+
                 const trigger = w.side === 'long'
                   ? (w.wsCache.bid || w.wsCache.last)
                   : (w.wsCache.ask || w.wsCache.last);
                 if (!(trigger > 0)) return;
+
                 const adverse = w.side === 'long'
                   ? (w.refEntry - trigger) / w.refEntry * 100
                   : (trigger - w.refEntry) / w.refEntry * 100;
                 if (adverse > w.maxAdversePct) w.maxAdversePct = adverse;
                 if (-adverse > w.maxFavorablePct) w.maxFavorablePct = -adverse;
+
                 if (adverse >= ARTIFICIAL_SL_PCT) {
                   const now = Date.now();
                   if (now - w.wsLastStrikeAt >= WS_STRIKE_GAP_MS) {
@@ -689,6 +810,7 @@ jobs:
                 log(`  ${tag}WS closed (code=${code}, raw messages on this connection=${wsConnRaw})`);
               });
             };
+
             const maintainWs = () => {
               const idle = Date.now() - wsStartedAt;
               if (wsConnRaw === 0 && idle > WS_FIRST_MSG_TIMEOUT_MS) {
@@ -705,14 +827,18 @@ jobs:
                 closeWs(); openWs();
               }
             };
+
             openWs();
+
             // ---- REST: independent confirmation + fallback poller ----
             let polls = 0;
             const endAt = Date.now() + WATCH_MIN * 60e3;
+
             while (true) {
               let full = null;
               try { full = await getAllTickersFull(); } catch (e) { log(`  ${tag}REST poll warn:`, e?.message); }
               const remainingNow = Math.max(0, Math.round((endAt - Date.now()) / 1000));
+
               if (full) {
                 polls++;
                 log(`  ${tag}── poll #${polls} | ${remainingNow}s left | WS ${wsAlive ? 'alive' : 'DOWN'} (raw msgs total=${wsRawTotal}) | active ${watch.filter(x => !x.eliminated).length}/${watch.length} ──`);
@@ -720,17 +846,21 @@ jobs:
                   if (w.eliminated) continue;
                   const t = full[w.symbol];
                   if (!t) { log(`    ${w.symbol}: not in REST ticker list`); continue; }
+
                   const restTrigger = w.side === 'long' ? (t.bid || t.last) : (t.ask || t.last);
                   if (!(restTrigger > 0)) { log(`    ${w.symbol}: REST trigger price invalid`); continue; }
                   w.last = t.last || restTrigger;
+
                   const adverseRest = w.side === 'long'
                     ? (w.refEntry - restTrigger) / w.refEntry * 100
                     : (restTrigger - w.refEntry) / w.refEntry * 100;
                   if (adverseRest > w.maxAdversePct) w.maxAdversePct = adverseRest;
                   if (-adverseRest > w.maxFavorablePct) w.maxFavorablePct = -adverseRest;
+
                   const restBreach = adverseRest >= ARTIFICIAL_SL_PCT;
                   const wsAgeMs = w.wsCache ? Date.now() - w.wsCache.ts : null;
                   const wsStale = !wsAlive || !w.wsCache || (wsAgeMs > WS_STALE_MS);
+
                   w.tickLog.push({
                     t: exchISO(),
                     rest: { bid: t.bid, ask: t.ask, last: t.last, adversePct: +adverseRest.toFixed(4) },
@@ -738,6 +868,7 @@ jobs:
                     wsStale
                   });
                   if (w.tickLog.length > TICKLOG_CAP) w.tickLog.shift();
+
                   let decision = 'ok';
                   if (restBreach && w.wsBreachPending) {
                     decision = 'ELIMINATE (dual_source_confirmed)';
@@ -751,7 +882,9 @@ jobs:
                     if (w.restStrikes) decision = 'REST back inside limit, restStrikes reset';
                     w.restStrikes = 0;
                   }
+
                   log(`    ${w.symbol} ${w.side.toUpperCase()} rest[bid=${t.bid} ask=${t.ask} last=${t.last}] trigger=${restTrigger} adverse=${adverseRest.toFixed(3)}% | ws[${w.wsCache ? `bid=${w.wsCache.bid} ask=${w.wsCache.ask} age=${(wsAgeMs / 1000).toFixed(1)}s msgs=${w.wsMsgs}` : 'no data'}] strikes=${w.wsStrikes} pending=${w.wsBreachPending} stale=${wsStale} | maxAdv=${w.maxAdversePct.toFixed(3)}% maxFav=${w.maxFavorablePct.toFixed(3)}% | ${decision}`);
+
                   if (decision.startsWith('ELIMINATE')) {
                     eliminate(w, restTrigger, decision.includes('dual') ? 'dual_source_confirmed' : 'rest_only_fallback_ws_unavailable');
                   }
@@ -759,12 +892,15 @@ jobs:
               } else {
                 log(`  ${tag}poll skipped (REST failed) | ${remainingNow}s left`);
               }
+
               maintainWs();
+
               if (watch.every(w => w.eliminated)) { log(`  ${tag}All candidates eliminated — stopping watch early.`); break; }
               const remaining = endAt - Date.now();
               if (remaining <= 0) { log(`  ${tag}Watch time elapsed.`); break; }
               await sleep(Math.min(POLL_MS, remaining));
             }
+
             closeWs();
             log(`${tag}Watch finished (${polls} REST confirmations, WS ever connected=${wsEverConnected}, WS raw messages=${wsRawTotal}, endpoint used=${wsIdx + 1}/${wsCandidates.length})`);
             for (const w of watch) {
@@ -772,6 +908,7 @@ jobs:
             }
             return { watch, polls, wsConnected: wsEverConnected, wsRawTotal };
           }
+
           // ================================================================
           //  ONE FULL PASS
           // ================================================================
@@ -779,6 +916,7 @@ jobs:
             const tag = isFallback ? '[FALLBACK W1] ' : '';
             const useW1 = passMode === '1' || passMode === 'both';
             const useW2 = passMode === '2' || passMode === 'both';
+
             const res = {
               mode: passMode, fallback: isFallback, status: 'ok',
               commonSymbols: [], rows: [], perSymbolDebug: {},
@@ -787,17 +925,19 @@ jobs:
               adverseGuardDropped: [],
               live: null
             };
+
             if (!LIVE_MODE && ((useW1 && !pnlData.length) || (useW2 && !pnlData2.length))) {
               log('');
               log(`${tag}Missing closed trades for mode (${passMode}). Nothing to analyze.`);
               res.status = 'insufficient_data';
               return res;
             }
+
             // ---- STEP 2: symbols ----
             let commonSymbols;
             let liveMap = null;
             if (LIVE_MODE) {
-              step(`${tag}STEP 2: Live worker-1 positions (pairGate=${IS_PAIR_GATE ? 'ON' : 'OFF'})`);
+              step(`${tag}STEP 2: Live worker-1 positions (pairGate=${IS_PAIR_GATE ? 'ON' : 'OFF'}${IS_PAIR_GATE ? `, fallback=${FALLBACK_ON ? `>=${FALLBACK_PCT}%` : 'OFF'}` : ''})`);
               if (!positions.length) log('  No live positions on worker 1.');
               const liveSel = buildLiveSelection();
               res.live = liveSel;
@@ -806,7 +946,8 @@ jobs:
               log('');
               log(`Live positions considered: ${liveSel.considered.length} | passed: ${commonSymbols.length} | blocked: ${liveSel.considered.filter(e => !e.passed).length}`);
               for (const e of liveSel.considered) {
-                log(`  ${e.passed ? '✅' : '⛔'} ${e.symbol} ${e.side.toUpperCase()} livePnl=${e.livePnl ?? 'n/a'}${e.gate ? ` closedLegPnl=${e.gate.closedPnl ?? 'n/a'} (${e.gate.reason})` : ''}`);
+                const fbTxt = (e.gate && e.gate.fallback) ? ` [fallback favorable=${fmtPct(e.gate.favorablePct)} vs ${FALLBACK_PCT}%]` : '';
+                log(`  ${e.passed ? '✅' : '⛔'} ${e.symbol} ${e.side.toUpperCase()} livePnl=${e.livePnl ?? 'n/a'}${e.gate ? ` closedLegPnl=${e.gate.closedPnl ?? 'n/a'} (${e.gate.reason})${fbTxt}` : ''}`);
               }
               log(`Symbols used (live): ${commonSymbols.join(', ') || '(none)'}`);
               if (!commonSymbols.length) {
@@ -830,6 +971,7 @@ jobs:
               }
             }
             res.commonSymbols = commonSymbols;
+
             // ---- STEP 3: prices ----
             step(`${tag}STEP 3: Fetch current prices`);
             const tickers = {};
@@ -839,11 +981,13 @@ jobs:
               if (tickers[sym]) log(`  ${sym}: last=$${tickers[sym].lastPrice} bid=${tickers[sym].bid} ask=${tickers[sym].ask} vol24h=${Math.round(tickers[sym].turnover24h)}`);
               else log(`  ${sym}: ticker fetch FAILED — symbol will be skipped`);
             }
+
             // ---- STEP 4: direction, agreement, open-pos, cooldown ----
             step(`${tag}STEP 4: Trend table (lastExit vs current)`);
             const rows = res.rows;
             const perSymbolDebug = res.perSymbolDebug;
             const candidates = res.candidates;
+
             for (const sym of commonSymbols) {
               const ticker = tickers[sym];
               if (!ticker || !(ticker.lastPrice > 0)) {
@@ -851,16 +995,20 @@ jobs:
                 continue;
               }
               const currentPrice = ticker.lastPrice;
+
               const d1 = (LIVE_MODE || useW1) ? computeDirection(bySymbol1[sym], currentPrice) : null;
               const d2 = useW2 ? computeDirection(bySymbol2[sym], currentPrice) : null;
               const used = LIVE_MODE ? [d1].filter(Boolean) : [d1, d2].filter(Boolean);
+
               let side, agree, skip = null;
               const score = used.length ? used.reduce((s, d) => s + Math.abs(d.moveBps), 0) / used.length : 0;
               const live = LIVE_MODE ? liveMap.get(sym) : null;
+
               log(`  ${sym}: price=${currentPrice}`);
               if (d1) log(`    W1: lastExit=${d1.lastExit ?? 'n/a'} move=${d1.moveBps.toFixed(1)}bps dir=${d1.direction} (${d1.reason})`);
               if (d2) log(`    W2: lastExit=${d2.lastExit ?? 'n/a'} move=${d2.moveBps.toFixed(1)}bps dir=${d2.direction} (${d2.reason})${LIVE_MODE ? ' [info only, not in score]' : ''}`);
               log(`    score=${score.toFixed(1)}bps (avg |move| over ${used.length} worker(s)${LIVE_MODE ? ', W1 only in live mode' : ''})`);
+
               if (LIVE_MODE) {
                 side = live.side;
                 agree = true;
@@ -877,6 +1025,7 @@ jobs:
                 log(`    open_position=${openSyms.has(sym)} cooldown(${side})=${cdText(sym, side)}`);
               }
               log(`    -> ${skip ? `SKIPPED: ${skip}` : 'CANDIDATE'}`);
+
               rows.push({
                 symbol: sym,
                 side,
@@ -891,12 +1040,16 @@ jobs:
                 skip,
                 live_side: live ? live.side : null,
                 live_pnl: live ? live.livePnl : null,
-                closed_leg_pnl: (live && live.gate) ? live.gate.closedPnl : null
+                closed_leg_pnl: (live && live.gate) ? live.gate.closedPnl : null,
+                gate_reason: (live && live.gate) ? live.gate.reason : null,
+                favorable_pct: (live && live.gate && live.gate.fallback) ? live.gate.favorablePct : null
               });
               perSymbolDebug[sym] = { currentPrice, worker1: d1, worker2: d2, agree, skip, live: live || null };
+
               if (skip) continue;
               candidates.push({ symbol: sym, side, score, currentPrice, ticker, live });
             }
+
             log('');
             log('Symbol         | Side  | LivePnL    | ClosedPnL  | W1 LastExit  | W2 LastExit  | Current      | W1 move bps | Trend(W1) | Trend(W2) | Score  | Agree? | Skip');
             log('---------------|-------|------------|------------|--------------|--------------|--------------|-------------|-----------|-----------|--------|--------|-----');
@@ -915,6 +1068,7 @@ jobs:
               const ag = r.agree ? '✅' : '❌';
               log(`${sym} | ${sd} | ${lp} | ${cp} | ${w1e} | ${w2e} | ${cur} | ${mv} | ${t1} | ${t2} | ${sc} | ${ag}     | ${r.skip || '-'}`);
             }
+
             // ---- STEP 5: score + rank -> pool ----
             step(`${tag}STEP 5: Score + rank candidates`);
             candidates.sort((a, b) => b.score - a.score);
@@ -925,11 +1079,13 @@ jobs:
             const pool = candidates.slice(0, WATCH_POOL);
             res.pool = pool;
             log(`Watch pool: ${pool.length} candidate(s) of ${candidates.length}`);
+
             // ---- STEP 6: watch phase ----
             step(`${tag}STEP 6: Watch phase (${WATCH_MIN} min, artificial SL ${ARTIFICIAL_SL_PCT}%, dual-source confirm)`);
             const { watch, polls, wsConnected, wsRawTotal } = await runWatchPhase(pool, tag);
             res.watch = watch;
             res.watchMeta = { polls, wsConnected, wsRawTotal: wsRawTotal || 0 };
+
             // ---- STEP 7: survivors ----
             step(`${tag}STEP 7: Select top N from survivors`);
             try {
@@ -940,6 +1096,7 @@ jobs:
             } catch (e) {
               log('WARN: re-check of open positions failed (using earlier list):', e?.message);
             }
+
             log('Survivor filter per candidate:');
             for (const w of watch) {
               const reasons = [];
@@ -949,12 +1106,14 @@ jobs:
               if (!LIVE_MODE && openSyms.has(w.symbol)) reasons.push('position opened during watch');
               log(`  ${w.symbol} ${w.side.toUpperCase()}: ${reasons.length ? `DROPPED — ${reasons.join('; ')}` : 'SURVIVES'}`);
             }
+
             let survivors = watch
               .filter(w => !w.eliminated && w.last > 0)
               .filter(w => LIVE_MODE ? openSyms.has(w.symbol) : !openSyms.has(w.symbol))
               .sort((a, b) => b.score - a.score);
             res.survivors = survivors;
             log(`Survivors: ${survivors.length}`);
+
             if (IS_MAX_ADVERSE_GUARD) {
               log('Max-adverse-guard: ON (drop if maxAdverse > maxFavorable)');
               const kept = [];
@@ -977,6 +1136,7 @@ jobs:
             } else {
               log('Max-adverse-guard: OFF');
             }
+
             log(`Cooldown eligibility (hedge=${IS_HEDGE ? 'on: needs at least one side free' : 'off: primary side only'}):`);
             const eligible = survivors.filter(c => {
               const sides = IS_HEDGE ? ['long', 'short'] : [c.side];
@@ -987,6 +1147,7 @@ jobs:
             const top = eligible.slice(0, TOP_N);
             log(`Survivors: ${survivors.length} | Eligible: ${eligible.length} | Selected (top ${TOP_N}): ${top.length}`);
             eligible.forEach((c, i) => log(`  #${i + 1} ${c.symbol} ${c.side.toUpperCase()} score=${c.score.toFixed(1)}bps ${i < TOP_N ? '-> SELECTED' : '-> cut by TOP_N'}`));
+
             const createIdea = (c, side) => {
               const entry = +c.last.toPrecision(7);
               let tp_abs, sl_abs;
@@ -1006,9 +1167,12 @@ jobs:
               const survivedText = `Survived ${WATCH_MIN}min dual-source watch (artificial SL ${ARTIFICIAL_SL_PCT}%, max adverse ${c.maxAdversePct.toFixed(3)}%)`;
               const hedgeText = `Hedge counterpart of ${c.side} signal (not separately watched; primary ${survivedText.charAt(0).toLowerCase()}${survivedText.slice(1)})`;
               const live = c.live || null;
-              const gateText = (live && IS_PAIR_GATE && live.gate)
-                ? `; pair gate passed: closed ${c.side === 'long' ? 'short' : 'long'} leg pnl=${live.gate.closedPnl}`
-                : '';
+              let gateText = '';
+              if (live && IS_PAIR_GATE && live.gate) {
+                gateText = live.gate.fallback
+                  ? `; pair gate passed via fallback: no closed ${c.side === 'long' ? 'short' : 'long'} leg, favorable ${fmtPct(live.gate.favorablePct)} >= ${FALLBACK_PCT}%`
+                  : `; pair gate passed: closed ${c.side === 'long' ? 'short' : 'long'} leg pnl=${live.gate.closedPnl}`;
+              }
               const firstReason = live
                 ? `Worker 1 live ${c.side} position (uPnL=${live.livePnl ?? 'n/a'})${gateText}${hedgeLabel}`
                 : `${basis} ${side === 'long' ? 'above' : 'below'} last exit price${hedgeLabel}`;
@@ -1029,6 +1193,8 @@ jobs:
                 live_follow: !!live,
                 live_pnl: live ? live.livePnl : null,
                 closed_leg_pnl: (live && live.gate) ? live.gate.closedPnl : null,
+                gate_reason: (live && live.gate) ? live.gate.reason : null,
+                gate_favorable_pct: (live && live.gate && live.gate.fallback) ? live.gate.favorablePct : null,
                 funding_rate: c.ticker?.fundingRate || 0,
                 volume_24h: c.ticker?.turnover24h || 0,
                 reasons: [
@@ -1039,6 +1205,7 @@ jobs:
                 generated_at: new Date().toISOString()
               };
             };
+
             log('Building ideas:');
             const finalIdeas = [];
             for (const c of top) {
@@ -1050,16 +1217,18 @@ jobs:
                 }
                 const idea = createIdea(c, s);
                 finalIdeas.push(idea);
-                log(`  + ${idea.symbol} ${idea.side.toUpperCase()}${idea.hedge_leg ? ' (hedge leg)' : ' (primary)'} entry=${idea.entry} tp=${idea.tp_abs} sl=${idea.sl_abs} rrr=${idea.rrr} livePnl=${idea.live_pnl ?? 'n/a'} closedLegPnl=${idea.closed_leg_pnl ?? 'n/a'}`);
+                log(`  + ${idea.symbol} ${idea.side.toUpperCase()}${idea.hedge_leg ? ' (hedge leg)' : ' (primary)'} entry=${idea.entry} tp=${idea.tp_abs} sl=${idea.sl_abs} rrr=${idea.rrr} livePnl=${idea.live_pnl ?? 'n/a'} closedLegPnl=${idea.closed_leg_pnl ?? 'n/a'}${idea.gate_favorable_pct !== null ? ` gateFavorable=${fmtPct(idea.gate_favorable_pct)} (fallback)` : ''}`);
               }
             }
             if (!finalIdeas.length) log('  (no ideas built)');
             res.finalIdeas = finalIdeas;
             return res;
           }
+
           // ---- Run primary pass, then fallback if nothing to push (original flow only) ----
           let result = await runPass(WORKER_MODE, false);
           let fallbackUsed = false;
+
           const primarySummary = {
             mode: WORKER_MODE,
             status: result.status,
@@ -1069,6 +1238,7 @@ jobs:
           };
           log('');
           log(`Primary pass summary: ${J(primarySummary)}`);
+
           if (result.finalIdeas.length === 0 && WORKER_MODE === 'both' && !LIVE_MODE) {
             step('FALLBACK: primary (both) pass produced 0 ideas');
             if (pnlData.length) {
@@ -1085,7 +1255,9 @@ jobs:
           } else {
             log('Fallback not needed (primary pass produced ideas).');
           }
+
           const { commonSymbols, rows, perSymbolDebug, candidates, pool, watch, survivors, finalIdeas, watchMeta, adverseGuardDropped } = result;
+
           // ================================================================
           //  REVERSE (2-tier)
           // ================================================================
@@ -1118,14 +1290,16 @@ jobs:
               }).filter(Boolean)
             : finalIdeas;
           if (!IS_REVERSE) log(`  Reverse off: ${finalIdeas.length} idea(s) pass through unchanged.`);
+
           log('');
           log(`Final ideas to push: ${pushIdeas.length} (before reverse: ${finalIdeas.length})${fallbackUsed ? ' (from fallback)' : ''}${LIVE_MODE ? ` [LIVE SOURCE${IS_PAIR_GATE ? ' + PAIR GATE' : ''}]` : ''}${IS_REVERSE ? ` [REVERSE MODE ON, margin=${REVERSE_MARGIN_PCT}%]` : ''}${IS_MAX_ADVERSE_GUARD ? ' [MAX-ADVERSE-GUARD ON]' : ''}`);
           if (IS_REVERSE && reverseSkippedSymbols.length) {
             log(`Reverse-skip dropped ${reverseSkippedSymbols.length} symbol(s): ${reverseSkippedSymbols.map(s => s.symbol).join(', ')}`);
           }
           pushIdeas.forEach((i, n) => {
-            log(`  #${n + 1} ${i.symbol} ${i.side.toUpperCase()} entry=${i.entry} tp=${i.tp_abs} sl=${i.sl_abs} score=${i.score_bps}bps livePnl=${i.live_pnl ?? 'n/a'} closedLegPnl=${i.closed_leg_pnl ?? 'n/a'}${i.hedge_leg ? ' (hedge leg)' : ''}`);
+            log(`  #${n + 1} ${i.symbol} ${i.side.toUpperCase()} entry=${i.entry} tp=${i.tp_abs} sl=${i.sl_abs} score=${i.score_bps}bps livePnl=${i.live_pnl ?? 'n/a'} closedLegPnl=${i.closed_leg_pnl ?? 'n/a'}${i.gate_favorable_pct !== null && i.gate_favorable_pct !== undefined ? ` gateFavorable=${fmtPct(i.gate_favorable_pct)} (fallback)` : ''}${i.hedge_leg ? ' (hedge leg)' : ''}`);
           });
+
           // ---- Funnel ----
           step('FUNNEL SUMMARY');
           log(`  Open positions at start    : ${initialOpenCount}`);
@@ -1133,6 +1307,10 @@ jobs:
           if (LIVE_MODE && result.live) {
             log(`  Live positions considered  : ${result.live.considered.length}`);
             log(`  Passed ${IS_PAIR_GATE ? 'pair gate' : 'side check'}${' '.repeat(IS_PAIR_GATE ? 11 : 9)}: ${result.live.selected.length}`);
+            if (IS_PAIR_GATE) {
+              const viaFallback = result.live.considered.filter(e => e.passed && e.gate && e.gate.fallback).length;
+              log(`  ...of which via fallback   : ${viaFallback} (favorable >= ${FALLBACK_PCT}%, no closed opposite leg)`);
+            }
           }
           log(`  Symbols priced             : ${rows.length}`);
           log(`  Candidates                 : ${candidates.length}`);
@@ -1141,6 +1319,7 @@ jobs:
           log(`  Survivors (after checks)   : ${survivors.length}${IS_MAX_ADVERSE_GUARD ? ` (guard dropped ${adverseGuardDropped.length})` : ''}`);
           log(`  Ideas built                : ${finalIdeas.length}`);
           log(`  Ideas after reverse        : ${pushIdeas.length}`);
+
           // ---- STEP 9: Write analysis gist ----
           step('STEP 9: Write analysis Gist');
           const pushedNext = {};
@@ -1148,6 +1327,7 @@ jobs:
             if (Date.now() - ts < PUSHED_KEEP_MS) pushedNext[k] = ts;
           }
           log(`Pushed-map carried over: ${Object.keys(pushedNext).length} of ${Object.keys(pushedPrev).length} key(s) (keep ${Math.round(PUSHED_KEEP_MS / 60000)} min)`);
+
           const output = {
             ts: new Date().toISOString(),
             version: VERSION,
@@ -1155,6 +1335,8 @@ jobs:
             worker_mode: WORKER_MODE,
             live_source: LIVE_MODE,
             pair_gate: IS_PAIR_GATE,
+            pair_gate_fallback: FALLBACK_ON,
+            pair_gate_fallback_pct: FALLBACK_PCT,
             live_follow: result.live,
             hedge_mode: IS_HEDGE,
             reverse_mode: IS_REVERSE,
@@ -1189,6 +1371,7 @@ jobs:
               live_pnl: w.live ? w.live.livePnl : null,
               closed_leg_pnl: (w.live && w.live.gate) ? w.live.gate.closedPnl : null,
               gate_reason: (w.live && w.live.gate) ? w.live.gate.reason : null,
+              gate_favorable_pct: (w.live && w.live.gate && w.live.gate.fallback) ? w.live.gate.favorablePct : null,
               ref_entry: w.refEntry,
               elim_line: w.elimLine,
               last: w.last,
@@ -1208,6 +1391,8 @@ jobs:
               worker_mode: WORKER_MODE,
               live_source: LIVE_MODE,
               pair_gate: IS_PAIR_GATE,
+              pair_gate_fallback: FALLBACK_ON,
+              pair_gate_fallback_pct: FALLBACK_PCT,
               hedge: IS_HEDGE,
               reverse: IS_REVERSE,
               reverse_margin_pct: REVERSE_MARGIN_PCT,
@@ -1219,6 +1404,7 @@ jobs:
           };
           let gistOk = await writeAnalysisGist(output);
           log(gistOk ? 'Analysis Gist written.' : '⚠ Analysis Gist NOT written (see status/body above).');
+
           // ---- STEP 10: Push ideas to worker & confirm receipt ----
           if (PUSH_URL && PUSH_TOKEN && pushIdeas.length > 0) {
             step('STEP 10: Push ideas to worker & confirm receipt');
@@ -1264,6 +1450,7 @@ jobs:
             };
             log(`Push payload (${JSON.stringify(pushPayload).length} bytes):`);
             log(JSON.stringify(pushPayload, null, 2));
+
             try {
               const ac = new AbortController();
               const t = setTimeout(() => ac.abort(), 15000);
@@ -1279,12 +1466,15 @@ jobs:
                 body: JSON.stringify(pushPayload)
               });
               clearTimeout(t);
+
               let txt = '';
               try { txt = await r.text(); } catch {}
               let resJson = null;
               try { resJson = JSON.parse(txt); } catch {}
+
               log('Push HTTP Status:', r.status);
               log('Push raw response:', (txt || '(empty)').slice(0, 800));
+
               const isConfirmed = r.ok && (
                 !resJson ||
                 resJson.status === 'ok' ||
@@ -1296,6 +1486,7 @@ jobs:
                 resJson.ok === true
               );
               log(`Confirmation check: http.ok=${r.ok} json=${resJson ? 'yes' : 'no'} -> ${isConfirmed ? 'CONFIRMED' : 'NOT confirmed'}`);
+
               if (isConfirmed) {
                 log(`✅ SUCCESS: Worker acknowledged receipt of ${pushIdeas.length} idea(s).`);
                 if (resJson) log('Worker Response Payload:', JSON.stringify(resJson));
@@ -1340,6 +1531,7 @@ jobs:
             step('STEP 10: Push');
             log('Push skipped (no WORKER_PUSH_URL or PUSH_TOKEN).');
           }
+
           if (!gistOk) process.exitCode = 1;   // final gist state decides, not an intermediate failure
           log('');
           log(`═══ Analysis complete (exitCode=${process.exitCode || 0}, gistOk=${gistOk}) ═══`);
