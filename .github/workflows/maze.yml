@@ -61,7 +61,7 @@ jobs:
           'use strict';
           const crypto = require('crypto');
           const WebSocket = require('ws');
-          const VERSION = '4.8.0';
+          const VERSION = '4.8.1';
           const UA = `trend-analyzer/${VERSION}`;
           const log = (...a) => console.log('[analyzer]', ...a);
           const J = (o, n = 400) => { let s; try { s = JSON.stringify(o); } catch { s = String(o); } return s && s.length > n ? s.slice(0, n) + '…' : s; };
@@ -90,9 +90,9 @@ jobs:
           const WATCH_POOL = Math.max(TOP_N, Math.min(30, Number(process.env.WATCH_POOL || '10')));
           const POLL_MS = 10000;
           const WS_STALE_MS = 15000;
-          const WS_FIRST_MSG_TIMEOUT_MS = 12000; // no data this long after connect -> try next WS endpoint
+          const WS_FIRST_MSG_TIMEOUT_MS = 12000;
           const WS_MAX_RECONNECTS = 5;
-          const WS_STRIKE_GAP_MS = 1000;         // a WS "strike" counts at most once per second (bookTicker is very chatty)
+          const WS_STRIKE_GAP_MS = 1000;
           const DEBOUNCE_TICKS = 2;
           const REST_FALLBACK_TICKS = 2;
           const TICKLOG_CAP = 60;
@@ -110,7 +110,7 @@ jobs:
           const REVERSE_MARGIN_PCT = Math.max(0, Number(process.env.REVERSE_MARGIN_PCT || '0.6'));
           const MAX_ADVERSE_GUARD_RAW = String(process.env.MAX_ADVERSE_GUARD || '').trim().toLowerCase();
           const IS_MAX_ADVERSE_GUARD = ['on', 'true', '1'].includes(MAX_ADVERSE_GUARD_RAW);
-          // --- Live source (default ON; 'off' restores original trend scan) ---
+          // --- Live source ---
           const LIVE_SOURCE_RAW = String(process.env.LIVE_SOURCE || 'on').trim().toLowerCase();
           const LIVE_MODE = !['off', 'false', '0'].includes(LIVE_SOURCE_RAW);
           // --- Pair gate ---
@@ -122,7 +122,7 @@ jobs:
           const PUSHED_KEEP_MS = Math.max(30 * 60e3, TTL_SEC * 1000 * 2);
           const sleep = ms => new Promise(r => setTimeout(r, ms));
           // ================================================================
-          //  HTTP HELPERS (failures are always logged)
+          //  HTTP HELPERS
           // ================================================================
           async function fetchJSON(url, ms = 15000) {
             const ac = new AbortController();
@@ -162,7 +162,7 @@ jobs:
           const exchNow = () => Date.now() + serverOffsetMs;
           const exchISO = () => new Date(exchNow()).toISOString();
           // ================================================================
-          //  GIST I/O  (v4.8: logs response body + rate-limit headers, retries, returns success flag)
+          //  GIST I/O
           // ================================================================
           async function readAnalysisGist() {
             try {
@@ -227,7 +227,7 @@ jobs:
             return false;
           }
           // ================================================================
-          //  BINANCE FUTURES REST  (v4.8: real bid/ask via bookTicker)
+          //  BINANCE FUTURES REST
           // ================================================================
           async function getBinanceTicker(symbol) {
             try {
@@ -267,7 +267,7 @@ jobs:
             return map;
           }
           // ================================================================
-          //  CORE: direction = compare current price vs last exit price
+          //  CORE: direction
           // ================================================================
           function computeDirection(trades, currentPrice) {
             if (!trades || !trades.length) return {
@@ -356,7 +356,6 @@ jobs:
             if (a.value < 0) return { side: 'short', via: `${a.key}<0` };
             return { side: null, via: 'none' };
           }
-          // v4.8: closed-leg side comes from the trade's own `side` field first (position side in worker 1 /pnl)
           function normalizeClosedLegs(pnlData) {
             const bySymbol = {};
             let kept = 0, sideUnknown = 0, pnlUnknown = 0, sideDerived = 0;
@@ -392,6 +391,12 @@ jobs:
             return bySymbol;
           }
           let closedLegs1 = {};
+          // ================================================================
+          //  PAIR GATE  — v4.8.1 FIX: live leg must be POSITIVE, not just
+          //  less-negative than the closed leg. A losing live leg that is
+          //  merely a smaller loss than the closed leg is NOT a winner and
+          //  must be blocked.
+          // ================================================================
           function evalPairGate(e) {
             const opp = e.side === 'long' ? 'short' : 'long';
             const floor = e.openedAt || (exchNow() - LEG_LOOKBACK_MS);
@@ -409,11 +414,20 @@ jobs:
             log(`    gate[4] using most recent matching leg: closed ${iso(leg.closedAt)} pnl=${leg.pnl ?? 'n/a'}`);
             if (leg.pnl === null) return { pass: false, reason: 'closed_leg_pnl_unknown', closedPnl: null, closedAt: leg.closedAt };
             if (e.livePnl === null) return { pass: false, reason: 'live_pnl_unknown', closedPnl: leg.pnl, closedAt: leg.closedAt };
-            log(`    gate[5] compare livePnl=${e.livePnl} vs closedLegPnl=${leg.pnl} -> ${e.livePnl > leg.pnl ? 'live is GREATER' : 'live is NOT greater'}`);
-            if (e.livePnl > leg.pnl) {
-              return { pass: true, reason: 'live_pnl_greater_than_closed_leg', closedPnl: leg.pnl, closedAt: leg.closedAt };
+            // ---- FIX: live leg must be strictly positive AND greater than closed leg ----
+            const liveIsPositive = e.livePnl > 0;
+            const liveIsGreater  = e.livePnl > leg.pnl;
+            log(`    gate[5] livePnl=${e.livePnl} positive=${liveIsPositive} vs closedLegPnl=${leg.pnl} greater=${liveIsGreater}`);
+            if (!liveIsPositive) {
+              log(`    gate[5] BLOCK: live leg is not profitable (livePnl=${e.livePnl} <= 0)`);
+              return { pass: false, reason: 'live_pnl_not_positive', closedPnl: leg.pnl, closedAt: leg.closedAt };
             }
-            return { pass: false, reason: 'live_pnl_not_greater', closedPnl: leg.pnl, closedAt: leg.closedAt };
+            if (!liveIsGreater) {
+              log(`    gate[5] BLOCK: live pnl not greater than closed leg pnl`);
+              return { pass: false, reason: 'live_pnl_not_greater', closedPnl: leg.pnl, closedAt: leg.closedAt };
+            }
+            log(`    gate[5] PASS: live leg is profitable AND greater than closed leg`);
+            return { pass: true, reason: 'live_pnl_positive_and_greater_than_closed_leg', closedPnl: leg.pnl, closedAt: leg.closedAt };
           }
           function buildLiveSelection() {
             const considered = [];
@@ -482,7 +496,7 @@ jobs:
           log(`  TP_BPS=${TP_BPS_CFG} SL_BPS=${SL_BPS_CFG} MAX_SL_BPS=${MAX_SL_BPS} MIN_MOVE_BPS=${MIN_MOVE_BPS} NOTIONAL=${NOTIONAL}`);
           log(`  PNL_LIMIT=${PNL_LIMIT} cooldown=${TTL_SEC}s pollMs=${POLL_MS} wsStaleMs=${WS_STALE_MS} debounceTicks=${DEBOUNCE_TICKS} (1 strike max per ${WS_STRIKE_GAP_MS}ms) restFallbackTicks=${REST_FALLBACK_TICKS}`);
           log(`  Worker2 URL configured: ${WORKER_URL_2 ? 'yes' : 'no'} | Push configured: ${PUSH_URL && PUSH_TOKEN ? 'yes' : 'no'} | Binance REST: ${BINANCE_PUBLIC} | Binance WS base: ${BINANCE_WS_BASE}`);
-          log(`  Flow: ${LIVE_MODE ? `LIVE positions of worker 1 ${IS_PAIR_GATE ? '+ PAIR GATE (closed opposite leg & live pnl > closed pnl)' : '(no gate)'} -> score -> watch -> guard -> cooldown -> topN` : 'ORIGINAL trend scan (+ fallback to worker 1)'}`);
+          log(`  Flow: ${LIVE_MODE ? `LIVE positions of worker 1 ${IS_PAIR_GATE ? '+ PAIR GATE (closed opposite leg & live pnl > 0 & live pnl > closed pnl)' : '(no gate)'} -> score -> watch -> guard -> cooldown -> topN` : 'ORIGINAL trend scan (+ fallback to worker 1)'}`);
           step('STEP 0b: Exchange time sync + previous gist');
           await syncServerTime();
           const prev = await readAnalysisGist();
@@ -494,7 +508,6 @@ jobs:
             const ageS = Math.round((Date.now() - pushedPrev[k]) / 1000);
             log(`  cooldown key ${k}: pushed ${ageS}s ago -> ${ageS < TTL_SEC ? `ACTIVE (${TTL_SEC - ageS}s left)` : 'expired'}`);
           }
-          // ---- STEP 1: Fetch trades ----
           step('STEP 1: Fetch worker data');
           let pnlData = [];
           let stateData = {};
@@ -566,9 +579,6 @@ jobs:
           const arrow = d => d === 'long' ? '🔼 UP' : d === 'short' ? '🔽 DOWN' : d === 'n/a' ? '— N/A' : '⏸ FLAT';
           // ================================================================
           //  WATCH PHASE ENGINE
-          //  v4.8: WS uses bookTicker (real bid/ask), accepts combined AND raw message shapes,
-          //        counts every raw message, logs the first raw one, and auto-switches to the
-          //        next WS endpoint if nothing arrives; reconnects if the socket closes.
           // ================================================================
           async function runWatchPhase(pool, tag) {
             const watch = pool.map(c => {
@@ -609,11 +619,10 @@ jobs:
               w.elimReason = reason;
               log(`  ❌ ${tag}${w.symbol} ${w.side.toUpperCase()} ELIMINATED @ ${price} reason=${reason} maxAdverse=${w.maxAdversePct.toFixed(3)}%`);
             };
-            // ---- WebSocket manager ----
             const streams = watch.map(w => `${w.symbol.toLowerCase()}@bookTicker`).join('/');
             const wsCandidates = [
-              `${BINANCE_WS_BASE}/stream?streams=${streams}`,         // legacy combined-stream path
-              `${BINANCE_WS_BASE}/public/stream?streams=${streams}`   // newer routed "public" path
+              `${BINANCE_WS_BASE}/stream?streams=${streams}`,
+              `${BINANCE_WS_BASE}/public/stream?streams=${streams}`
             ];
             let ws = null, wsAlive = false, pingTimer = null, wsEverConnected = false;
             let wsIdx = 0, wsRawTotal = 0, wsConnRaw = 0, wsConnClosed = false, wsStartedAt = 0;
@@ -646,8 +655,8 @@ jobs:
                 wsRawTotal++; wsConnRaw++;
                 if (wsRawTotal === 1) log(`  ${tag}WS first raw message: ${raw.toString().slice(0, 300)}`);
                 let msg; try { msg = JSON.parse(raw.toString()); } catch { return; }
-                const d = (msg && msg.data) ? msg.data : msg;   // combined {stream,data} or raw payload
-                if (!d || !d.s) return;                         // subscription acks etc.
+                const d = (msg && msg.data) ? msg.data : msg;
+                if (!d || !d.s) return;
                 const w = byId.get(d.s);
                 if (!w || w.eliminated) return;
                 w.wsMsgs++;
@@ -706,7 +715,6 @@ jobs:
               }
             };
             openWs();
-            // ---- REST: independent confirmation + fallback poller ----
             let polls = 0;
             const endAt = Date.now() + WATCH_MIN * 60e3;
             while (true) {
@@ -793,7 +801,6 @@ jobs:
               res.status = 'insufficient_data';
               return res;
             }
-            // ---- STEP 2: symbols ----
             let commonSymbols;
             let liveMap = null;
             if (LIVE_MODE) {
@@ -830,7 +837,6 @@ jobs:
               }
             }
             res.commonSymbols = commonSymbols;
-            // ---- STEP 3: prices ----
             step(`${tag}STEP 3: Fetch current prices`);
             const tickers = {};
             for (const sym of commonSymbols) {
@@ -839,7 +845,6 @@ jobs:
               if (tickers[sym]) log(`  ${sym}: last=$${tickers[sym].lastPrice} bid=${tickers[sym].bid} ask=${tickers[sym].ask} vol24h=${Math.round(tickers[sym].turnover24h)}`);
               else log(`  ${sym}: ticker fetch FAILED — symbol will be skipped`);
             }
-            // ---- STEP 4: direction, agreement, open-pos, cooldown ----
             step(`${tag}STEP 4: Trend table (lastExit vs current)`);
             const rows = res.rows;
             const perSymbolDebug = res.perSymbolDebug;
@@ -915,7 +920,6 @@ jobs:
               const ag = r.agree ? '✅' : '❌';
               log(`${sym} | ${sd} | ${lp} | ${cp} | ${w1e} | ${w2e} | ${cur} | ${mv} | ${t1} | ${t2} | ${sc} | ${ag}     | ${r.skip || '-'}`);
             }
-            // ---- STEP 5: score + rank -> pool ----
             step(`${tag}STEP 5: Score + rank candidates`);
             candidates.sort((a, b) => b.score - a.score);
             candidates.forEach((c, i) => {
@@ -925,12 +929,10 @@ jobs:
             const pool = candidates.slice(0, WATCH_POOL);
             res.pool = pool;
             log(`Watch pool: ${pool.length} candidate(s) of ${candidates.length}`);
-            // ---- STEP 6: watch phase ----
             step(`${tag}STEP 6: Watch phase (${WATCH_MIN} min, artificial SL ${ARTIFICIAL_SL_PCT}%, dual-source confirm)`);
             const { watch, polls, wsConnected, wsRawTotal } = await runWatchPhase(pool, tag);
             res.watch = watch;
             res.watchMeta = { polls, wsConnected, wsRawTotal: wsRawTotal || 0 };
-            // ---- STEP 7: survivors ----
             step(`${tag}STEP 7: Select top N from survivors`);
             try {
               const st2 = await fetchRetry(`${WORKER_URL}/json`, 2, 300);
@@ -1057,7 +1059,7 @@ jobs:
             res.finalIdeas = finalIdeas;
             return res;
           }
-          // ---- Run primary pass, then fallback if nothing to push (original flow only) ----
+          // ---- Run primary pass ----
           let result = await runPass(WORKER_MODE, false);
           let fallbackUsed = false;
           const primarySummary = {
@@ -1087,7 +1089,7 @@ jobs:
           }
           const { commonSymbols, rows, perSymbolDebug, candidates, pool, watch, survivors, finalIdeas, watchMeta, adverseGuardDropped } = result;
           // ================================================================
-          //  REVERSE (2-tier)
+          //  REVERSE
           // ================================================================
           step(`STEP 8: Reverse mode (${IS_REVERSE ? 'ON' : 'OFF'})`);
           const reverseSkippedSymbols = [];
@@ -1126,7 +1128,6 @@ jobs:
           pushIdeas.forEach((i, n) => {
             log(`  #${n + 1} ${i.symbol} ${i.side.toUpperCase()} entry=${i.entry} tp=${i.tp_abs} sl=${i.sl_abs} score=${i.score_bps}bps livePnl=${i.live_pnl ?? 'n/a'} closedLegPnl=${i.closed_leg_pnl ?? 'n/a'}${i.hedge_leg ? ' (hedge leg)' : ''}`);
           });
-          // ---- Funnel ----
           step('FUNNEL SUMMARY');
           log(`  Open positions at start    : ${initialOpenCount}`);
           log(`  Open positions after watch : ${positions.length}`);
@@ -1141,7 +1142,6 @@ jobs:
           log(`  Survivors (after checks)   : ${survivors.length}${IS_MAX_ADVERSE_GUARD ? ` (guard dropped ${adverseGuardDropped.length})` : ''}`);
           log(`  Ideas built                : ${finalIdeas.length}`);
           log(`  Ideas after reverse        : ${pushIdeas.length}`);
-          // ---- STEP 9: Write analysis gist ----
           step('STEP 9: Write analysis Gist');
           const pushedNext = {};
           for (const [k, ts] of Object.entries(pushedPrev)) {
@@ -1219,7 +1219,6 @@ jobs:
           };
           let gistOk = await writeAnalysisGist(output);
           log(gistOk ? 'Analysis Gist written.' : '⚠ Analysis Gist NOT written (see status/body above).');
-          // ---- STEP 10: Push ideas to worker & confirm receipt ----
           if (PUSH_URL && PUSH_TOKEN && pushIdeas.length > 0) {
             step('STEP 10: Push ideas to worker & confirm receipt');
             const pushPayload = {
@@ -1340,7 +1339,7 @@ jobs:
             step('STEP 10: Push');
             log('Push skipped (no WORKER_PUSH_URL or PUSH_TOKEN).');
           }
-          if (!gistOk) process.exitCode = 1;   // final gist state decides, not an intermediate failure
+          if (!gistOk) process.exitCode = 1;
           log('');
           log(`═══ Analysis complete (exitCode=${process.exitCode || 0}, gistOk=${gistOk}) ═══`);
           })().catch(e => { console.error('[analyzer] FATAL', e); process.exit(1); });
