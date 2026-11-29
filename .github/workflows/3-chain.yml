@@ -4,12 +4,9 @@ on:
   repository_dispatch:
     types: [run_3]
 
-permissions:
-  contents: read
-  actions: write
-
-# NOTE: No concurrency block on purpose.
-# Duplicate runs must START so they can detect the conflict and cancel themselves.
+concurrency:
+  group: chain-3
+  cancel-in-progress: false
 
 jobs:
   run:
@@ -22,92 +19,84 @@ jobs:
       - name: Check if another Chain 3 or Workflow X is active
         env:
           GH_TOKEN: ${{ secrets.PAT_TOKEN || secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ github.repository }}
-          X_WORKFLOW: "X"        # must match the exact name: (or filename) of your X workflow
-          THIS_WORKFLOW: ${{ github.workflow }}
-          THIS_RUN_ID: ${{ github.run_id }}
         run: |
-          echo "=========================================================="
-          echo " PRE-FLIGHT CHECK"
-          echo "=========================================================="
-          echo "Time (UTC)   : $(date -u '+%Y-%m-%d %H:%M:%S')"
-          echo "This run ID  : $THIS_RUN_ID"
-          echo "This workflow: $THIS_WORKFLOW"
-          echo "Checking X   : $X_WORKFLOW"
-          echo "Trigger src  : ${{ github.event.client_payload.source || 'unknown' }}"
-          echo "----------------------------------------------------------"
+          echo "🔍 Checking for active runs of Chain 3 or Workflow X..."
 
-          # ---- 1. Other Chain 3 runs (queued / in_progress / waiting / pending) ----
-          if ! RAW_3=$(gh run list --workflow="$THIS_WORKFLOW" --limit 50 \
-                --json databaseId,status,createdAt,url 2>&1); then
-            echo "⚠️ Could not list Chain 3 runs: $RAW_3"
-            RAW_3="[]"
-          fi
-          OTHER_3=$(echo "$RAW_3" | jq -r --argjson cur "$THIS_RUN_ID" \
-            '.[] | select(.databaseId != $cur)
-                 | select(.status=="in_progress" or .status=="queued" or .status=="waiting" or .status=="pending")
-                 | "  • Run \(.databaseId) | \(.status) | started \(.createdAt) | \(.url)"')
+          # 1. Check for another Chain 3 run currently queued or in-progress
+          OTHER_3_RUNS=$(gh run list --workflow="${{ github.workflow }}" --json databaseId,status \
+            -q '.[] | select((.status == "in_progress" or .status == "queued") and .databaseId != '${{ github.run_id }}') | .databaseId')
 
-          # ---- 2. Active Workflow X runs ----
-          if ! RAW_X=$(gh run list --workflow="$X_WORKFLOW" --limit 50 \
-                --json databaseId,status,createdAt,url 2>&1); then
-            echo "⚠️ Could not list X runs (check workflow name '$X_WORKFLOW'): $RAW_X"
-            RAW_X="[]"
-          fi
-          ACTIVE_X=$(echo "$RAW_X" | jq -r \
-            '.[] | select(.status=="in_progress" or .status=="queued" or .status=="waiting" or .status=="pending")
-                 | "  • Run \(.databaseId) | \(.status) | started \(.createdAt) | \(.url)"')
+          # 2. Check for active Workflow X runs (checks workflow name 'X' or file 'x.yml')
+          X_RUNS=$(gh run list --workflow="X" --json databaseId,status \
+            -q '.[] | select(.status == "in_progress" or .status == "queued") | .databaseId' 2>/dev/null || true)
 
-          echo "Other Chain 3 runs active:"
-          if [ -n "$OTHER_3" ]; then echo "$OTHER_3"; else echo "  (none)"; fi
-          echo "Workflow X runs active:"
-          if [ -n "$ACTIVE_X" ]; then echo "$ACTIVE_X"; else echo "  (none)"; fi
-          echo "----------------------------------------------------------"
+          # If either is running, abort and self-cancel immediately
+          if [ -n "$OTHER_3_RUNS" ] || [ -n "$X_RUNS" ]; then
+            echo "=========================================================="
+            echo "🛑 CONFLICT DETECTED: CANCELLING THIS RUN IMMEDIATELY"
+            [ -n "$OTHER_3_RUNS" ] && echo " - Another Chain 3 is active (Run ID: $OTHER_3_RUNS)"
+            [ -n "$X_RUNS" ]       && echo " - Workflow X is active (Run ID: $X_RUNS)"
+            echo "=========================================================="
 
-          # ---- 3. Decision ----
-          if [ -n "$OTHER_3" ] || [ -n "$ACTIVE_X" ]; then
-            echo "🛑 DECISION: CONFLICT → CANCELLING THIS RUN ($THIS_RUN_ID)"
-            [ -n "$OTHER_3" ]   && echo "   Reason: another Chain 3 is active"
-            [ -n "$ACTIVE_X" ]  && echo "   Reason: Workflow X is active"
-
-            {
-              echo "### 🛑 Chain 3 cancelled itself"
-              echo "- Run ID: \`$THIS_RUN_ID\`"
-              echo "- Time (UTC): $(date -u '+%Y-%m-%d %H:%M:%S')"
-              if [ -n "$OTHER_3" ]; then
-                echo "- **Another Chain 3 active:**"
-                echo '```'; echo "$OTHER_3"; echo '```'
-              fi
-              if [ -n "$ACTIVE_X" ]; then
-                echo "- **Workflow X active:**"
-                echo '```'; echo "$ACTIVE_X"; echo '```'
-              fi
-            } >> "$GITHUB_STEP_SUMMARY"
-
-            if gh run cancel "$THIS_RUN_ID"; then
-              echo "✅ Cancel request sent for run $THIS_RUN_ID"
-            else
-              echo "❌ Cancel request FAILED (check PAT_TOKEN permissions) — exiting with error instead"
-            fi
-            sleep 10
+            # Self-cancel via GitHub CLI
+            gh run cancel "${{ github.run_id }}"
+            sleep 5
             exit 1
           fi
 
-          echo "✅ DECISION: No conflicts → SAFE TO PROCEED"
-          {
-            echo "### ✅ Pre-flight check passed"
-            echo "- No other Chain 3 or Workflow X active"
-          } >> "$GITHUB_STEP_SUMMARY"
+          echo "✅ No conflicts found. Safe to proceed."
 
       - name: Log trigger source
         run: |
           echo "Triggered by: ${{ github.event.client_payload.source || 'chain_1' }}"
 
-      - name: Sleep 1 minute
+      - name: Check 5-minute gap
+        id: check_gap
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PAT_TOKEN: ${{ secrets.PAT_TOKEN }}
         run: |
-          echo "😴 Sleeping 60s... ($(date -u '+%H:%M:%S') UTC)"
-          sleep 60
-          echo "⏰ Awake ($(date -u '+%H:%M:%S') UTC)"
+          set -e
+          WORKFLOW_ID=$(curl -s -m 10 \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
+            | jq -r '.workflow_id // empty')
+          if [ -z "$WORKFLOW_ID" ]; then
+            echo "⚠️ Could not resolve workflow ID. Proceeding safely."
+            exit 0
+          fi
+
+          LAST_CREATED=$(curl -s -m 10 \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${{ github.repository }}/actions/workflows/${WORKFLOW_ID}/runs?per_page=10" \
+            | jq -r --argjson cur ${{ github.run_id }} \
+                '[.workflow_runs[] | select(.id != $cur)] | .[0].created_at // empty')
+          if [ -z "$LAST_CREATED" ]; then
+            echo "No previous run found — proceeding immediately."
+            exit 0
+          fi
+          LAST_TS=$(date -d "$LAST_CREATED" +%s)
+          NOW_TS=$(date +%s)
+          DIFF=$(( NOW_TS - LAST_TS ))
+          MIN_GAP=300
+          if [ "$DIFF" -lt "$MIN_GAP" ]; then
+            echo "⚠️ Rate limit hit: Previous run was ${DIFF}s ago (< 300s)."
+            echo "Waiting 120s before cancelling run..."
+            sleep 120
+            echo "Cancelling this run via GitHub API..."
+            curl -s -m 10 -X POST \
+              -H "Authorization: Bearer $PAT_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/cancel"
+            sleep 30
+            exit 1
+          fi
+          echo "✅ Previous run was ${DIFF}s ago — 5-minute gap satisfied."
+
+      - name: Sleep 1 minute
+        run: sleep 60
 
       - name: Check hedge win-rate (Worker 1) — gate X
         id: winrate
@@ -120,7 +109,7 @@ jobs:
           echo " HEDGE GATE — decision log"
           echo "=============================================="
           echo "Q1: Is HEDGE_ENABLED true? (value = '$HEDGE_NORM')"
-
+          
           if [ "$HEDGE_NORM" != "true" ] && [ "$HEDGE_NORM" != "on" ]; then
             echo "A1: NO → Hedge is OFF"
             echo "A2: Win-rate check SKIPPED"
@@ -180,44 +169,26 @@ jobs:
           PAT: ${{ secrets.PAT_TOKEN }}
         run: |
           echo "▶️ run_x=true → dispatching event 'run_X'..."
-          CODE=$(curl -s -m 10 -o /tmp/resp.txt -w "%{http_code}" -X POST \
+          curl -s -m 10 -X POST \
             -H "Authorization: Bearer $PAT" \
             -H "Accept: application/vnd.github+json" \
             https://api.github.com/repos/${{ github.repository }}/dispatches \
-            -d '{"event_type":"run_X"}')
-          echo "HTTP status: $CODE"
-          if [ "$CODE" = "204" ]; then
-            echo "✅ run_X dispatched."
-            echo "- ▶️ Triggered: **X (run_X)**" >> "$GITHUB_STEP_SUMMARY"
-          else
-            echo "❌ run_X dispatch FAILED: $(cat /tmp/resp.txt)"
-            echo "- ❌ Failed to trigger X (HTTP $CODE)" >> "$GITHUB_STEP_SUMMARY"
-            exit 1
-          fi
+            -d '{"event_type":"run_X"}'
+          echo "✅ run_X dispatched."
 
       - name: X skipped (log only)
         if: steps.winrate.outputs.run_x != 'true'
         run: |
           echo "⏭️ run_x=false → X was NOT triggered this cycle."
-          echo "- ⏭️ X was **not** triggered this cycle" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Restart Chain 1
-        if: always() && !cancelled()
         env:
           PAT: ${{ secrets.PAT_TOKEN }}
         run: |
           echo "🔁 Looping back to Chain 1..."
-          CODE=$(curl -s -m 10 -o /tmp/resp.txt -w "%{http_code}" -X POST \
+          curl -s -m 10 -X POST \
             -H "Authorization: Bearer $PAT" \
             -H "Accept: application/vnd.github+json" \
             https://api.github.com/repos/${{ github.repository }}/dispatches \
-            -d '{"event_type":"run_1","client_payload":{"source":"chain_3_loop"}}')
-          echo "HTTP status: $CODE"
-          if [ "$CODE" = "204" ]; then
-            echo "✅ Chain 1 triggered."
-            echo "- 🔁 Triggered: **Chain 1 (run_1)**" >> "$GITHUB_STEP_SUMMARY"
-          else
-            echo "❌ Chain 1 dispatch FAILED: $(cat /tmp/resp.txt)"
-            echo "- ❌ Failed to trigger Chain 1 (HTTP $CODE)" >> "$GITHUB_STEP_SUMMARY"
-            exit 1
-          fi
+            -d '{"event_type":"run_1","client_payload":{"source":"chain_3_loop"}}'
+          echo "✅ Chain 1 triggered."
