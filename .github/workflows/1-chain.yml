@@ -1,45 +1,37 @@
-0
-name: "1 — Chain Starter"
-
+name: Restarter
 on:
   repository_dispatch:
-    types: [run_1]
-  workflow_dispatch: {}
-
-permissions:
-  contents: read
-
+    types: [run_restarter]
 concurrency:
-  group: chain-1
-  cancel-in-progress: true
-
+  group: restarter
+  cancel-in-progress: true   # a fresh Restarter always replaces the previous one
 jobs:
-  work:
+  run:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
-
+    timeout-minutes: 45
     steps:
-      - name: Setup Node 20
-        uses: actions/setup-node@v4
-        with:
-          node-version: 20
-
-      - name: Do work (~20 min)
-        shell: bash
+      - name: Log start
         run: |
-          echo "[1] Starting work..."
-          # ── PUT YOUR REAL LOGIC HERE ──
-          sleep 1200
-          echo "[1] Work complete."
+          echo "🕐 Restarter started at $(date -u)."
+          echo "Restarter will wait 40 minutes, then trigger Chain 3."
 
-      - name: Trigger Workflow 2
-        if: always()
-        shell: bash
+      - name: Wait 40 minutes
+        run: sleep 2400
+
+      - name: Restarter triggers Chain 3
+        env:
+          PAT: ${{ secrets.PAT_TOKEN }}
         run: |
-          echo "[1] Dispatching run_2 ..."
-          curl -sS -X POST \
+          echo "⏰ Restarter wait complete — triggering Chain 3..."
+          HTTP_CODE=$(curl -s -o response.json -w "%{http_code}" -m 10 -X POST \
+            -H "Authorization: Bearer $PAT" \
             -H "Accept: application/vnd.github+json" \
-            -H "Authorization: Bearer ${{ secrets.PAT_TOKEN }}" \
-            "https://api.github.com/repos/${{ github.repository }}/dispatches" \
-            -d '{"event_type":"run_2"}'
-          echo "[1] Dispatched."
+            https://api.github.com/repos/${{ github.repository }}/dispatches \
+            -d '{"event_type":"run_3","client_payload":{"source":"restarter"}}')
+          echo "HTTP status: $HTTP_CODE"
+          cat response.json 2>/dev/null || true
+          if [ "$HTTP_CODE" != "204" ]; then
+            echo "❌ Restarter failed to trigger Chain 3! HTTP $HTTP_CODE"
+            exit 1
+          fi
+          echo "✅ Restarter successfully triggered Chain 3."
