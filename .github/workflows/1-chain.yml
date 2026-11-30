@@ -19,7 +19,7 @@ concurrency:
 jobs:
   work:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 85
     steps:
       - name: Log Startup & Verify Cancellation
         run: |
@@ -36,7 +36,7 @@ jobs:
         run: |
           echo "[1] Starting work..."
           # ── PUT YOUR REAL LOGIC HERE ──
-          sleep 2400              # 2400 s = 40 min
+          sleep 4800              # 2400 s = 40 min
           echo "[1] Work complete."
 
       - name: Trigger Chain 3 (Bypassing Chain 2)
