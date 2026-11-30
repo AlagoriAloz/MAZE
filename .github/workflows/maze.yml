@@ -193,7 +193,7 @@ jobs:
           const microprice=(bid,ask,qb,qa)=>{ const d=(qb||1)+(qa||1); return (ask*qb + bid*qa)/d; };
           const ofiProxy=(d0,d1)=>{ const lev=(side,d)=>d?.[side]?.slice(0,3).map(x=>+x[1]||0)||[]; const sum=a=>a.reduce((x,y)=>x+y,0); if(!d0||!d1) return 0; return (sum(lev("bids",d1))-sum(lev("bids",d0))) - (sum(lev("asks",d1))-sum(lev("asks",d0))); };
           const bookSlope=(depth, mid)=>{ const toPts=(levels)=>{ let cum=0; const pts=[]; for(const [ps,qs] of (levels||[])){ const p=+ps,q=+qs; if(!(p>0&&q>0)) continue; cum+=p*q; const x=Math.log(Math.abs(p-mid)/mid + 1e-6), y=Math.log(cum+1); pts.push([x,y]); if(pts.length>=10) break; } return pts; }; if(!depth?.asks?.length||!depth?.bids?.length||!(mid>0)) return { slope:0, r2:0 }; const pts=toPts(depth.asks).concat(toPts(depth.bids)); if(pts.length<6) return { slope:0, r2:0 }; const xs=pts.map(p=>p[0]), ys=pts.map(p=>p[1]), mx=mean(xs), my=mean(ys); let num=0,den=0,vy=0; for(let i=0;i<xs.length;i++){ const dx=xs[i]-mx, dy=ys[i]-my; num+=dx*dy; den+=dx*dx; vy+=dy*dy; } return { slope: den>1e-9? num/den : 0, r2: den>1e-9 && vy>1e-9? (num*num)/(den*vy):0 }; };
-          const reasonBuilder=(ctx)=>{ const out=[]; if(ctx.shadow_clean_score!=null) out.push({ factor:"Shadow30m_Clean", value:+(ctx.shadow_clean_score).toFixed(0), contribution:+((ctx.shadow_clean_score-50)*0.6).toFixed(1) }); if((ctx.vol_1h_pct||0)>=1.5) out.push({ factor:"Vol_1h_pct", value:+(ctx.vol_1h_pct||0).toFixed(2), contribution:+Math.min(20,(ctx.vol_1h_pct)*5).toFixed(1) }); if((ctx.funding_rate||0)>=0.0003) out.push({ factor:"Funding", value:+(ctx.funding_rate*100||0).toFixed(3), contribution:+Math.min(15, ctx.funding_rate*10000).toFixed(1) }); if((ctx.oi_delta_pct||0)>=5) out.push({ factor:"OI_delta_pct", value:+(ctx.oi_delta_pct||0).toFixed(1), contribution:+Math.min(12,(ctx.oi_delta_pct)*0.8).toFixed(1) }); if((ctx.volume_1h_usd||0)>=30000000) out.push({ factor:"Volume_1h", value:Math.round((ctx.volume_1h_usd||0)/1000000)+"M", contribution:+Math.min(10, (ctx.volume_1h_usd||0)/10000000).toFixed(1) }); if((ctx.basis_bps||0)>5) out.push({ factor:"Basis_bps", value:+(ctx.basis_bps||0).toFixed(1), contribution:+Math.min(8, ctx.basis_bps*0.5).toFixed(1) }); return out.sort((a,b)=>Math.abs(b.contribution)-Math.abs(a.contribution)).slice(0,5); };
+          const reasonBuilder=(ctx)=>{ const out=[]; if((ctx.vol_1h_pct||0)>=1.5) out.push({ factor:"Vol_1h_pct", value:+(ctx.vol_1h_pct||0).toFixed(2), contribution:+Math.min(20,(ctx.vol_1h_pct)*5).toFixed(1) }); if((ctx.funding_rate||0)>=0.0003) out.push({ factor:"Funding", value:+(ctx.funding_rate*100||0).toFixed(3), contribution:+Math.min(15, ctx.funding_rate*10000).toFixed(1) }); if((ctx.oi_delta_pct||0)>=5) out.push({ factor:"OI_delta_pct", value:+(ctx.oi_delta_pct||0).toFixed(1), contribution:+Math.min(12,(ctx.oi_delta_pct)*0.8).toFixed(1) }); if((ctx.volume_1h_usd||0)>=30000000) out.push({ factor:"Volume_1h", value:Math.round((ctx.volume_1h_usd||0)/1000000)+"M", contribution:+Math.min(10, (ctx.volume_1h_usd||0)/10000000).toFixed(1) }); if((ctx.basis_bps||0)>5) out.push({ factor:"Basis_bps", value:+(ctx.basis_bps||0).toFixed(1), contribution:+Math.min(8, ctx.basis_bps*0.5).toFixed(1) }); if((ctx.shadow_clean_score||0)>=60) out.push({ factor:"Shadow30m_Clean", value: Math.round(ctx.shadow_clean_score||0), contribution:+Math.min(25, ((ctx.shadow_clean_score||0)-50)*0.5).toFixed(1) }); return out.sort((a,b)=>Math.abs(b.contribution)-Math.abs(a.contribution)).slice(0,5); };
           const cholesky=(A)=>{ const n=A.length; const L=Array.from({length:n},()=>Array(n).fill(0)); for(let i=0;i<n;i++){ for(let j=0;j<=i;j++){ let s=0; for(let k=0;k<j;k++) s+=L[i][k]*L[j][k]; const v=A[i][j]-s; if(i===j){ if(v<=1e-12) return null; L[i][j]=Math.sqrt(Math.max(v,1e-12)); } else L[i][j]=v/(L[j][j]||1e-12); } } return L; };
           const choleskySafe=(S)=>{ const L=cholesky(S); if(L) return L; const n=S.length; const Sc=S.map((r,i)=> r.map((v,j)=> v + (i===j?1e-6:0))); return cholesky(Sc); };
           const sampleMultiT=(muVec,Sigma,df=6,M=1000)=>{ const n=muVec.length; const L=choleskySafe(Sigma); if(!L) return []; const out=[]; for(let m=0;m<M;m++){ const z=Array(n).fill(0).map(()=>randn()); const y=Array(n).fill(0); for(let i=0;i<n;i++){ let s=0; for(let k=0;k<i;k++) s+=L[i][k]*z[k]; y[i]=s; } let chi=0; for(let i=0;i<df;i++){ const zc=randn(); chi+=zc*zc; } const scale=Math.sqrt(df/Math.max(1e-9,chi)); out.push(y.map((yi,i)=> (muVec[i]||0) + yi*scale)); } return out; };
@@ -206,7 +206,7 @@ jobs:
           const getCached=(map,key,ttl)=>{ const e=map.get(key); return e && (Date.now()-e.ts<ttl)? e.v : null; };
           const setCached=(map,key,v)=>map.set(key,{ v, ts: Date.now() });
           // ---------- Config / ENV ----------
-          const TARGET_EXCHANGE = "binance_futures";  // ← CHANGED for Binance
+          const TARGET_EXCHANGE = "binance_futures";  
           const MARKET_TYPE     = "futures";
           const MARGIN_MODE     = "isolated";
           const LEVERAGE        = 1;
@@ -217,9 +217,11 @@ jobs:
           const MEXC_SECRET_KEY = process.env.MEXC_SECRET_KEY || "";
           const MEXC_BASES=[process.env.MEXC_BASE,"https://api.mexc.com","https://www.mexc.com"].filter(Boolean);
           
-          // Binance Futures endpoints (public, no API key needed)
-          const BINANCE_FAPI = " https://lonely-manya-mazetofutures-c11b521d.koyeb.app/testnet";
-          const BINANCE_SPOT = " https://lonely-manya-mazetofutures-c11b521d.koyeb.app/testnet";
+          // Shared Proxy URL base
+          const PROXY_BASE = "https://6uavkdheat.apps.bot-hosting.cloud";
+          const BINANCE_FAPI = "https://lonely-manya-mazetofutures-c11b521d.koyeb.app/testnet";
+          const BINANCE_SPOT = "https://lonely-manya-mazetofutures-c11b521d.koyeb.app/testnet";
+          const BYBIT_V5 = "https://6uavkdheat.apps.bot-hosting.cloud";
           
           const MIN_TF_ALIGN=(Number(process.env.MIN_TF_ALIGN||"0.60"));
           let TF_WEIGHTS={}; try{ TF_WEIGHTS=JSON.parse(process.env.TF_WEIGHTS||"{}"); }catch{ TF_WEIGHTS={}; }
@@ -250,7 +252,7 @@ jobs:
           const EXP_LCB_MIN_BPS_BASE=Number(process.env.EXP_LCB_MIN_BPS||"12");
           const EMA_FAST=21, EMA_SLOW=50, ADX_P=14, ATR_P=14, K1M=240, K5M=300, K15M=300, K1H=300, K4H=300;
           const VWAP_5M_WIN=36, COST_BPS=Number(process.env.FEES_BPS||"10"), NOTIONAL=Number(process.env.NOTIONAL_USD||"300");
-          const DEPTH_LIMIT=Number(process.env.BINANCE_DEPTH_LIMIT||"20");  // ← CHANGED
+          const DEPTH_LIMIT=Number(process.env.BINANCE_DEPTH_LIMIT||"20");  
           const OBI_TOPN=Number(process.env.OBI_TOPN||"12");
           const COOLDOWN_MS=3*60*60*1000, FLIP_GUARD_MS=30*60*1000;
           const DD_24H_LIMIT_BPS=-150, DD_PEAK_LIMIT_BPS=-300;
@@ -285,8 +287,7 @@ jobs:
           const WEIGHT_FUNDING = 0.25;     // Funding rate
           const WEIGHT_OI_DELTA = 0.20;    // Open Interest change
           const WEIGHT_VOLUME = 0.15;      // 1h volume
-          // Stage 5 Shadow Dominance Weight (Most important factor for Top N)
-          const SHADOW_DOMINANCE_WEIGHT = 0.60; // 60% of final score driven by 30m 1m-candle shadow cleanliness
+          const SHADOW_DOMINANCE_WEIGHT = 0.60; // % of final confidence driven by candle-shadow cleanliness
           const CONFIG_HASH=(()=>{ try{
             const knobs={
               DIRECTION, MR_BREAKOUT_DC_N, MR_BREAKOUT_RET15_ATR, MR_LOCKOUT_SEC,
@@ -295,7 +296,8 @@ jobs:
               LONG_BOUNCE_SL_ATR, LONG_BOUNCE_TP_ATR, LONG_SIMILARITY_RHO, TOP_N, MAX_SPREAD_BPS,
               EXP_LCB_MIN_BPS_BASE, COST_BPS, NOTIONAL, DEPTH_LIMIT, OBI_TOPN, MIN_TF_ALIGN, TF_WEIGHTS,
               IDEAL_VOL_1H_PCT, IDEAL_FUNDING_RATE, IDEAL_OI_DELTA_PCT, IDEAL_VOLUME_1H_USD,
-              WEIGHT_VOL_1H, WEIGHT_FUNDING, WEIGHT_OI_DELTA, WEIGHT_VOLUME, SHADOW_DOMINANCE_WEIGHT
+              WEIGHT_VOL_1H, WEIGHT_FUNDING, WEIGHT_OI_DELTA, WEIGHT_VOLUME,
+              SHADOW_DOMINANCE_WEIGHT
             };
             return hashObj(knobs);
           }catch{ return "cfg-unknown"; } })();
@@ -431,7 +433,6 @@ jobs:
           async function getConversionRate() { return 1; }    // Stub
           // ---------- Binance Futures API Functions (Public, No Auth) ----------
           
-          // FIXED: Fetch all USDT perpetual symbols from Binance Futures
           async function fetchBinanceFuturesSymbols() {
             const cacheKey = "binance_futures_symbols";
             const cached = getCached(cache.binance, cacheKey, 300_000); // 5 min cache
@@ -474,6 +475,46 @@ jobs:
               log("fetchBinanceFuturesSymbols error:", e?.message || e);
               return [];
             }
+          }
+          async function fetchBybitLinearSymbols() {
+            const cacheKey = "bybit_linear_symbols";
+            const cached = getCached(cache.binance, cacheKey, 300_000); // 5 min cache
+            if (cached) return cached;
+            
+            const symbols = [];
+            let cursor = null;
+            
+            try {
+              while (true) {
+                let url = `${BYBIT_V5}/v5/market/instruments-info?category=linear&limit=1000`;
+                if (cursor) url += `&cursor=${cursor}`;
+                
+                const data = await getJSON(url, 20000, 2);
+                const list = data?.result?.list || [];
+                
+                if (list.length === 0) break;
+                
+                for (const s of list) {
+                  const sym = String(s.symbol || "").toUpperCase();
+                  const status = String(s.status || "").toLowerCase();
+                  
+                  if (!sym || !sym.endsWith("USDT")) continue;
+                  if (status !== "trading") continue;
+                  
+                  symbols.push(sym);
+                }
+                
+                cursor = data?.result?.nextPageCursor;
+                if (!cursor) break;
+              }
+            } catch (e) {
+              log("fetchBybitLinearSymbols error:", e?.message || e);
+            }
+            
+            const uniq = [...new Set(symbols)];
+            setCached(cache.binance, cacheKey, uniq);
+            log(`📊 Bybit linear: ${uniq.length} USDT symbols found`);
+            return uniq;
           }
           // Fetch 1h kline for price change % and volume
           async function fetchBinance1hKline(symbol) {
@@ -665,88 +706,78 @@ jobs:
               return null;
             }
           }
-          // NEW (Stage 5): Fetch last 30 minutes of 1m candles & compute direction-agnostic shadow cleanliness
           async function fetchBinance30m1mShadow(symbol) {
-            const cacheKey = `binance_30m1m_shadow_${symbol}`;
-            const cached = getCached(cache.binance, cacheKey, 15000);
+            const cacheKey = `binance_shadow30m_${symbol}`;
+            const cached = getCached(cache.binance, cacheKey, 30_000);
             if (cached) return cached;
-
+          
             try {
               const url = `${BINANCE_FAPI}/fapi/v1/klines?symbol=${symbol}&interval=1m&limit=30`;
               const data = await getJSON(url, 8000, 2);
-              if (!Array.isArray(data) || data.length === 0) {
-                return { shadow_ratio_30m: 0.5, shadow_clean_score: 50, shadow_mult: 1.0 };
-              }
-
+              if (!Array.isArray(data) || data.length < 5) return null;
+          
               const n = data.length;
-              let sumWeightedRatio = 0;
-              let sumWeights = 0;
-              let sumWeightedShadow = 0;
-              let sumWeightedRange = 0;
+              let sumWeightedRatio = 0, sumWeights = 0;
+              let sumWeightedShadow = 0, sumWeightedRange = 0;
               let heavyWickWeight = 0;
-
+              let sumRatio = 0, countRatio = 0;
+          
               for (let i = 0; i < n; i++) {
                 const k = data[i];
                 const open = +k[1];
                 const high = +k[2];
                 const low = +k[3];
                 const close = +k[4];
-
+          
                 const range = Math.max(0, high - low);
                 if (range <= 0) continue;
-
+          
                 const body = Math.abs(close - open);
-                // Total shadow = upper shadow + lower shadow = range - body
                 const shadow = Math.max(0, range - body);
                 const shadowRatio = clamp(shadow / range, 0, 1);
-
-                // Linear recency weight: recent 1m candles have up to 2x weight of oldest
+          
                 const w = 0.5 + 0.5 * ((i + 1) / n);
-
+          
                 sumWeightedRatio += w * shadowRatio;
                 sumWeights += w;
                 sumWeightedShadow += w * shadow;
                 sumWeightedRange += w * range;
                 if (shadowRatio > 0.70) heavyWickWeight += w;
+          
+                sumRatio += shadowRatio;
+                countRatio++;
               }
-
-              if (sumWeights <= 0 || sumWeightedRange <= 0) {
-                return { shadow_ratio_30m: 0.5, shadow_clean_score: 50, shadow_mult: 1.0 };
-              }
-
-              const meanShadowRatio = sumWeightedRatio / sumWeights;
-              const rangeWeightedShadowRatio = sumWeightedShadow / sumWeightedRange;
-              const severeWickFreq = heavyWickWeight / sumWeights;
-
-              // Composite shadow ratio (0 = pure body / zero shadow, 1 = 100% shadow)
+          
+              if (sumWeights <= 0 || countRatio === 0) return null;
+          
+              const rangeWeightedShadowRatio = clamp(sumWeightedShadow / Math.max(1e-9, sumWeightedRange), 0, 1);
+              const meanShadowRatio = sumRatio / countRatio;
+              const severeWickFreq = clamp(heavyWickWeight / sumWeights, 0, 1);
+          
               const compositeShadowRatio = clamp(
-                0.45 * rangeWeightedShadowRatio +
-                0.35 * meanShadowRatio +
-                0.20 * severeWickFreq,
+                0.5 * rangeWeightedShadowRatio +
+                0.3 * meanShadowRatio +
+                0.2 * severeWickFreq,
                 0, 1
               );
-
-              // Map composite shadow ratio [0.18 .. 0.82] -> Cleanliness Score [100 .. 0]
-              // Least shadow -> 100 (best), Most shadow -> 0 (worst)
+          
               const normClean = clamp((0.82 - compositeShadowRatio) / (0.82 - 0.18), 0, 1);
               const shadowCleanScore = Math.round(Math.pow(normClean, 1.15) * 100);
-
-              // Multiplier for confidence scaling (0.25x for heavy shadows up to 1.65x for ultra-clean bodies)
               const shadowMult = clamp(0.25 + 1.40 * normClean, 0.25, 1.65);
-
+          
               const result = {
+                symbol,
                 shadow_ratio_30m: +compositeShadowRatio.toFixed(4),
-                range_shadow_ratio_30m: +rangeWeightedShadowRatio.toFixed(4),
-                mean_shadow_ratio_30m: +meanShadowRatio.toFixed(4),
-                severe_wick_freq_30m: +severeWickFreq.toFixed(4),
-                shadow_clean_score: clamp(shadowCleanScore, 0, 100),
-                shadow_mult: +shadowMult.toFixed(3)
+                shadow_clean_score: shadowCleanScore,
+                shadow_mult: +shadowMult.toFixed(3),
+                severe_wick_freq: +severeWickFreq.toFixed(3),
+                ts: Date.now()
               };
-
+          
               setCached(cache.binance, cacheKey, result);
               return result;
             } catch (e) {
-              return { shadow_ratio_30m: 0.5, shadow_clean_score: 50, shadow_mult: 1.0 };
+              return null;
             }
           }
           // Calculate basis (futures premium over spot)
@@ -1543,30 +1574,38 @@ jobs:
             const calibHealth = validateCalibration(state);
             
             if(!todOK) reason="tod_gate";
-            // ========== DYNAMIC UNIVERSE FROM BINANCE FUTURES (NO VALIDATION NEEDED) ==========
-            log("📡 Fetching Binance Futures universe...");
+            // ========== DYNAMIC UNIVERSE FROM BINANCE FUTURES & BYBIT ==========
+            log("📡 Fetching Binance Futures and Bybit universe...");
             const binanceSymbols = await fetchBinanceFuturesSymbols();
+            const bybitSymbols = await fetchBybitLinearSymbols();
             
             if (!binanceSymbols || binanceSymbols.length === 0) {
               log("❌ No Binance Futures symbols found - cannot proceed");
               reason = "no_binance_symbols";
               throw new Error("No Binance Futures symbols available");
             }
+            const bybitSet = new Set(bybitSymbols);
+            const commonSymbols = binanceSymbols.filter(s => bybitSet.has(String(s.symbol).toUpperCase()));
             
-            log(`✅ Binance Futures universe: ${binanceSymbols.length} USDT perpetuals`);
+            log(`✅ Shared universe: ${commonSymbols.length} USDT perpetuals (Binance ∩ Bybit)`);
+            if (commonSymbols.length === 0) {
+              log("❌ No shared symbols found between Binance and Bybit - cannot proceed");
+              reason = "no_shared_symbols";
+              throw new Error("No shared symbols available");
+            }
             // DD/throttle
             const equityStats=(eq)=>{ const day=Date.now()-24*3600*1000; let pnl24=0,cum=0,peak=0,dd=0; for(const e of eq||[]){ if(e.ts_ms>=day) pnl24+=e.pnl_bps; cum+=e.pnl_bps; if(cum>peak) peak=cum; dd=Math.min(dd,cum-peak); } return { pnl24_bps:Math.round(pnl24), peak_dd_bps:Math.round(dd) }; };
             const { pnl24_bps, peak_dd_bps } = equityStats(state.equity);
             const throttle=(pnl24_bps<=DD_24H_LIMIT_BPS) || (peak_dd_bps<=DD_PEAK_LIMIT_BPS);
-            // ========== FETCH GOLDEN METRICS FOR ALL BINANCE SYMBOLS ==========
-            log("📊 Fetching golden metrics for all symbols...");
+            // ========== FETCH GOLDEN METRICS FOR ALL SHARED SYMBOLS ==========
+            log("📊 Fetching golden metrics for shared symbols...");
             
             const BATCH_SIZE = 15;
             const BATCH_DELAY = 300;
             const allMetrics = [];
             
-            for (let i = 0; i < binanceSymbols.length; i += BATCH_SIZE) {
-              const batch = binanceSymbols.slice(i, i + BATCH_SIZE);
+            for (let i = 0; i < commonSymbols.length; i += BATCH_SIZE) {
+              const batch = commonSymbols.slice(i, i + BATCH_SIZE);
               
               const batchResults = await Promise.all(
                 batch.map(async (sym) => {
@@ -1598,12 +1637,12 @@ jobs:
               }
               
               // Rate limit pause between batches
-              if (i + BATCH_SIZE < binanceSymbols.length) {
+              if (i + BATCH_SIZE < commonSymbols.length) {
                 await sleep(BATCH_DELAY);
               }
             }
             
-            log(`📈 Fetched metrics for ${allMetrics.length}/${binanceSymbols.length} symbols`);
+            log(`📈 Fetched metrics for ${allMetrics.length}/${commonSymbols.length} symbols`);
             // ========== RANK BY HEDGE CONFIDENCE ==========
             // Sort by hedge confidence (highest first)
             allMetrics.sort((a, b) => b.hedge_confidence - a.hedge_confidence);
@@ -1622,12 +1661,12 @@ jobs:
             const btcMetrics = allMetrics.find(m => m.symbol === "BTCUSDT");
             const btcUp1h = btcMetrics ? (btcMetrics.price_change_1h > 0) : true;
             
-            // ========== DETAILED REFINEMENT WITH BINANCE DATA + 30M 1M-SHADOW ANALYSIS ==========
+            // ========== DETAILED REFINEMENT WITH BINANCE DATA ==========
             const refined = [];
             
             for (const cand of topCandidates) {
               try {
-                // Fetch BINANCE execution quality data + last 30m 1m-candle shadow analysis concurrently
+                // Fetch BINANCE execution quality data (depth, spread)
                 const [ticker, depth, shadow30m] = await Promise.all([
                   fetchBinanceFuturesTicker(cand.symbol),
                   fetchBinanceFuturesDepth(cand.symbol),
@@ -1748,7 +1787,7 @@ jobs:
                 
                 if (!chosen) continue;
                 
-                // ========== FINAL CONFIDENCE CALCULATION (30M 1M-SHADOW DOMINATED) ==========
+                // ========== FINAL CONFIDENCE CALCULATION ==========
                 // Base from golden 4 metrics (already 0-100)
                 const baseConf = cand.hedge_confidence;
                 
@@ -1770,17 +1809,14 @@ jobs:
                   (chosen.side === "long" && cand.funding_rate_raw < 0)
                 ) ? 1.1 : 1.0;
                 
-                // Pre-shadow execution confidence (0-100)
                 const execConf = clamp(
                   baseConf * spreadMult * depthMult * slipMult * oiMult * evMult * btcMult * fundingAlignBonus,
                   0, 100
                 );
-
-                // 30m 1m-Candle Shadow Cleanliness (0-100, least shadow = highest score, most important factor)
                 const shadowCleanScore = shadow30m?.shadow_clean_score ?? 50;
-                const shadowMult = shadow30m?.shadow_mult ?? 1.0;
+                const shadowRatio30m   = shadow30m?.shadow_ratio_30m ?? null;
+                const shadowMult       = shadow30m?.shadow_mult ?? 1.0;
 
-                // Dominant blend: 60% weight on 30m 1m shadow cleanliness + 40% on scaled execution confidence
                 const finalConf = Math.round(
                   SHADOW_DOMINANCE_WEIGHT * shadowCleanScore +
                   (1 - SHADOW_DOMINANCE_WEIGHT) * clamp(execConf * shadowMult, 0, 100)
@@ -1788,12 +1824,12 @@ jobs:
                 
                 // Build reasons
                 const reasons = reasonBuilder({
-                  shadow_clean_score: shadowCleanScore,
                   vol_1h_pct: cand.vol_1h_pct,
                   funding_rate: cand.funding_rate,
                   oi_delta_pct: cand.oi_delta_pct,
                   volume_1h_usd: cand.volume_1h_usd,
-                  basis_bps: cand.basis_bps
+                  basis_bps: cand.basis_bps,
+                  shadow_clean_score: shadowCleanScore
                 });
                 
                 refined.push({
@@ -1823,10 +1859,6 @@ jobs:
                   volume_1h_usd: cand.volume_1h_usd,
                   basis_bps: cand.basis_bps,
                   current_oi_usd: cand.current_oi_usd,
-
-                  // 30m 1m-Candle Shadow metrics
-                  shadow_clean_score: shadowCleanScore,
-                  shadow_ratio_30m: shadow30m?.shadow_ratio_30m ?? 0.5,
                   
                   // Prices
                   mark_price: cand.mark_price,
@@ -1843,6 +1875,9 @@ jobs:
                   confidence: clamp(finalConf, 0, 100),
                   hedge_confidence: cand.hedge_confidence,
                   reasons,
+
+                  shadow_clean_score: shadowCleanScore,
+                  shadow_ratio_30m: shadowRatio30m,
                   
                   ret5: [] // Simplified
                 });
@@ -1852,7 +1887,7 @@ jobs:
               }
             }
             
-            log(`🔍 Refined ${refined.length} candidates with execution quality & 30m 1m-shadow analysis`);
+            log(`🔍 Refined ${refined.length} candidates with execution quality analysis`);
             // ========== FINAL SELECTION ==========
             refined.sort((a, b) => b.confidence - a.confidence);
             
@@ -1964,6 +1999,8 @@ jobs:
                   volume_1h_usd: x.volume_1h_usd,
                   basis_bps: x.basis_bps,
                   hedge_confidence: x.hedge_confidence,
+
+                  // Shadow dominance metadata
                   shadow_clean_score: x.shadow_clean_score,
                   shadow_ratio_30m: x.shadow_ratio_30m
                 },
@@ -2107,7 +2144,7 @@ jobs:
             log("DEBUG: saveState call complete.");
             // Build meta and payload
             for (const p of picks) {
-              log(`idea ${p.symbol_full} ${p.side} conf=${p.confidence} shadowClean=${p.predicted?.shadow_clean_score ?? 50} shadowRatio=${p.predicted?.shadow_ratio_30m ?? 0.5} vol1h=${(p.predicted?.vol_1h_pct || 0).toFixed(2)}% fund=${((p.hedge_metrics?.funding_rate_raw || 0) * 100).toFixed(4)}% reasons=${(p.reasons_text || []).join("; ")}`);
+              log(`idea ${p.symbol_full} ${p.side} conf=${p.confidence} shadowClean=${p.predicted?.shadow_clean_score ?? "NA"} shadowRatio=${p.predicted?.shadow_ratio_30m ?? "NA"} vol1h=${(p.predicted?.vol_1h_pct || 0).toFixed(2)}% fund=${((p.hedge_metrics?.funding_rate_raw || 0) * 100).toFixed(4)}% reasons=${(p.reasons_text || []).join("; ")}`);
             }
             
             const ideaLogs = picks.map(p => ({
@@ -2115,13 +2152,13 @@ jobs:
               side: p.side,
               flipped: p.predicted?.flipped || false,
               confidence: p.confidence,
-              shadow_clean_score: p.predicted?.shadow_clean_score ?? 50,
-              shadow_ratio_30m: p.predicted?.shadow_ratio_30m ?? 0.5,
               hedge_confidence: p.predicted?.hedge_confidence || 0,
               vol_1h_pct: +(p.predicted?.vol_1h_pct || 0).toFixed(2),
               funding_rate: +(p.predicted?.funding_rate || 0).toFixed(5),
               oi_delta_pct: +(p.predicted?.oi_delta_pct || 0).toFixed(1),
               volume_1h_usd: Math.round((p.predicted?.volume_1h_usd || 0) / 1e6) + "M",
+              shadow_clean_score: p.predicted?.shadow_clean_score ?? null,
+              shadow_ratio_30m: p.predicted?.shadow_ratio_30m ?? null,
               reasons: p.reasons_text,
               p_cal: +p.p_lcb.toFixed(3),
               ev_bps: p.ev_bps,
@@ -2139,6 +2176,8 @@ jobs:
               config_hash: CONFIG_HASH,
               counts: {
                 binance_universe: binanceSymbols.length,
+                bybit_universe: bybitSymbols.length,
+                shared_universe: commonSymbols.length,
                 metrics_fetched: allMetrics.length,
                 refined: refined.length,
                 selected: picks.length
