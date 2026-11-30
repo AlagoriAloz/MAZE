@@ -61,7 +61,7 @@ jobs:
           'use strict';
           const crypto = require('crypto');
           const WebSocket = require('ws');
-          const VERSION = '4.8.1';
+          const VERSION = '4.8.2';
           const UA = `trend-analyzer/${VERSION}`;
           const log = (...a) => console.log('[analyzer]', ...a);
           const J = (o, n = 400) => { let s; try { s = JSON.stringify(o); } catch { s = String(o); } return s && s.length > n ? s.slice(0, n) + '…' : s; };
@@ -392,10 +392,7 @@ jobs:
           }
           let closedLegs1 = {};
           // ================================================================
-          //  PAIR GATE  — v4.8.1 FIX: live leg must be POSITIVE, not just
-          //  less-negative than the closed leg. A losing live leg that is
-          //  merely a smaller loss than the closed leg is NOT a winner and
-          //  must be blocked.
+          //  PAIR GATE
           // ================================================================
           function evalPairGate(e) {
             const opp = e.side === 'long' ? 'short' : 'long';
@@ -414,7 +411,6 @@ jobs:
             log(`    gate[4] using most recent matching leg: closed ${iso(leg.closedAt)} pnl=${leg.pnl ?? 'n/a'}`);
             if (leg.pnl === null) return { pass: false, reason: 'closed_leg_pnl_unknown', closedPnl: null, closedAt: leg.closedAt };
             if (e.livePnl === null) return { pass: false, reason: 'live_pnl_unknown', closedPnl: leg.pnl, closedAt: leg.closedAt };
-            // ---- FIX: live leg must be strictly positive AND greater than closed leg ----
             const liveIsPositive = e.livePnl > 0;
             const liveIsGreater  = e.livePnl > leg.pnl;
             log(`    gate[5] livePnl=${e.livePnl} positive=${liveIsPositive} vs closedLegPnl=${leg.pnl} greater=${liveIsGreater}`);
@@ -480,103 +476,139 @@ jobs:
           const cooldownActive = (sym, side) => cooldownLeftSec(sym, side) > 0;
           const cdText = (sym, side) => { const s = cooldownLeftSec(sym, side); return s > 0 ? `ACTIVE (${s}s left)` : 'none'; };
           // ================================================================
-          //  MAIN EXECUTION
+          //  REVERSAL PROBABILITY ENGINE  (log-only, zero trade logic impact)
           // ================================================================
-          log('==================================================');
-          log(`  Simple Entry/Exit Analyzer v${VERSION}  (full visibility)`);
-          log('==================================================');
-          step('STEP 0: Configuration');
-          log(`  WORKER_MODE        = ${WORKER_MODE}   (raw="${process.env.WORKER_MODE || ''}") useW1=${USE_W1} useW2=${USE_W2}`);
-          log(`  LIVE_SOURCE        = ${LIVE_MODE ? 'ON' : 'OFF'}   (raw="${process.env.LIVE_SOURCE || ''}", default on)`);
-          log(`  PAIR_GATE          = ${IS_PAIR_GATE ? 'ON' : 'OFF'}   (raw="${process.env.PAIR_GATE || ''}") ${LIVE_MODE ? '' : '[ignored: LIVE_SOURCE off]'}`);
-          log(`  HEDGE              = ${IS_HEDGE ? 'ON' : 'OFF'}   (raw="${process.env.HEDGE || ''}")`);
-          log(`  REVERSE            = ${IS_REVERSE ? 'ON' : 'OFF'}   (raw="${process.env.REVERSE || ''}") marginPct=${REVERSE_MARGIN_PCT}`);
-          log(`  MAX_ADVERSE_GUARD  = ${IS_MAX_ADVERSE_GUARD ? 'ON' : 'OFF'}   (raw="${process.env.MAX_ADVERSE_GUARD || ''}")`);
-          log(`  TOP_N=${TOP_N} WATCH_POOL=${WATCH_POOL} WATCH_MIN=${WATCH_MIN} ARTIFICIAL_SL_PCT=${ARTIFICIAL_SL_PCT}%`);
-          log(`  TP_BPS=${TP_BPS_CFG} SL_BPS=${SL_BPS_CFG} MAX_SL_BPS=${MAX_SL_BPS} MIN_MOVE_BPS=${MIN_MOVE_BPS} NOTIONAL=${NOTIONAL}`);
-          log(`  PNL_LIMIT=${PNL_LIMIT} cooldown=${TTL_SEC}s pollMs=${POLL_MS} wsStaleMs=${WS_STALE_MS} debounceTicks=${DEBOUNCE_TICKS} (1 strike max per ${WS_STRIKE_GAP_MS}ms) restFallbackTicks=${REST_FALLBACK_TICKS}`);
-          log(`  Worker2 URL configured: ${WORKER_URL_2 ? 'yes' : 'no'} | Push configured: ${PUSH_URL && PUSH_TOKEN ? 'yes' : 'no'} | Binance REST: ${BINANCE_PUBLIC} | Binance WS base: ${BINANCE_WS_BASE}`);
-          log(`  Flow: ${LIVE_MODE ? `LIVE positions of worker 1 ${IS_PAIR_GATE ? '+ PAIR GATE (closed opposite leg & live pnl > 0 & live pnl > closed pnl)' : '(no gate)'} -> score -> watch -> guard -> cooldown -> topN` : 'ORIGINAL trend scan (+ fallback to worker 1)'}`);
-          step('STEP 0b: Exchange time sync + previous gist');
-          await syncServerTime();
-          const prev = await readAnalysisGist();
-          const pushedPrev = prev.pushed || {};
-          pushedPrevRef.v = pushedPrev;
-          const prevKeys = Object.keys(pushedPrev);
-          log(`Previous gist: ts=${prev.ts || 'n/a'} version=${prev.version || 'n/a'} pushed-keys=${prevKeys.length}`);
-          for (const k of prevKeys) {
-            const ageS = Math.round((Date.now() - pushedPrev[k]) / 1000);
-            log(`  cooldown key ${k}: pushed ${ageS}s ago -> ${ageS < TTL_SEC ? `ACTIVE (${TTL_SEC - ageS}s left)` : 'expired'}`);
-          }
-          step('STEP 1: Fetch worker data');
-          let pnlData = [];
-          let stateData = {};
-          const NEED_W1_PNL = USE_W1 || LIVE_MODE;
-          if (NEED_W1_PNL) {
-            log(`GET ${WORKER_URL}/pnl?limit=${PNL_LIMIT}`);
-            try {
-              const raw = await fetchRetry(`${WORKER_URL}/pnl?limit=${PNL_LIMIT}`);
-              pnlData = Array.isArray(raw) ? raw : (raw?.items || raw?.data || raw?.closedPnl || []);
-              log(`Worker 1: fetched ${pnlData.length} closed trades (response shape: ${Array.isArray(raw) ? 'array' : 'object keys=' + Object.keys(raw || {}).join(',')})`);
-              if (pnlData[0]) {
-                log(`  W1 /pnl FIRST item fields: ${Object.keys(pnlData[0]).join(', ')}`);
-                log(`  W1 /pnl FIRST item raw: ${J(pnlData[0], 600)}`);
-                log(`  W1 /pnl LAST  item raw: ${J(pnlData.at(-1), 600)}`);
+          function computeReversalProbability(w) {
+            const prices = w.tickLog.map(t => t.rest.last).filter(p => p > 0);
+            if (prices.length < 4) return null;
+            const n = prices.length;
+            // ── 1. Return series ───────────────────────────────────────────
+            const returns = [];
+            for (let i = 1; i < n; i++) returns.push((prices[i] - prices[i - 1]) / prices[i - 1]);
+            const rN = returns.length;
+            // ── 2. Descriptive stats ───────────────────────────────────────
+            const rMean = returns.reduce((s, r) => s + r, 0) / rN;
+            const rVar  = returns.reduce((s, r) => s + (r - rMean) ** 2, 0) / rN;
+            const rStd  = Math.sqrt(rVar);
+            const pMean = prices.reduce((s, p) => s + p, 0) / n;
+            const pStd  = Math.sqrt(prices.reduce((s, p) => s + (p - pMean) ** 2, 0) / n);
+            const zScore = pStd > 0 ? (prices[n - 1] - pMean) / pStd : 0;
+            // ── 3. Lag-1 Autocorrelation ───────────────────────────────────
+            let acNum = 0, acDen = returns.reduce((s, r) => s + (r - rMean) ** 2, 0);
+            for (let i = 0; i < rN - 1; i++) acNum += (returns[i] - rMean) * (returns[i + 1] - rMean);
+            const ac1 = acDen > 0 ? acNum / acDen : 0;
+            // ── 4. Hurst Exponent via R/S ──────────────────────────────────
+            // H < 0.5 → mean-reverting | H = 0.5 → random | H > 0.5 → trending
+            const rsOf = (arr) => {
+              if (arr.length < 2) return 0;
+              const m   = arr.reduce((s, x) => s + x, 0) / arr.length;
+              let cum   = 0, cumArr = [];
+              for (const x of arr) { cum += x - m; cumArr.push(cum); }
+              const R   = Math.max(...cumArr) - Math.min(...cumArr);
+              const S   = Math.sqrt(arr.reduce((s, x) => s + (x - m) ** 2, 0) / arr.length);
+              return S > 0 ? R / S : 0;
+            };
+            let hurst = 0.5;
+            if (rN >= 8) {
+              const rsFull  = rsOf(returns);
+              const half    = Math.floor(rN / 2);
+              const rsHalf  = (rsOf(returns.slice(0, half)) + rsOf(returns.slice(half))) / 2;
+              if (rsFull > 0 && rsHalf > 0) {
+                hurst = Math.log(rsFull / rsHalf) / Math.log(2);
+                hurst = Math.max(0.01, Math.min(0.99, hurst));
               }
-            } catch (e) {
-              log('FATAL: Cannot reach worker 1 /pnl:', e?.message);
-              await writeAnalysisGist({
-                ts: new Date().toISOString(), version: VERSION,
-                status: 'worker_unreachable', error: e?.message, ideas: [], pushed: pushedPrev
-              });
-              process.exit(1);
             }
-          } else {
-            log('Worker 1 trades: skipped (WORKER_MODE=2 and live source off)');
+            // ── 5. Linear regression slope (normalized) ───────────────────
+            const xMean = (n - 1) / 2;
+            const slopeNum = prices.reduce((s, p, i) => s + (i - xMean) * (p - pMean), 0);
+            const slopeDen = prices.reduce((s, _, i) => s + (i - xMean) ** 2, 0);
+            const slope    = slopeDen > 0 ? slopeNum / slopeDen : 0;
+            const normSlope = pStd > 0 ? slope / pStd : 0;
+            // ── 6. Momentum Decay Index ────────────────────────────────────
+            const trendMag = (arr) => {
+              if (arr.length < 2) return 0;
+              const m = arr.reduce((s, x) => s + x, 0) / arr.length;
+              const xm = (arr.length - 1) / 2;
+              const num = arr.reduce((s, x, i) => s + (i - xm) * (x - m), 0);
+              const den = arr.reduce((s, _, i) => s + (i - xm) ** 2, 0);
+              return den > 0 ? Math.abs(num / den) : 0;
+            };
+            const half = Math.floor(n / 2);
+            const mag1 = trendMag(prices.slice(0, half));
+            const mag2 = trendMag(prices.slice(half));
+            const momentumDecay = mag1 > 0 ? Math.max(0, Math.min(1, (mag1 - mag2) / mag1)) : 0;
+            // ── 7. Volatility Ratio (recent 1/3 vs full period) ───────────
+            const recentN   = Math.max(2, Math.floor(rN / 3));
+            const recentRet = returns.slice(-recentN);
+            const recentMu  = recentRet.reduce((s, r) => s + r, 0) / recentRet.length;
+            const recentStd = Math.sqrt(recentRet.reduce((s, r) => s + (r - recentMu) ** 2, 0) / recentRet.length);
+            const volRatio  = rStd > 0 ? recentStd / rStd : 1;
+            // ── 8. Return Skewness ─────────────────────────────────────────
+            const skewness = rStd > 0
+              ? returns.reduce((s, r) => s + ((r - rMean) / rStd) ** 3, 0) / rN
+              : 0;
+            // ── 9. Excess Kurtosis ─────────────────────────────────────────
+            const kurtosis = rStd > 0
+              ? (returns.reduce((s, r) => s + ((r - rMean) / rStd) ** 4, 0) / rN) - 3
+              : 0;
+            // ── 10. Component signals → [0,1], higher = more reversal ─────
+            const sig = {};
+            sig.zscore = {
+              raw: zScore,
+              score: Math.min(1, Math.abs(zScore) / 2.5),
+              label: `z=${zScore.toFixed(3)} → ${Math.abs(zScore) > 2 ? '⚡ extreme displacement' : Math.abs(zScore) > 1.3 ? '⬆ elevated' : '▪ mild'}`
+            };
+            sig.autocorrelation = {
+              raw: ac1,
+              score: Math.max(0, Math.min(1, -ac1 * 2)),
+              label: `AC(1)=${ac1.toFixed(4)} → ${ac1 < -0.35 ? '⚡ strong mean-reversion' : ac1 < -0.1 ? '↩ mild mean-reversion' : ac1 < 0.1 ? '≈ neutral' : '➡ momentum-following'}`
+            };
+            sig.hurst = {
+              raw: hurst,
+              score: Math.max(0, Math.min(1, (0.5 - hurst) / 0.5 + 0.5)),
+              label: `H=${hurst.toFixed(4)} → ${hurst < 0.35 ? '⚡ strong anti-persistence' : hurst < 0.45 ? '↩ mild anti-persistence' : hurst < 0.55 ? '≈ random walk' : hurst < 0.65 ? '➡ mild persistence' : '➡➡ strong persistence/trending'}`
+            };
+            sig.momentum_decay = {
+              raw: momentumDecay,
+              score: momentumDecay,
+              label: `${(momentumDecay * 100).toFixed(1)}% decay → ${momentumDecay > 0.65 ? '⚡ exhaustion' : momentumDecay > 0.35 ? '↘ slowing' : '➡ sustained'}`
+            };
+            sig.vol_contraction = {
+              raw: volRatio,
+              score: Math.max(0, Math.min(1, 1.4 - volRatio)),
+              label: `volRatio=${volRatio.toFixed(3)} → ${volRatio < 0.5 ? '⚡ strong compression' : volRatio < 0.8 ? '↘ contracting' : volRatio < 1.2 ? '≈ stable' : '↑ expanding'}`
+            };
+            const skewReversalRaw = w.side === 'long' ? -skewness : skewness;
+            sig.skewness = {
+              raw: skewness,
+              score: Math.max(0, Math.min(1, skewReversalRaw / 2)),
+              label: `skew=${skewness.toFixed(4)} → ${Math.abs(skewness) > 1.5 ? '⚡ fat tail on reversal side' : Math.abs(skewness) > 0.6 ? '↩ asymmetric distribution' : '≈ near-symmetric'}`
+            };
+            sig.kurtosis = {
+              raw: kurtosis,
+              score: Math.max(0, Math.min(1, kurtosis / 6)),
+              label: `excess kurt=${kurtosis.toFixed(3)} → ${kurtosis > 3 ? '⚡ spike/exhaustion pattern' : kurtosis > 1 ? '↑ fat tails' : '≈ normal'}`
+            };
+            // ── 11. Weighted Composite ─────────────────────────────────────
+            const weights = {
+              zscore:          0.22,
+              autocorrelation: 0.22,
+              hurst:           0.18,
+              momentum_decay:  0.16,
+              vol_contraction: 0.10,
+              skewness:        0.07,
+              kurtosis:        0.05
+            };
+            const composite = Object.entries(weights)
+              .reduce((s, [k, wt]) => s + (sig[k]?.score || 0) * wt, 0);
+            const reversalPct = Math.round(composite * 100);
+            const grade =
+              reversalPct >= 72 ? { label: 'HIGH',     bar: '████████████ ⚡' } :
+              reversalPct >= 55 ? { label: 'MODERATE', bar: '█████████    ↩' } :
+              reversalPct >= 38 ? { label: 'LOW',      bar: '██████       ▪' } :
+                                  { label: 'VERY LOW', bar: '███          ➡ (trend likely continues)' };
+            return { n, zScore, ac1, hurst, normSlope, momentumDecay, volRatio, skewness, kurtosis, sig, weights, composite, reversalPct, grade };
           }
-          log(`GET ${WORKER_URL}/json`);
-          try {
-            stateData = await fetchRetry(`${WORKER_URL}/json`);
-            log(`Worker 1 state: top-level keys = ${Object.keys(stateData || {}).join(', ')}`);
-          } catch (e) {
-            log('WARN: Cannot reach worker state /json:', e?.message);
-          }
-          let pnlData2 = [];
-          if (USE_W2) {
-            if (WORKER_URL_2) {
-              log(`GET ${WORKER_URL_2}/pnl`);
-              try {
-                const raw2 = await fetchRetry(`${WORKER_URL_2}/pnl`);
-                pnlData2 = Array.isArray(raw2?.trades) ? raw2.trades : [];
-                log(`Worker 2: fetched ${pnlData2.length} closed trades`);
-                if (pnlData2[0]) log(`  W2 /pnl FIRST item raw: ${J(pnlData2[0], 400)}`);
-              } catch (e) {
-                log('WARN: Worker 2 /pnl unreachable:', e?.message);
-              }
-            } else {
-              log('Worker 2: WORKER_URL_2 not configured.');
-            }
-          } else {
-            log('Worker 2 trades: skipped (WORKER_MODE=1)');
-          }
-          const regime = stateData?.regime?.regime || 'Unknown';
-          const extractOpenSyms = st => {
-            const pos = Array.isArray(st?.positions)
-              ? st.positions.filter(p => !(+p.size === 0)) : [];
-            return { pos, syms: new Set(pos.map(p => p.symbol)) };
-          };
-          let { pos: positions, syms: openSyms } = extractOpenSyms(stateData);
-          const initialOpenCount = positions.length;
-          log(`Regime: ${regime} | Raw positions in /json: ${Array.isArray(stateData?.positions) ? stateData.positions.length : 'n/a (no positions array)'} | Open (size!=0): ${positions.length}`);
-          log(`Open symbols: ${[...openSyms].join(', ') || '(none)'}`);
-          step('STEP 1b: Normalize trade history');
-          const bySymbol1 = (USE_W1 || LIVE_MODE) ? normalizeWorker1Trades(pnlData) : {};
-          const bySymbol2 = USE_W2 ? normalizeWorker2Trades(pnlData2) : {};
-          closedLegs1 = (LIVE_MODE && IS_PAIR_GATE) ? normalizeClosedLegs(pnlData) : {};
-          const sl_bps = Math.min(SL_BPS_CFG, MAX_SL_BPS);
-          const tp_bps = TP_BPS_CFG;
-          log(`Effective TP=${tp_bps}bps SL=${sl_bps}bps (SL capped by MAX_SL_BPS=${MAX_SL_BPS}) RRR=${(tp_bps / sl_bps).toFixed(2)}`);
-          const arrow = d => d === 'long' ? '🔼 UP' : d === 'short' ? '🔽 DOWN' : d === 'n/a' ? '— N/A' : '⏸ FLAT';
           // ================================================================
           //  WATCH PHASE ENGINE
           // ================================================================
@@ -933,6 +965,40 @@ jobs:
             const { watch, polls, wsConnected, wsRawTotal } = await runWatchPhase(pool, tag);
             res.watch = watch;
             res.watchMeta = { polls, wsConnected, wsRawTotal: wsRawTotal || 0 };
+            // ── REVERSAL PROBABILITY (log-only) ───────────────────────────
+            step(`${tag}STEP 7b: Reversal Probability Analysis (scientific, log-only)`);
+            log('  Weights: z-score×0.22 | autocorrelation×0.22 | hurst×0.18 | momentum-decay×0.16 | vol-contraction×0.10 | skewness×0.07 | kurtosis×0.05');
+            log('');
+            for (const w of watch) {
+              const rp = computeReversalProbability(w);
+              const lbl = `  [${w.symbol} ${w.side.toUpperCase()}${w.eliminated ? ' ❌elim' : ' ✅alive'}]`;
+              if (!rp) {
+                log(`${lbl} INSUFFICIENT DATA (need ≥4 ticks, got ${w.tickLog.length})`);
+                continue;
+              }
+              log(`${lbl} ── ${rp.n} price ticks ──`);
+              log(`    Z-Score          : ${rp.sig.zscore.label}`);
+              log(`    Autocorrelation  : ${rp.sig.autocorrelation.label}`);
+              log(`    Hurst Exponent   : ${rp.sig.hurst.label}`);
+              log(`    Momentum Decay   : ${rp.sig.momentum_decay.label}`);
+              log(`    Vol Contraction  : ${rp.sig.vol_contraction.label}`);
+              log(`    Skewness         : ${rp.sig.skewness.label}`);
+              log(`    Kurtosis         : ${rp.sig.kurtosis.label}`);
+              log(`    Norm Slope       : ${rp.normSlope.toFixed(5)} σ/tick  (${rp.normSlope > 0 ? '↑ rising' : '↓ falling'} in watch window)`);
+              log('    ─────────────────────────────────────────────────────────');
+              log(`    COMPOSITE REVERSAL SCORE : ${rp.reversalPct}%  —  ${rp.grade.label}`);
+              log(`    ${rp.grade.bar}`);
+              log('');
+              log('    Component          | Raw Value        | Signal     | Weight | Contribution');
+              log('    -------------------|------------------|------------|--------|-------------');
+              for (const [k, wt] of Object.entries(rp.weights)) {
+                const s = rp.sig[k];
+                const contrib  = (s.score * wt * 100).toFixed(1);
+                const sigBar   = '█'.repeat(Math.round(s.score * 10)).padEnd(10);
+                log(`    ${k.padEnd(19)}| ${String(s.raw.toFixed(5)).padEnd(16)} | ${sigBar} | ×${wt.toFixed(2)}  | ${contrib}pts`);
+              }
+              log('');
+            }
             step(`${tag}STEP 7: Select top N from survivors`);
             try {
               const st2 = await fetchRetry(`${WORKER_URL}/json`, 2, 300);
@@ -942,18 +1008,26 @@ jobs:
             } catch (e) {
               log('WARN: re-check of open positions failed (using earlier list):', e?.message);
             }
+            // ================================================================
+            //  FIX: In LIVE_MODE, positions closing during the watch window is
+            //  expected and normal — it must NOT eliminate candidates.
+            //  Candidates were validated against live positions at the START
+            //  of the run; we do not re-gate them here.
+            //  Only non-live mode uses the open-position guard post-watch.
+            // ================================================================
             log('Survivor filter per candidate:');
             for (const w of watch) {
               const reasons = [];
               if (w.eliminated) reasons.push(`eliminated (${w.elimReason})`);
               if (!(w.last > 0)) reasons.push('no valid last price');
-              if (LIVE_MODE && !openSyms.has(w.symbol)) reasons.push('live position closed during watch');
               if (!LIVE_MODE && openSyms.has(w.symbol)) reasons.push('position opened during watch');
-              log(`  ${w.symbol} ${w.side.toUpperCase()}: ${reasons.length ? `DROPPED — ${reasons.join('; ')}` : 'SURVIVES'}`);
+              // LIVE_MODE: position-closed-during-watch is intentionally ignored
+              if (LIVE_MODE && w.eliminated === false && !(w.last > 0)) reasons.push('no valid last price');
+              log(`  ${w.symbol} ${w.side.toUpperCase()}: ${reasons.length ? `DROPPED — ${reasons.join('; ')}` : `SURVIVES${LIVE_MODE && !openSyms.has(w.symbol) ? ' (position closed during watch — ignored in live mode)' : ''}`}`);
             }
             let survivors = watch
               .filter(w => !w.eliminated && w.last > 0)
-              .filter(w => LIVE_MODE ? openSyms.has(w.symbol) : !openSyms.has(w.symbol))
+              .filter(w => LIVE_MODE ? true : !openSyms.has(w.symbol))   // ← KEY FIX
               .sort((a, b) => b.score - a.score);
             res.survivors = survivors;
             log(`Survivors: ${survivors.length}`);
@@ -1059,6 +1133,105 @@ jobs:
             res.finalIdeas = finalIdeas;
             return res;
           }
+          // ================================================================
+          //  MAIN EXECUTION
+          // ================================================================
+          log('==================================================');
+          log(`  Simple Entry/Exit Analyzer v${VERSION}  (full visibility)`);
+          log('==================================================');
+          step('STEP 0: Configuration');
+          log(`  WORKER_MODE        = ${WORKER_MODE}   (raw="${process.env.WORKER_MODE || ''}") useW1=${USE_W1} useW2=${USE_W2}`);
+          log(`  LIVE_SOURCE        = ${LIVE_MODE ? 'ON' : 'OFF'}   (raw="${process.env.LIVE_SOURCE || ''}", default on)`);
+          log(`  PAIR_GATE          = ${IS_PAIR_GATE ? 'ON' : 'OFF'}   (raw="${process.env.PAIR_GATE || ''}") ${LIVE_MODE ? '' : '[ignored: LIVE_SOURCE off]'}`);
+          log(`  HEDGE              = ${IS_HEDGE ? 'ON' : 'OFF'}   (raw="${process.env.HEDGE || ''}")`);
+          log(`  REVERSE            = ${IS_REVERSE ? 'ON' : 'OFF'}   (raw="${process.env.REVERSE || ''}") marginPct=${REVERSE_MARGIN_PCT}`);
+          log(`  MAX_ADVERSE_GUARD  = ${IS_MAX_ADVERSE_GUARD ? 'ON' : 'OFF'}   (raw="${process.env.MAX_ADVERSE_GUARD || ''}")`);
+          log(`  TOP_N=${TOP_N} WATCH_POOL=${WATCH_POOL} WATCH_MIN=${WATCH_MIN} ARTIFICIAL_SL_PCT=${ARTIFICIAL_SL_PCT}%`);
+          log(`  TP_BPS=${TP_BPS_CFG} SL_BPS=${SL_BPS_CFG} MAX_SL_BPS=${MAX_SL_BPS} MIN_MOVE_BPS=${MIN_MOVE_BPS} NOTIONAL=${NOTIONAL}`);
+          log(`  PNL_LIMIT=${PNL_LIMIT} cooldown=${TTL_SEC}s pollMs=${POLL_MS} wsStaleMs=${WS_STALE_MS} debounceTicks=${DEBOUNCE_TICKS} (1 strike max per ${WS_STRIKE_GAP_MS}ms) restFallbackTicks=${REST_FALLBACK_TICKS}`);
+          log(`  Worker2 URL configured: ${WORKER_URL_2 ? 'yes' : 'no'} | Push configured: ${PUSH_URL && PUSH_TOKEN ? 'yes' : 'no'} | Binance REST: ${BINANCE_PUBLIC} | Binance WS base: ${BINANCE_WS_BASE}`);
+          log(`  Flow: ${LIVE_MODE ? `LIVE positions of worker 1 ${IS_PAIR_GATE ? '+ PAIR GATE (closed opposite leg & live pnl > 0 & live pnl > closed pnl)' : '(no gate)'} -> score -> watch -> guard -> cooldown -> topN` : 'ORIGINAL trend scan (+ fallback to worker 1)'}`);
+          log(`  NOTE (v${VERSION}): In LIVE_MODE, position closing during watch window does NOT drop the candidate.`);
+          step('STEP 0b: Exchange time sync + previous gist');
+          await syncServerTime();
+          const prev = await readAnalysisGist();
+          const pushedPrev = prev.pushed || {};
+          pushedPrevRef.v = pushedPrev;
+          const prevKeys = Object.keys(pushedPrev);
+          log(`Previous gist: ts=${prev.ts || 'n/a'} version=${prev.version || 'n/a'} pushed-keys=${prevKeys.length}`);
+          for (const k of prevKeys) {
+            const ageS = Math.round((Date.now() - pushedPrev[k]) / 1000);
+            log(`  cooldown key ${k}: pushed ${ageS}s ago -> ${ageS < TTL_SEC ? `ACTIVE (${TTL_SEC - ageS}s left)` : 'expired'}`);
+          }
+          step('STEP 1: Fetch worker data');
+          let pnlData = [];
+          let stateData = {};
+          const NEED_W1_PNL = USE_W1 || LIVE_MODE;
+          if (NEED_W1_PNL) {
+            log(`GET ${WORKER_URL}/pnl?limit=${PNL_LIMIT}`);
+            try {
+              const raw = await fetchRetry(`${WORKER_URL}/pnl?limit=${PNL_LIMIT}`);
+              pnlData = Array.isArray(raw) ? raw : (raw?.items || raw?.data || raw?.closedPnl || []);
+              log(`Worker 1: fetched ${pnlData.length} closed trades (response shape: ${Array.isArray(raw) ? 'array' : 'object keys=' + Object.keys(raw || {}).join(',')})`);
+              if (pnlData[0]) {
+                log(`  W1 /pnl FIRST item fields: ${Object.keys(pnlData[0]).join(', ')}`);
+                log(`  W1 /pnl FIRST item raw: ${J(pnlData[0], 600)}`);
+                log(`  W1 /pnl LAST  item raw: ${J(pnlData.at(-1), 600)}`);
+              }
+            } catch (e) {
+              log('FATAL: Cannot reach worker 1 /pnl:', e?.message);
+              await writeAnalysisGist({
+                ts: new Date().toISOString(), version: VERSION,
+                status: 'worker_unreachable', error: e?.message, ideas: [], pushed: pushedPrev
+              });
+              process.exit(1);
+            }
+          } else {
+            log('Worker 1 trades: skipped (WORKER_MODE=2 and live source off)');
+          }
+          log(`GET ${WORKER_URL}/json`);
+          try {
+            stateData = await fetchRetry(`${WORKER_URL}/json`);
+            log(`Worker 1 state: top-level keys = ${Object.keys(stateData || {}).join(', ')}`);
+          } catch (e) {
+            log('WARN: Cannot reach worker state /json:', e?.message);
+          }
+          let pnlData2 = [];
+          if (USE_W2) {
+            if (WORKER_URL_2) {
+              log(`GET ${WORKER_URL_2}/pnl`);
+              try {
+                const raw2 = await fetchRetry(`${WORKER_URL_2}/pnl`);
+                pnlData2 = Array.isArray(raw2?.trades) ? raw2.trades : [];
+                log(`Worker 2: fetched ${pnlData2.length} closed trades`);
+                if (pnlData2[0]) log(`  W2 /pnl FIRST item raw: ${J(pnlData2[0], 400)}`);
+              } catch (e) {
+                log('WARN: Worker 2 /pnl unreachable:', e?.message);
+              }
+            } else {
+              log('Worker 2: WORKER_URL_2 not configured.');
+            }
+          } else {
+            log('Worker 2 trades: skipped (WORKER_MODE=1)');
+          }
+          const regime = stateData?.regime?.regime || 'Unknown';
+          const extractOpenSyms = st => {
+            const pos = Array.isArray(st?.positions)
+              ? st.positions.filter(p => !(+p.size === 0)) : [];
+            return { pos, syms: new Set(pos.map(p => p.symbol)) };
+          };
+          let { pos: positions, syms: openSyms } = extractOpenSyms(stateData);
+          const initialOpenCount = positions.length;
+          log(`Regime: ${regime} | Raw positions in /json: ${Array.isArray(stateData?.positions) ? stateData.positions.length : 'n/a (no positions array)'} | Open (size!=0): ${positions.length}`);
+          log(`Open symbols: ${[...openSyms].join(', ') || '(none)'}`);
+          step('STEP 1b: Normalize trade history');
+          const bySymbol1 = (USE_W1 || LIVE_MODE) ? normalizeWorker1Trades(pnlData) : {};
+          const bySymbol2 = USE_W2 ? normalizeWorker2Trades(pnlData2) : {};
+          closedLegs1 = (LIVE_MODE && IS_PAIR_GATE) ? normalizeClosedLegs(pnlData) : {};
+          const sl_bps = Math.min(SL_BPS_CFG, MAX_SL_BPS);
+          const tp_bps = TP_BPS_CFG;
+          log(`Effective TP=${tp_bps}bps SL=${sl_bps}bps (SL capped by MAX_SL_BPS=${MAX_SL_BPS}) RRR=${(tp_bps / sl_bps).toFixed(2)}`);
+          const arrow = d => d === 'long' ? '🔼 UP' : d === 'short' ? '🔽 DOWN' : d === 'n/a' ? '— N/A' : '⏸ FLAT';
           // ---- Run primary pass ----
           let result = await runPass(WORKER_MODE, false);
           let fallbackUsed = false;
