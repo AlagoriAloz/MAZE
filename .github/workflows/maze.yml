@@ -1702,28 +1702,10 @@ jobs:
             }
             // ─────────────────────────────────────────────────────────
 
-            // ========== STAGE X3: CONSENSUS RANKING (RANK-SUM OF REFINED + X2) ==========
-            const rankInRefined = new Map(refined.map((c, i) => [c.symbol, i + 1]));
-            const rankInX2 = new Map(refinedX2.map((c, i) => [c.symbol, i + 1]));
-
-            const refinedX3 = refinedX2.map(cand => {
-              const rRefined = rankInRefined.get(cand.symbol) || (refined.length + 1);
-              const rX2 = rankInX2.get(cand.symbol) || (refinedX2.length + 1);
-              return { ...cand, rank_refined: rRefined, rank_x2: rX2, rank_sum: rRefined + rX2 };
-            });
-            refinedX3.sort((a, b) => (a.rank_sum - b.rank_sum) || (a.rank_x2 - b.rank_x2));
-
-            log("🧭 Top 10 Consensus candidates (x3 - rank-sum of Refined + x2):");
-            for (let i = 0; i < Math.min(10, refinedX3.length); i++) {
-              const r = refinedX3[i];
-              log(`   ${i+1}. ${r.symbol} ${r.side} rank_sum=${r.rank_sum} (refined#${r.rank_refined} + x2#${r.rank_x2}) x2=${r.x2_score} conf=${r.confidence}`);
-            }
-            // ─────────────────────────────────────────────────────────
-
             const TARGET_TOP_N = Math.max(1, TOP_N || 3);
             
             const selected = [];
-            for (const cand of refinedX3) {
+            for (const cand of refinedX2) {
               if (selected.length >= TARGET_TOP_N) break;
               // Simple diversity: don't pick same base twice
               const alreadyHaveBase = selected.some(s => s.base === cand.base);
@@ -1735,7 +1717,7 @@ jobs:
             // Fill remaining slots if needed
             if (selected.length < TARGET_TOP_N) {
               const haveSyms = new Set(selected.map(s => s.symbol));
-              for (const c of refinedX3) {
+              for (const c of refinedX2) {
                 if (selected.length >= TARGET_TOP_N) break;
                 if (!haveSyms.has(c.symbol)) {
                   selected.push(c);
