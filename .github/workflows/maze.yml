@@ -53,6 +53,7 @@ jobs:
       LONG_BOUNCE_SL_ATR: ${{ vars.LONG_BOUNCE_SL_ATR }}
       LONG_BOUNCE_TP_ATR: ${{ vars.LONG_BOUNCE_TP_ATR }}
       LONG_SIMILARITY_RHO: ${{ vars.LONG_SIMILARITY_RHO }}
+      SL_CLIP_TOLERANCE_BPS: ${{ vars.SL_CLIP_TOLERANCE_BPS }}
       # New (MTF + Provenance + Align)
       MIN_TF_ALIGN: ${{ vars.MIN_TF_ALIGN }}
       TF_WEIGHTS: ${{ vars.TF_WEIGHTS }}
@@ -277,6 +278,7 @@ jobs:
           const LONG_EDGE_MULT_MIN=Number(process.env.LONG_EDGE_MULT_MIN||"4");
           const LONG_BOUNCE_SL_ATR=Number(process.env.LONG_BOUNCE_SL_ATR||"0.50"), LONG_BOUNCE_TP_ATR=Number(process.env.LONG_BOUNCE_TP_ATR||"0.90");
           const LONG_SIMILARITY_RHO=Number(process.env.LONG_SIMILARITY_RHO||"0.84");
+          const SL_CLIP_TOLERANCE_BPS = Number(process.env.SL_CLIP_TOLERANCE_BPS || "60");
           // Golden 4 metrics ideal thresholds (for confidence scoring, NOT gates)
           const IDEAL_VOL_1H_PCT = 2.0;
           const IDEAL_FUNDING_RATE = 0.0004;
@@ -303,7 +305,7 @@ jobs:
               LONG_BOUNCE_SL_ATR, LONG_BOUNCE_TP_ATR, LONG_SIMILARITY_RHO, TOP_N, MAX_SPREAD_BPS,
               EXP_LCB_MIN_BPS_BASE, COST_BPS, NOTIONAL, DEPTH_LIMIT, OBI_TOPN, MIN_TF_ALIGN, TF_WEIGHTS,
               IDEAL_VOL_1H_PCT, IDEAL_FUNDING_RATE, IDEAL_OI_DELTA_PCT, IDEAL_VOLUME_1H_USD,
-              WEIGHT_VOL_1H, WEIGHT_FUNDING, WEIGHT_OI_DELTA, WEIGHT_VOLUME
+              WEIGHT_VOL_1H, WEIGHT_FUNDING, WEIGHT_OI_DELTA, WEIGHT_VOLUME, SL_CLIP_TOLERANCE_BPS
             };
             return hashObj(knobs);
           }catch{ return "cfg-unknown"; } })();
@@ -938,7 +940,7 @@ jobs:
               }, 15000);
             }
             let toSave = state;
-            let etag = persist.etag || null;
+            let etag = null;
             for (let attempt = 0; attempt <= retries; attempt++) {
               log("DEBUG: saveState attempt", attempt, "etag?", !!etag, "pending=", (toSave.pending||[]).length);
               const r = await patch(mkFiles(toSave), etag);
@@ -1550,7 +1552,7 @@ jobs:
                 const pLong_lcb = wilsonLCB(pLong, nL, WILSON_Z);
                 const pShort_lcb = wilsonLCB(pShort, nS, WILSON_Z);
                 const atr_bps = Math.round(cand.vol_1h_pct * 100);
-                const MAX_SL_BPS = 80;
+                const MAX_SL_BPS = 135;
                 let candLong = null, candShort = null;
                 if (DIRECTION !== "short") {
                   let tp = Math.round(atr_bps * LONG_BOUNCE_TP_ATR);
@@ -1666,7 +1668,6 @@ jobs:
             log(`🔍 Refined ${refined.length} candidates with execution quality analysis`);
             // ========== FINAL SELECTION ==========
             refined.sort((a, b) => b.confidence - a.confidence);
-
             // ── log top 10 refined after sort, before selection ──
             log("🔎 Top 10 Refined candidates (by final confidence):");
             for (let i = 0; i < Math.min(10, refined.length); i++) {
@@ -1674,7 +1675,6 @@ jobs:
               log(`   ${i+1}. ${r.symbol} ${r.side} conf=${r.confidence} hedge_conf=${r.hedge_confidence} vol1h=${r.vol_1h_pct.toFixed(2)}% fund=${(r.funding_rate*100).toFixed(4)}% oi_delta=${r.oi_delta_pct.toFixed(1)}% vol=$${Math.round(r.volume_1h_usd/1e6)}M spread=${r.spread_bps}bps depth1p=$${Math.round(r.depth1p_usd/1000)}k`);
             }
             // ─────────────────────────────────────────────────────────
-
             // ========== STAGE X2: SHADOW DOMINANCE + DUAL-BREACH RE-ANALYSIS (BYBIT) ==========
             const analysisPool = refined.slice(0, Math.min(ANALYSIS_POOL_N, refined.length));
             const refinedX2 = [];
@@ -1694,18 +1694,66 @@ jobs:
                 whipsaw_mult: whipsawMult, x2_score: x2Score });
             }
             refinedX2.sort((a, b) => b.x2_score - a.x2_score);
-
             log("🔬 Top 10 Refined candidates (x2 - Shadow+Breach analysis, Bybit data):");
             for (let i = 0; i < Math.min(10, refinedX2.length); i++) {
               const r = refinedX2[i];
               log(`   ${i+1}. ${r.symbol} ${r.side} x2=${r.x2_score} shadow=${r.shadow_clean}(${r.shadow_data_status}) breach=${r.dual_breach_rate}(${r.breach_data_status}) anchors=${r.anchors_scanned} sl=${r.sl_bps_scanned}bps whipsaw=${r.whipsaw_mult.toFixed(2)} conf=${r.confidence}`);
             }
             // ─────────────────────────────────────────────────────────
-
+            // ========== STAGE X3: CONSENSUS RANKING (RANK-SUM OF REFINED + X2) ==========
+            const rankInRefined = new Map(refined.map((c, i) => [c.symbol, i + 1]));
+            const rankInX2 = new Map(refinedX2.map((c, i) => [c.symbol, i + 1]));
+            const refinedX3 = refinedX2.map(cand => {
+              const rRefined = rankInRefined.get(cand.symbol) || (refined.length + 1);
+              const rX2 = rankInX2.get(cand.symbol) || (refinedX2.length + 1);
+              return { ...cand, rank_refined: rRefined, rank_x2: rX2, rank_sum: rRefined + rX2 };
+            });
+            refinedX3.sort((a, b) => (a.rank_sum - b.rank_sum) || (a.rank_x2 - b.rank_x2));
+            log("🧭 Top 10 Consensus candidates (x3 - rank-sum of Refined + x2):");
+            for (let i = 0; i < Math.min(10, refinedX3.length); i++) {
+              const r = refinedX3[i];
+              log(`   ${i+1}. ${r.symbol} ${r.side} rank_sum=${r.rank_sum} (refined#${r.rank_refined} + x2#${r.rank_x2}) x2=${r.x2_score} conf=${r.confidence}`);
+            }
+            // ─────────────────────────────────────────────────────────
+            // ========== STAGE X4: SL INTEGRITY FILTER ==========
+            const refinedX4 = [];
+            for (const cand of refinedX3) {
+              const expected_sl_bps = Math.round(cand.vol_1h_pct * 60);
+              const actual_sl_bps = cand.sl_bps;
+              const error_bps = Math.max(0, expected_sl_bps - actual_sl_bps);
+              
+              const is_capped = (expected_sl_bps > 135); // 135 is MAX_SL_BPS in the script config
+              
+              let status = "";
+              if (!is_capped && error_bps === 0) {
+                status = "Not capped";
+              } else if (error_bps <= SL_CLIP_TOLERANCE_BPS) {
+                status = "Acceptable clip";
+              } else {
+                status = "Severely suffocated";
+              }
+              
+              cand.expected_sl_bps = expected_sl_bps;
+              cand.sl_error_bps = error_bps;
+              cand.sl_status = status;
+              
+              if (error_bps <= SL_CLIP_TOLERANCE_BPS) {
+                refinedX4.push(cand);
+              }
+            }
+            
+            log(`🛡️ Stage X4 (SL Integrity Filter) kept ${refinedX4.length}/${refinedX3.length} candidates (Tolerance: ${SL_CLIP_TOLERANCE_BPS}bps)`);
+            log("🔬 Top 10 Candidates after X4 (SL Integrity Filter):");
+            for (let i = 0; i < Math.min(10, refinedX4.length); i++) {
+              const r = refinedX4[i];
+              const capIcon = r.sl_status === "Not capped" ? "—" : (r.sl_status === "Acceptable clip" ? "✅" : "🔴");
+              log(`   ${i+1}. ${r.symbol} ${r.side} x3_rank=${r.rank_sum} actual_sl=${r.sl_bps}bps expected_sl=${r.expected_sl_bps}bps error=${r.sl_error_bps}bps status=${capIcon} ${r.sl_status}`);
+            }
+            // ─────────────────────────────────────────────────────────
             const TARGET_TOP_N = Math.max(1, TOP_N || 3);
             
             const selected = [];
-            for (const cand of refinedX2) {
+            for (const cand of refinedX4) {
               if (selected.length >= TARGET_TOP_N) break;
               // Simple diversity: don't pick same base twice
               const alreadyHaveBase = selected.some(s => s.base === cand.base);
@@ -1717,7 +1765,7 @@ jobs:
             // Fill remaining slots if needed
             if (selected.length < TARGET_TOP_N) {
               const haveSyms = new Set(selected.map(s => s.symbol));
-              for (const c of refinedX2) {
+              for (const c of refinedX4) {
                 if (selected.length >= TARGET_TOP_N) break;
                 if (!haveSyms.has(c.symbol)) {
                   selected.push(c);
