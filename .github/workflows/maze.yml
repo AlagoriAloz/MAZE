@@ -193,7 +193,8 @@ jobs:
           const microprice=(bid,ask,qb,qa)=>{ const d=(qb||1)+(qa||1); return (ask*qb + bid*qa)/d; };
           const ofiProxy=(d0,d1)=>{ const lev=(side,d)=>d?.[side]?.slice(0,3).map(x=>+x[1]||0)||[]; const sum=a=>a.reduce((x,y)=>x+y,0); if(!d0||!d1) return 0; return (sum(lev("bids",d1))-sum(lev("bids",d0))) - (sum(lev("asks",d1))-sum(lev("asks",d0))); };
           const bookSlope=(depth, mid)=>{ const toPts=(levels)=>{ let cum=0; const pts=[]; for(const [ps,qs] of (levels||[])){ const p=+ps,q=+qs; if(!(p>0&&q>0)) continue; cum+=p*q; const x=Math.log(Math.abs(p-mid)/mid + 1e-6), y=Math.log(cum+1); pts.push([x,y]); if(pts.length>=10) break; } return pts; }; if(!depth?.asks?.length||!depth?.bids?.length||!(mid>0)) return { slope:0, r2:0 }; const pts=toPts(depth.asks).concat(toPts(depth.bids)); if(pts.length<6) return { slope:0, r2:0 }; const xs=pts.map(p=>p[0]), ys=pts.map(p=>p[1]), mx=mean(xs), my=mean(ys); let num=0,den=0,vy=0; for(let i=0;i<xs.length;i++){ const dx=xs[i]-mx, dy=ys[i]-my; num+=dx*dy; den+=dx*dx; vy+=dy*dy; } return { slope: den>1e-9? num/den : 0, r2: den>1e-9 && vy>1e-9? (num*num)/(den*vy):0 }; };
-          const reasonBuilder=(ctx)=>{ const out=[]; if((ctx.vol_1h_pct||0)>=1.5) out.push({ factor:"Vol_1h_pct", value:+(ctx.vol_1h_pct||0).toFixed(2), contribution:+Math.min(20,(ctx.vol_1h_pct)*5).toFixed(1) }); if((ctx.funding_rate||0)>=0.0003) out.push({ factor:"Funding", value:+(ctx.funding_rate*100||0).toFixed(3), contribution:+Math.min(15, ctx.funding_rate*10000).toFixed(1) }); if((ctx.oi_delta_pct||0)>=5) out.push({ factor:"OI_delta_pct", value:+(ctx.oi_delta_pct||0).toFixed(1), contribution:+Math.min(12,(ctx.oi_delta_pct)*0.8).toFixed(1) }); if((ctx.volume_1h_usd||0)>=30000000) out.push({ factor:"Volume_1h", value:Math.round((ctx.volume_1h_usd||0)/1000000)+"M", contribution:+Math.min(10, (ctx.volume_1h_usd||0)/10000000).toFixed(1) }); if((ctx.basis_bps||0)>5) out.push({ factor:"Basis_bps", value:+(ctx.basis_bps||0).toFixed(1), contribution:+Math.min(8, ctx.basis_bps*0.5).toFixed(1) }); if((ctx.shadow_clean_score||0)>=60) out.push({ factor:"Shadow30m_Clean", value: Math.round(ctx.shadow_clean_score||0), contribution:+Math.min(25, ((ctx.shadow_clean_score||0)-50)*0.5).toFixed(1) }); return out.sort((a,b)=>Math.abs(b.contribution)-Math.abs(a.contribution)).slice(0,5); };
+          // ★ CHANGED: reasonBuilder now also accepts dual_breach_rate and emits a DualBreachRisk_High reason
+          const reasonBuilder=(ctx)=>{ const out=[]; if((ctx.vol_1h_pct||0)>=1.5) out.push({ factor:"Vol_1h_pct", value:+(ctx.vol_1h_pct||0).toFixed(2), contribution:+Math.min(20,(ctx.vol_1h_pct)*5).toFixed(1) }); if((ctx.funding_rate||0)>=0.0003) out.push({ factor:"Funding", value:+(ctx.funding_rate*100||0).toFixed(3), contribution:+Math.min(15, ctx.funding_rate*10000).toFixed(1) }); if((ctx.oi_delta_pct||0)>=5) out.push({ factor:"OI_delta_pct", value:+(ctx.oi_delta_pct||0).toFixed(1), contribution:+Math.min(12,(ctx.oi_delta_pct)*0.8).toFixed(1) }); if((ctx.volume_1h_usd||0)>=30000000) out.push({ factor:"Volume_1h", value:Math.round((ctx.volume_1h_usd||0)/1000000)+"M", contribution:+Math.min(10, (ctx.volume_1h_usd||0)/10000000).toFixed(1) }); if((ctx.basis_bps||0)>5) out.push({ factor:"Basis_bps", value:+(ctx.basis_bps||0).toFixed(1), contribution:+Math.min(8, ctx.basis_bps*0.5).toFixed(1) }); if((ctx.shadow_clean_score||0)>=60) out.push({ factor:"Shadow30m_Clean", value: Math.round(ctx.shadow_clean_score||0), contribution:+Math.min(25, ((ctx.shadow_clean_score||0)-50)*0.5).toFixed(1) }); if((ctx.dual_breach_rate||0)>=DUAL_BREACH_HARD_GATE) out.push({ factor:"DualBreachRisk_High", value:+(ctx.dual_breach_rate||0).toFixed(3), contribution:-Math.min(30, (ctx.dual_breach_rate||0)*40) }); return out.sort((a,b)=>Math.abs(b.contribution)-Math.abs(a.contribution)).slice(0,5); };
           const cholesky=(A)=>{ const n=A.length; const L=Array.from({length:n},()=>Array(n).fill(0)); for(let i=0;i<n;i++){ for(let j=0;j<=i;j++){ let s=0; for(let k=0;k<j;k++) s+=L[i][k]*L[j][k]; const v=A[i][j]-s; if(i===j){ if(v<=1e-12) return null; L[i][j]=Math.sqrt(Math.max(v,1e-12)); } else L[i][j]=v/(L[j][j]||1e-12); } } return L; };
           const choleskySafe=(S)=>{ const L=cholesky(S); if(L) return L; const n=S.length; const Sc=S.map((r,i)=> r.map((v,j)=> v + (i===j?1e-6:0))); return cholesky(Sc); };
           const sampleMultiT=(muVec,Sigma,df=6,M=1000)=>{ const n=muVec.length; const L=choleskySafe(Sigma); if(!L) return []; const out=[]; for(let m=0;m<M;m++){ const z=Array(n).fill(0).map(()=>randn()); const y=Array(n).fill(0); for(let i=0;i<n;i++){ let s=0; for(let k=0;k<i;k++) s+=L[i][k]*z[k]; y[i]=s; } let chi=0; for(let i=0;i<df;i++){ const zc=randn(); chi+=zc*zc; } const scale=Math.sqrt(df/Math.max(1e-9,chi)); out.push(y.map((yi,i)=> (muVec[i]||0) + yi*scale)); } return out; };
@@ -288,6 +289,15 @@ jobs:
           const WEIGHT_OI_DELTA = 0.20;    // Open Interest change
           const WEIGHT_VOLUME = 0.15;      // 1h volume
           const SHADOW_DOMINANCE_WEIGHT = 0.60; // % of final confidence driven by candle-shadow cleanliness
+
+          // ★ NEW: Dual-Breach Scan (fixed-SL whipsaw detector) — protects simultaneous long+short hedge pairs
+          const SL_FIXED_BPS = 150;                 // your fixed SL = 1.5% = 150 bps
+          const DUAL_BREACH_LOOKBACK_MIN = 180;      // 3 hours of 1m candles to scan
+          const DUAL_BREACH_HORIZON_MIN = 120;       // 2 hour forward horizon (matches TTL_MAX range)
+          const DUAL_BREACH_SENSITIVITY = 2.5;       // how hard rate penalizes confidence
+          const DUAL_BREACH_MIN_MULT = 0.35;         // floor so it never zeroes confidence out
+          const DUAL_BREACH_HARD_GATE = 0.35;        // rate above this = "high risk" reason flag
+
           const CONFIG_HASH=(()=>{ try{
             const knobs={
               DIRECTION, MR_BREAKOUT_DC_N, MR_BREAKOUT_RET15_ATR, MR_LOCKOUT_SEC,
@@ -297,7 +307,8 @@ jobs:
               EXP_LCB_MIN_BPS_BASE, COST_BPS, NOTIONAL, DEPTH_LIMIT, OBI_TOPN, MIN_TF_ALIGN, TF_WEIGHTS,
               IDEAL_VOL_1H_PCT, IDEAL_FUNDING_RATE, IDEAL_OI_DELTA_PCT, IDEAL_VOLUME_1H_USD,
               WEIGHT_VOL_1H, WEIGHT_FUNDING, WEIGHT_OI_DELTA, WEIGHT_VOLUME,
-              SHADOW_DOMINANCE_WEIGHT
+              SHADOW_DOMINANCE_WEIGHT,
+              SL_FIXED_BPS, DUAL_BREACH_LOOKBACK_MIN, DUAL_BREACH_HORIZON_MIN, DUAL_BREACH_SENSITIVITY // ★ NEW
             };
             return hashObj(knobs);
           }catch{ return "cfg-unknown"; } })();
@@ -778,6 +789,66 @@ jobs:
               return result;
             } catch (e) {
               return null;
+            }
+          }
+          // ★ NEW: Dual-Breach Scan — scans recent 1m candles to see how often BOTH a long SL and
+          // a short SL at SL_FIXED_BPS would have been tagged within a forward horizon window.
+          // Directly measures your real failure mode (double hedge SL hit) rather than a generic proxy.
+          async function fetchBinanceDualBreachScan(symbol) {
+            const cacheKey = `binance_dualbreach_${symbol}`;
+            const cached = getCached(cache.binance, cacheKey, 60_000);
+            if (cached) return cached;
+
+            try {
+              const url = `${BINANCE_FAPI}/fapi/v1/klines?symbol=${symbol}&interval=1m&limit=${DUAL_BREACH_LOOKBACK_MIN}`;
+              const data = await getJSON(url, 8000, 2);
+              if (!Array.isArray(data) || data.length < DUAL_BREACH_HORIZON_MIN + 10) {
+                const fallback = { symbol, dual_breach_rate: 0, whipsaw_mult: 1.0, anchors_scanned: 0, ts: Date.now() };
+                setCached(cache.binance, cacheKey, fallback);
+                return fallback;
+              }
+
+              const highs = data.map(k => +k[2]);
+              const lows  = data.map(k => +k[3]);
+              const closes = data.map(k => +k[4]);
+
+              let breaches = 0, total = 0;
+
+              for (let i = 0; i < closes.length - DUAL_BREACH_HORIZON_MIN - 1; i++) {
+                const anchorPrice = closes[i];
+                if (!(anchorPrice > 0)) continue;
+
+                const windowHighs = highs.slice(i + 1, i + 1 + DUAL_BREACH_HORIZON_MIN);
+                const windowLows  = lows.slice(i + 1, i + 1 + DUAL_BREACH_HORIZON_MIN);
+
+                const highestHigh = Math.max(...windowHighs);
+                const lowestLow   = Math.min(...windowLows);
+
+                const maxUpBps   = ((highestHigh - anchorPrice) / anchorPrice) * 10000;
+                const maxDownBps = ((anchorPrice - lowestLow) / anchorPrice) * 10000;
+
+                const longStopped  = maxDownBps >= SL_FIXED_BPS;
+                const shortStopped = maxUpBps   >= SL_FIXED_BPS;
+
+                if (longStopped && shortStopped) breaches++;
+                total++;
+              }
+
+              const dualBreachRate = total > 0 ? breaches / total : 0;
+              const whipsawMult = clamp(1 - dualBreachRate * DUAL_BREACH_SENSITIVITY, DUAL_BREACH_MIN_MULT, 1.0);
+
+              const result = {
+                symbol,
+                dual_breach_rate: +dualBreachRate.toFixed(4),
+                whipsaw_mult: +whipsawMult.toFixed(3),
+                anchors_scanned: total,
+                ts: Date.now()
+              };
+
+              setCached(cache.binance, cacheKey, result);
+              return result;
+            } catch (e) {
+              return { symbol, dual_breach_rate: 0, whipsaw_mult: 1.0, anchors_scanned: 0, ts: Date.now() };
             }
           }
           // Calculate basis (futures premium over spot)
@@ -1666,11 +1737,12 @@ jobs:
             
             for (const cand of topCandidates) {
               try {
-                // Fetch BINANCE execution quality data (depth, spread)
-                const [ticker, depth, shadow30m] = await Promise.all([
+                // Fetch BINANCE execution quality data (depth, spread) + shadow + dual-breach scan
+                const [ticker, depth, shadow30m, dualBreach30m] = await Promise.all([
                   fetchBinanceFuturesTicker(cand.symbol),
                   fetchBinanceFuturesDepth(cand.symbol),
-                  fetchBinance30m1mShadow(cand.symbol)
+                  fetchBinance30m1mShadow(cand.symbol),
+                  fetchBinanceDualBreachScan(cand.symbol) // ★ NEW
                 ]);
                 
                 let spreadBps = 5; // Default
@@ -1815,12 +1887,18 @@ jobs:
                 );
                 const shadowCleanScore = shadow30m?.shadow_clean_score ?? 50;
                 const shadowRatio30m   = shadow30m?.shadow_ratio_30m ?? null;
-                const shadowMult       = shadow30m?.shadow_mult ?? 1.0;
+                // ★ CHANGED: shadowMult removed from execConf term to eliminate double-counting — the
+                // 60/40 split is now a TRUE 60/40 blend of shadowCleanScore vs execConf only.
+                const dualBreachRate = dualBreach30m?.dual_breach_rate ?? 0;   // ★ NEW
+                const whipsawMult    = dualBreach30m?.whipsaw_mult ?? 1.0;     // ★ NEW
 
-                const finalConf = Math.round(
+                const preWhipsawConf = clamp(
                   SHADOW_DOMINANCE_WEIGHT * shadowCleanScore +
-                  (1 - SHADOW_DOMINANCE_WEIGHT) * clamp(execConf * shadowMult, 0, 100)
+                  (1 - SHADOW_DOMINANCE_WEIGHT) * execConf,
+                  0, 100
                 );
+                // ★ NEW: whipsaw safety multiplier applied on top of the pure 60/40 blend
+                const finalConf = Math.round(clamp(preWhipsawConf * whipsawMult, 0, 100));
                 
                 // Build reasons
                 const reasons = reasonBuilder({
@@ -1829,7 +1907,8 @@ jobs:
                   oi_delta_pct: cand.oi_delta_pct,
                   volume_1h_usd: cand.volume_1h_usd,
                   basis_bps: cand.basis_bps,
-                  shadow_clean_score: shadowCleanScore
+                  shadow_clean_score: shadowCleanScore,
+                  dual_breach_rate: dualBreachRate // ★ NEW
                 });
                 
                 refined.push({
@@ -1878,6 +1957,8 @@ jobs:
 
                   shadow_clean_score: shadowCleanScore,
                   shadow_ratio_30m: shadowRatio30m,
+                  dual_breach_rate: dualBreachRate, // ★ NEW
+                  whipsaw_mult: whipsawMult,         // ★ NEW
                   
                   ret5: [] // Simplified
                 });
@@ -2002,7 +2083,11 @@ jobs:
 
                   // Shadow dominance metadata
                   shadow_clean_score: x.shadow_clean_score,
-                  shadow_ratio_30m: x.shadow_ratio_30m
+                  shadow_ratio_30m: x.shadow_ratio_30m,
+
+                  // Dual-breach metadata ★ NEW
+                  dual_breach_rate: x.dual_breach_rate,
+                  whipsaw_mult: x.whipsaw_mult
                 },
                 confidence: x.confidence,
                 reasons: x.reasons,
@@ -2018,7 +2103,9 @@ jobs:
                   spot_price: x.spot_price,
                   current_oi_usd: x.current_oi_usd,
                   shadow_clean_score: x.shadow_clean_score,
-                  shadow_ratio_30m: x.shadow_ratio_30m
+                  shadow_ratio_30m: x.shadow_ratio_30m,
+                  dual_breach_rate: x.dual_breach_rate, // ★ NEW
+                  whipsaw_mult: x.whipsaw_mult           // ★ NEW
                 }
               };
             });
@@ -2144,7 +2231,7 @@ jobs:
             log("DEBUG: saveState call complete.");
             // Build meta and payload
             for (const p of picks) {
-              log(`idea ${p.symbol_full} ${p.side} conf=${p.confidence} shadowClean=${p.predicted?.shadow_clean_score ?? "NA"} shadowRatio=${p.predicted?.shadow_ratio_30m ?? "NA"} vol1h=${(p.predicted?.vol_1h_pct || 0).toFixed(2)}% fund=${((p.hedge_metrics?.funding_rate_raw || 0) * 100).toFixed(4)}% reasons=${(p.reasons_text || []).join("; ")}`);
+              log(`idea ${p.symbol_full} ${p.side} conf=${p.confidence} shadowClean=${p.predicted?.shadow_clean_score ?? "NA"} shadowRatio=${p.predicted?.shadow_ratio_30m ?? "NA"} dualBreachRate=${p.predicted?.dual_breach_rate ?? "NA"} whipsawMult=${p.predicted?.whipsaw_mult ?? "NA"} vol1h=${(p.predicted?.vol_1h_pct || 0).toFixed(2)}% fund=${((p.hedge_metrics?.funding_rate_raw || 0) * 100).toFixed(4)}% reasons=${(p.reasons_text || []).join("; ")}`);
             }
             
             const ideaLogs = picks.map(p => ({
@@ -2159,6 +2246,8 @@ jobs:
               volume_1h_usd: Math.round((p.predicted?.volume_1h_usd || 0) / 1e6) + "M",
               shadow_clean_score: p.predicted?.shadow_clean_score ?? null,
               shadow_ratio_30m: p.predicted?.shadow_ratio_30m ?? null,
+              dual_breach_rate: p.predicted?.dual_breach_rate ?? null, // ★ NEW
+              whipsaw_mult: p.predicted?.whipsaw_mult ?? null,         // ★ NEW
               reasons: p.reasons_text,
               p_cal: +p.p_lcb.toFixed(3),
               ev_bps: p.ev_bps,
