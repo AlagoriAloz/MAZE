@@ -1404,10 +1404,10 @@ jobs:
           try{
             const { state, persist } = await loadState();
             state.run_counter = (state.run_counter || 0) + 1;
-            log(`🔄 Run ${state.run_counter}/6`);
-            const SHOULD_WIPE = (state.run_counter >= 6);
+            log(`🔄 Run ${state.run_counter}/2`);
+            const SHOULD_WIPE = (state.run_counter >= 2);
             if (SHOULD_WIPE) {
-              log("🗑️  RUN 6: WIPE GIST AND RESTART FRESH");
+              log("🗑️  RUN 2: WIPE GIST AND RESTART FRESH");
               await saveState(persist, { run_counter: 0 }, {}, 2, true);
               state.v = "binance-hedge-7.0";
               state.run_counter = 1;
