@@ -212,13 +212,11 @@ jobs:
           const MARGIN_MODE     = "isolated";
           const LEVERAGE        = 1;
           
-          // We keep MEXC env vars for now (unused in this version)
           const EXCHANGE=(process.env.EXCHANGE||"binance").toLowerCase();
           const MEXC_API_KEY = process.env.MEXC_API_KEY || "";
           const MEXC_SECRET_KEY = process.env.MEXC_SECRET_KEY || "";
           const MEXC_BASES=[process.env.MEXC_BASE,"https://api.mexc.com","https://www.mexc.com"].filter(Boolean);
           
-          // Shared Proxy URL base
           const PROXY_BASE = "https://6uavkdheat.apps.bot-hosting.cloud";
           const BINANCE_FAPI = "https://lonely-manya-mazetofutures-c11b521d.koyeb.app/testnet";
           const BINANCE_SPOT = "https://lonely-manya-mazetofutures-c11b521d.koyeb.app/testnet";
@@ -230,9 +228,7 @@ jobs:
           const SCHEMA_VERSION=(process.env.SCHEMA_VERSION||"1");
           const GIT_SHA=(process.env.GIT_SHA||"unknown");
           
-          // Calibration versioning - increment to reset all coefficients
           const CALIB_VERSION = "v1.0";
-          // Learning parameters
           const ADAPTIVE_LEARNING = true;
           const MIN_LEARNING_RATE = 0.002;
           const MAX_LEARNING_RATE = 0.05;
@@ -244,7 +240,6 @@ jobs:
           const CALIB_MIN_SAMPLES = 15;
           const CALIB_ERROR_WINDOW = 30;
           const CALIB_MIN_RESET_N = 40;
-          // Anti-poison limits
           const MAX_SYMBOL_CONTRIBUTION = 0.3;
           const OUTLIER_ZSCORE = 3.5;
           const PUSHER_MODE=(process.env.PUSHER_MODE||"plan_only").toLowerCase();
@@ -258,8 +253,6 @@ jobs:
           const COOLDOWN_MS=3*60*60*1000, FLIP_GUARD_MS=30*60*1000;
           const DD_24H_LIMIT_BPS=-150, DD_PEAK_LIMIT_BPS=-300;
           const WILSON_Z=1.34, TARGET_PORT_RISK_BPS=52;
-          
-          // Updated TTL for 2-hour max trades
           const TTL_MIN=540, TTL_MAX=7200;
           
           const S_H=process.env.ACTIVE_UTC_START?Number(process.env.ACTIVE_UTC_START):null;
@@ -279,27 +272,20 @@ jobs:
           const LONG_BOUNCE_SL_ATR=Number(process.env.LONG_BOUNCE_SL_ATR||"0.50"), LONG_BOUNCE_TP_ATR=Number(process.env.LONG_BOUNCE_TP_ATR||"0.90");
           const LONG_SIMILARITY_RHO=Number(process.env.LONG_SIMILARITY_RHO||"0.84");
           const SL_CLIP_TOLERANCE_BPS = Number(process.env.SL_CLIP_TOLERANCE_BPS || "60");
-          // Golden 4 metrics ideal thresholds (for confidence scoring, NOT gates)
           const IDEAL_VOL_1H_PCT = 2.0;
           const IDEAL_FUNDING_RATE = 0.0004;
           const IDEAL_OI_DELTA_PCT = 10.0;
           const IDEAL_VOLUME_1H_USD = 60_000_000;
-          // Confidence weights for hedge trading (sum = 1.0)
           const WEIGHT_VOL_1H = 0.40;
           const WEIGHT_FUNDING = 0.25;
           const WEIGHT_OI_DELTA = 0.20;
           const WEIGHT_VOLUME = 0.15;
-          // ── NEW CONSTANTS: Shadow Dominance + Dual-Breach ──
           const SHADOW_DOMINANCE_WEIGHT = 0.60;
           const DUAL_BREACH_LOOKBACK_DAYS = 2;
           const DUAL_BREACH_HORIZON_MIN = 120;
           const DUAL_BREACH_SENSITIVITY = 2.5;
           const DUAL_BREACH_MIN_MULT = 0.35;
           const ANALYSIS_POOL_N = 10;
-          // ── NEW CONSTANTS: Vol1h Sweet-Spot (X5) ──
-          const VOL1H_SWEET_MIN = 2.3;
-          const VOL1H_SWEET_MAX = 3.0;
-          // ──────────────────────────────────────────────────
           const CONFIG_HASH=(()=>{ try{
             const knobs={
               DIRECTION, MR_BREAKOUT_DC_N, MR_BREAKOUT_RET15_ATR, MR_LOCKOUT_SEC,
@@ -424,26 +410,24 @@ jobs:
           }
           log("🏁 FAKE FLUSH complete. Starting REAL processing...");
           // ========== FAKE FLUSH END ==========
-          // ---------- MEXC Adapter (REMOVED - NOT NEEDED FOR BINANCE) ----------
-          // Kept minimal for compatibility if needed later
+          // ---------- MEXC Adapter stubs ----------
           async function pickMexcBase(){ return "https://api.mexc.com"; }
           const BASE=await pickMexcBase();
           const api=(path,params={})=>{ const u=new URL(path,BASE); for(const [k,v] of Object.entries(params)){ if(v!==undefined&&v!==null) u.searchParams.set(k,String(v)); } return u.toString(); };
-          async function mexcSignedRequest() { return null; }  // Stub
-          async function fetchMyTrades() { return null; }      // Stub
-          async function fetchOpenOrders() { return null; }    // Stub
-          async function fetchK() { return null; }             // Stub
-          async function fetchDepth() { return null; }         // Stub
-          async function fetchAll24hr() { return []; }         // Stub
-          async function fetchBookTicker() { return null; }    // Stub
-          async function getKCached() { return null; }         // Stub
-          async function getDepthCached() { return null; }     // Stub
-          async function getBookTickerCached() { return null; } // Stub
-          async function getKMultiTF() { return {}; }          // Stub
-          const tfInd=()=>null;                               // Stub
-          async function getConversionRate() { return 1; }    // Stub
-          // ---------- Binance Futures API Functions (Public, No Auth) ----------
-          
+          async function mexcSignedRequest() { return null; }
+          async function fetchMyTrades() { return null; }
+          async function fetchOpenOrders() { return null; }
+          async function fetchK() { return null; }
+          async function fetchDepth() { return null; }
+          async function fetchAll24hr() { return []; }
+          async function fetchBookTicker() { return null; }
+          async function getKCached() { return null; }
+          async function getDepthCached() { return null; }
+          async function getBookTickerCached() { return null; }
+          async function getKMultiTF() { return {}; }
+          const tfInd=()=>null;
+          async function getConversionRate() { return 1; }
+          // ---------- Binance Futures API Functions ----------
           async function fetchBinanceFuturesSymbols() {
             const cacheKey = "binance_futures_symbols";
             const cached = getCached(cache.binance, cacheKey, 300_000);
@@ -513,7 +497,6 @@ jobs:
             log(`📊 Bybit linear: ${uniq.length} USDT symbols found`);
             return uniq;
           }
-          // ── NEW: Bybit 1m klines for Shadow Dominance + Dual-Breach ──
           async function fetchBybit1mKlines(symbol, days = DUAL_BREACH_LOOKBACK_DAYS) {
             const cacheKey = `bybit_1m_${symbol}_${days}`;
             const cached = getCached(cache.binance, cacheKey, 300_000);
@@ -528,7 +511,6 @@ jobs:
                 const data = await getJSON(url, 10000, 2);
                 const list = data?.result?.list;
                 if (!Array.isArray(list) || list.length === 0) break;
-                // Bybit returns newest-first; normalize to ascending [ts, open, high, low, close, volume]
                 const asc = list.slice().reverse().map(row => [+row[0], row[1], row[2], row[3], row[4], row[5]]);
                 out = asc.concat(out);
                 endTime = asc[0][0] - 60_000;
@@ -573,8 +555,6 @@ jobs:
           function whipsawMultiplier(rate) {
             return clamp(1 - clamp(rate*DUAL_BREACH_SENSITIVITY, 0, 1-DUAL_BREACH_MIN_MULT), DUAL_BREACH_MIN_MULT, 1);
           }
-          // ─────────────────────────────────────────────────
-          // Fetch 1h kline for price change % and volume
           async function fetchBinance1hKline(symbol) {
             const cacheKey = `binance_1h_${symbol}`;
             const cached = getCached(cache.binance, cacheKey, TTL.binance);
@@ -607,7 +587,6 @@ jobs:
               return null;
             }
           }
-          // Fetch current funding rate
           async function fetchBinanceFundingRate(symbol) {
             const cacheKey = `binance_funding_${symbol}`;
             const cached = getCached(cache.binance, cacheKey, TTL.binance);
@@ -630,7 +609,6 @@ jobs:
               return null;
             }
           }
-          // Fetch current Open Interest
           async function fetchBinanceOI(symbol) {
             const cacheKey = `binance_oi_${symbol}`;
             const cached = getCached(cache.binance, cacheKey, TTL.binance);
@@ -650,7 +628,6 @@ jobs:
               return null;
             }
           }
-          // Fetch OI history for ΔOI calculation
           async function fetchBinanceOIHist(symbol) {
             const cacheKey = `binance_oi_hist_${symbol}`;
             const cached = getCached(cache.binance, cacheKey, TTL.binance);
@@ -681,7 +658,6 @@ jobs:
               return null;
             }
           }
-          // Fetch spot price for basis calculation
           async function fetchBinanceSpotPrice(symbol) {
             const cacheKey = `binance_spot_${symbol}`;
             const cached = getCached(cache.binance, cacheKey, TTL.binance);
@@ -701,7 +677,6 @@ jobs:
               return null;
             }
           }
-          // NEW: Fetch Binance Futures orderbook
           async function fetchBinanceFuturesDepth(symbol) {
             const cacheKey = `binance_depth_${symbol}`;
             const cached = getCached(cache.binance, cacheKey, 5000);
@@ -716,7 +691,6 @@ jobs:
               return null;
             }
           }
-          // NEW: Fetch Binance Futures ticker (bid/ask)
           async function fetchBinanceFuturesTicker(symbol) {
             const cacheKey = `binance_ticker_${symbol}`;
             const cached = getCached(cache.binance, cacheKey, 5000);
@@ -739,7 +713,6 @@ jobs:
               return null;
             }
           }
-          // Calculate basis (futures premium over spot)
           function calculateBasis(futuresPrice, spotPrice) {
             if (!futuresPrice || !spotPrice || spotPrice <= 0) return { basis: 0, basis_bps: 0 };
             const basis = (futuresPrice - spotPrice) / spotPrice;
@@ -748,7 +721,6 @@ jobs:
               basis_bps: Math.round(basis * 10000)
             };
           }
-          // Fetch all 4 golden metrics for a symbol
           async function fetchGoldenMetrics(symbol) {
             try {
               const [kline, funding, oiHist, spot] = await Promise.all([
@@ -780,7 +752,6 @@ jobs:
               return null;
             }
           }
-          // Calculate hedge confidence score based on 4 golden metrics
           function calculateHedgeConfidence(metrics) {
             if (!metrics) return 0;
             const volNorm = Math.tanh((metrics.vol_1h_pct || 0) / IDEAL_VOL_1H_PCT);
@@ -795,13 +766,12 @@ jobs:
             const confidence = Math.round(rawScore * 100);
             return clamp(confidence, 0, 100);
           }
-          // ---------- Secondary store stub (no-op) ----------
+          // ---------- Secondary store stub ----------
           async function pushAuditSecondary(path, payload){
             try{
               return { ok:true, path };
             }catch(e){ log("secondary store stub error", e?.message||e); return { ok:false, error:String(e) }; }
           }
-          // ---------- Heartbeat & Zombie detection ----------
           async function heartbeatCheck(state){
             const res={ mismatches:0, zombies:0, details:[] };
             return res;
@@ -1393,7 +1363,6 @@ jobs:
                 regime: c.regime||"",
                 source: c.reconciliation||""
               };
-
               rows.push(toCSVLine(row, TRADE_CSV_KEYS));
             }
             const header=TRADE_CSV_KEYS.join(",");
@@ -1408,10 +1377,10 @@ jobs:
           try{
             const { state, persist } = await loadState();
             state.run_counter = (state.run_counter || 0) + 1;
-            log(`🔄 Run ${state.run_counter}/3`);
-            const SHOULD_WIPE = (state.run_counter >= 3);
+            log(`🔄 Run ${state.run_counter}/2`);
+            const SHOULD_WIPE = (state.run_counter >= 2);
             if (SHOULD_WIPE) {
-              log("🗑️  RUN 3: WIPE GIST AND RESTART FRESH");
+              log("🗑️  RUN 2: WIPE GIST AND RESTART FRESH");
               await saveState(persist, { run_counter: 0 }, {}, 2, true);
               state.v = "binance-hedge-7.0";
               state.run_counter = 1;
@@ -1672,13 +1641,11 @@ jobs:
             log(`🔍 Refined ${refined.length} candidates with execution quality analysis`);
             // ========== FINAL SELECTION ==========
             refined.sort((a, b) => b.confidence - a.confidence);
-            // ── log top 10 refined after sort, before selection ──
             log("🔎 Top 10 Refined candidates (by final confidence):");
             for (let i = 0; i < Math.min(10, refined.length); i++) {
               const r = refined[i];
               log(`   ${i+1}. ${r.symbol} ${r.side} conf=${r.confidence} hedge_conf=${r.hedge_confidence} vol1h=${r.vol_1h_pct.toFixed(2)}% fund=${(r.funding_rate*100).toFixed(4)}% oi_delta=${r.oi_delta_pct.toFixed(1)}% vol=$${Math.round(r.volume_1h_usd/1e6)}M spread=${r.spread_bps}bps depth1p=$${Math.round(r.depth1p_usd/1000)}k`);
             }
-            // ─────────────────────────────────────────────────────────
             // ========== STAGE X2: SHADOW DOMINANCE + DUAL-BREACH RE-ANALYSIS (BYBIT) ==========
             const analysisPool = refined.slice(0, Math.min(ANALYSIS_POOL_N, refined.length));
             const refinedX2 = [];
@@ -1703,7 +1670,6 @@ jobs:
               const r = refinedX2[i];
               log(`   ${i+1}. ${r.symbol} ${r.side} x2=${r.x2_score} shadow=${r.shadow_clean}(${r.shadow_data_status}) breach=${r.dual_breach_rate}(${r.breach_data_status}) anchors=${r.anchors_scanned} sl=${r.sl_bps_scanned}bps whipsaw=${r.whipsaw_mult.toFixed(2)} conf=${r.confidence}`);
             }
-            // ─────────────────────────────────────────────────────────
             // ========== STAGE X3: CONSENSUS RANKING (RANK-SUM OF REFINED + X2) ==========
             const rankInRefined = new Map(refined.map((c, i) => [c.symbol, i + 1]));
             const rankInX2 = new Map(refinedX2.map((c, i) => [c.symbol, i + 1]));
@@ -1718,16 +1684,13 @@ jobs:
               const r = refinedX3[i];
               log(`   ${i+1}. ${r.symbol} ${r.side} rank_sum=${r.rank_sum} (refined#${r.rank_refined} + x2#${r.rank_x2}) x2=${r.x2_score} conf=${r.confidence}`);
             }
-            // ─────────────────────────────────────────────────────────
             // ========== STAGE X4: SL INTEGRITY FILTER ==========
             const refinedX4 = [];
             for (const cand of refinedX3) {
               const expected_sl_bps = Math.round(cand.vol_1h_pct * 60);
               const actual_sl_bps = cand.sl_bps;
               const error_bps = Math.max(0, expected_sl_bps - actual_sl_bps);
-              
-              const is_capped = (expected_sl_bps > 135); // 135 is MAX_SL_BPS in the script config
-              
+              const is_capped = (expected_sl_bps > 135);
               let status = "";
               if (!is_capped && error_bps === 0) {
                 status = "Not capped";
@@ -1736,16 +1699,13 @@ jobs:
               } else {
                 status = "Severely suffocated";
               }
-              
               cand.expected_sl_bps = expected_sl_bps;
               cand.sl_error_bps = error_bps;
               cand.sl_status = status;
-              
               if (error_bps <= SL_CLIP_TOLERANCE_BPS) {
                 refinedX4.push(cand);
               }
             }
-            
             log(`🛡️ Stage X4 (SL Integrity Filter) kept ${refinedX4.length}/${refinedX3.length} candidates (Tolerance: ${SL_CLIP_TOLERANCE_BPS}bps)`);
             log("🔬 Top 10 Candidates after X4 (SL Integrity Filter):");
             for (let i = 0; i < Math.min(10, refinedX4.length); i++) {
@@ -1753,33 +1713,28 @@ jobs:
               const capIcon = r.sl_status === "Not capped" ? "—" : (r.sl_status === "Acceptable clip" ? "✅" : "🔴");
               log(`   ${i+1}. ${r.symbol} ${r.side} x3_rank=${r.rank_sum} actual_sl=${r.sl_bps}bps expected_sl=${r.expected_sl_bps}bps error=${r.sl_error_bps}bps status=${capIcon} ${r.sl_status}`);
             }
-            // ─────────────────────────────────────────────────────────
-            // ========== STAGE X5: VOL 1H SWEET-SPOT PRIORITY (2.3 < vol1h < 3.0) ==========
-            const refinedX5_priority = refinedX4.filter(c => c.vol_1h_pct > VOL1H_SWEET_MIN && c.vol_1h_pct < VOL1H_SWEET_MAX);
-            const refinedX5_rest     = refinedX4.filter(c => !(c.vol_1h_pct > VOL1H_SWEET_MIN && c.vol_1h_pct < VOL1H_SWEET_MAX));
-            const refinedX5 = [...refinedX5_priority, ...refinedX5_rest];
-
-            log(`🎯 Stage X5 (Vol1h Sweet-Spot): ${refinedX5_priority.length} priority (${VOL1H_SWEET_MIN}<vol1h<${VOL1H_SWEET_MAX}), ${refinedX5_rest.length} rest`);
-            log("🔬 Top 10 Candidates after X5 (Vol1h Priority):");
+            // ========== STAGE X5: 1H VOL SWEET SPOT MARKER (2% ≤ vol_1h_pct ≤ 3%) ==========
+            const refinedX5 = refinedX4.map(cand => ({
+              ...cand,
+              vol_sweet_spot: cand.vol_1h_pct >= 2 && cand.vol_1h_pct <= 3
+            }));
+            log(`⭐ Stage X5 (1H Vol Sweet Spot Marker): ${refinedX5.filter(c => c.vol_sweet_spot).length} starred (2%≤vol1h≤3%) out of ${refinedX5.length}`);
+            log("📋 Top 10 Candidates after X5 (⭐ = vol sweet spot):");
             for (let i = 0; i < Math.min(10, refinedX5.length); i++) {
               const r = refinedX5[i];
-              const tag = (r.vol_1h_pct > VOL1H_SWEET_MIN && r.vol_1h_pct < VOL1H_SWEET_MAX) ? "⭐ PRIORITY" : "  rest";
-              log(`   ${i+1}. ${r.symbol} ${r.side} vol1h=${r.vol_1h_pct.toFixed(2)}% ${tag} conf=${r.confidence} x2=${r.x2_score}`);
+              const star = r.vol_sweet_spot ? "⭐" : "  ";
+              log(`   ${star} ${i+1}. ${r.symbol} ${r.side} rank_sum=${r.rank_sum} vol1h=${r.vol_1h_pct.toFixed(2)}% conf=${r.confidence} x2=${r.x2_score} sl=${r.sl_bps}bps`);
             }
             // ─────────────────────────────────────────────────────────
             const TARGET_TOP_N = Math.max(1, TOP_N || 3);
-            
             const selected = [];
             for (const cand of refinedX5) {
               if (selected.length >= TARGET_TOP_N) break;
-              // Simple diversity: don't pick same base twice
               const alreadyHaveBase = selected.some(s => s.base === cand.base);
               if (!alreadyHaveBase) {
                 selected.push(cand);
               }
             }
-            
-            // Fill remaining slots if needed
             if (selected.length < TARGET_TOP_N) {
               const haveSyms = new Set(selected.map(s => s.symbol));
               for (const c of refinedX5) {
@@ -1790,7 +1745,6 @@ jobs:
                 }
               }
             }
-            
             log(`✅ Selected ${selected.length} ideas for pushing`);
             // ========== GENERATE FLIPPED IDEAS ==========
             const flipped = selected.map(orig => ({
@@ -1864,7 +1818,8 @@ jobs:
                   oi_delta_pct: x.oi_delta_pct,
                   volume_1h_usd: x.volume_1h_usd,
                   basis_bps: x.basis_bps,
-                  hedge_confidence: x.hedge_confidence
+                  hedge_confidence: x.hedge_confidence,
+                  vol_sweet_spot: x.vol_sweet_spot || false
                 },
                 confidence: x.confidence,
                 reasons: x.reasons,
@@ -1877,7 +1832,8 @@ jobs:
                   basis_bps: x.basis_bps,
                   mark_price: x.mark_price,
                   spot_price: x.spot_price,
-                  current_oi_usd: x.current_oi_usd
+                  current_oi_usd: x.current_oi_usd,
+                  vol_sweet_spot: x.vol_sweet_spot || false
                 }
               };
             });
@@ -1996,7 +1952,8 @@ jobs:
             await saveState(persist, state, auditOut, 2, true);
             log("DEBUG: saveState call complete.");
             for (const p of picks) {
-              log(`idea ${p.symbol_full} ${p.side} conf=${p.confidence} vol1h=${(p.predicted?.vol_1h_pct || 0).toFixed(2)}% fund=${((p.hedge_metrics?.funding_rate_raw || 0) * 100).toFixed(4)}% reasons=${(p.reasons_text || []).join("; ")}`);
+              const sweetSpotFlag = p.predicted?.vol_sweet_spot ? " ⭐" : "";
+              log(`idea ${p.symbol_full} ${p.side} conf=${p.confidence} vol1h=${(p.predicted?.vol_1h_pct || 0).toFixed(2)}%${sweetSpotFlag} fund=${((p.hedge_metrics?.funding_rate_raw || 0) * 100).toFixed(4)}% reasons=${(p.reasons_text || []).join("; ")}`);
             }
             const ideaLogs = picks.map(p => ({
               symbol: p.symbol_full,
@@ -2005,6 +1962,7 @@ jobs:
               confidence: p.confidence,
               hedge_confidence: p.predicted?.hedge_confidence || 0,
               vol_1h_pct: +(p.predicted?.vol_1h_pct || 0).toFixed(2),
+              vol_sweet_spot: p.predicted?.vol_sweet_spot || false,
               funding_rate: +(p.predicted?.funding_rate || 0).toFixed(5),
               oi_delta_pct: +(p.predicted?.oi_delta_pct || 0).toFixed(1),
               volume_1h_usd: Math.round((p.predicted?.volume_1h_usd || 0) / 1e6) + "M",
@@ -2137,21 +2095,17 @@ jobs:
           })();
           NODE
           EXIT_CODE=$?
-          # Shell-level fallback (in case node crashed before posting)
           set -e
           if [[ $EXIT_CODE -ne 0 ]]; then
             echo "[gha] pusher exited with code $EXIT_CODE — sending minimal payload so tail shows a [push] line"
-            # Sanitize and derive URLs
             raw_push_url="$(printf '%s' "${WORKER_PUSH_URL}" | tr -d '\r\n')"
             health_url="$(printf '%s' "${raw_push_url}" | sed -E 's#/signals/push(\?.*)?$#/health#')"
-            # 1) Fallback health GET (guaranteed Worker hit)
             echo "[gha] fallback health GET ${health_url}"
             http_code_h=$(curl -g -sS -o /dev/null -w "%{http_code}" \
               -H "Authorization: Bearer ${PUSH_TOKEN}" \
               --max-time 8 \
               "${health_url}" || true)
             echo "[gha] fallback health status ${http_code_h}"
-            # 2) Minimal POST with 0 ideas
             now=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
             payload='{"ts":"'"${now}"'","mode":"normal","source":"external_pusher","meta":{"origin":"github_actions","reason":"fallback_node_error","exchange":"binance_futures"},"top_n":0,"ideas":[]}'
             echo "[gha] pushing 0 ideas to ${raw_push_url}"
