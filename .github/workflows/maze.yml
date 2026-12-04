@@ -295,7 +295,7 @@ jobs:
           const DUAL_BREACH_HORIZON_MIN = 120;
           const DUAL_BREACH_SENSITIVITY = 2.5;
           const DUAL_BREACH_MIN_MULT = 0.35;
-          const ANALYSIS_POOL_N = 20;
+          const ANALYSIS_POOL_N = 10;
           // ── NEW CONSTANTS: Vol1h Sweet-Spot (X5) ──
           const VOL1H_SWEET_MIN = 2.3;
           const VOL1H_SWEET_MAX = 3.0;
