@@ -296,6 +296,9 @@ jobs:
           const DUAL_BREACH_SENSITIVITY = 2.5;
           const DUAL_BREACH_MIN_MULT = 0.35;
           const ANALYSIS_POOL_N = 10;
+          // ── NEW CONSTANTS: Vol1h Sweet-Spot (X5) ──
+          const VOL1H_SWEET_MIN = 2.3;
+          const VOL1H_SWEET_MAX = 3.0;
           // ──────────────────────────────────────────────────
           const CONFIG_HASH=(()=>{ try{
             const knobs={
@@ -1390,6 +1393,7 @@ jobs:
                 regime: c.regime||"",
                 source: c.reconciliation||""
               };
+
               rows.push(toCSVLine(row, TRADE_CSV_KEYS));
             }
             const header=TRADE_CSV_KEYS.join(",");
@@ -1750,10 +1754,23 @@ jobs:
               log(`   ${i+1}. ${r.symbol} ${r.side} x3_rank=${r.rank_sum} actual_sl=${r.sl_bps}bps expected_sl=${r.expected_sl_bps}bps error=${r.sl_error_bps}bps status=${capIcon} ${r.sl_status}`);
             }
             // ─────────────────────────────────────────────────────────
+            // ========== STAGE X5: VOL 1H SWEET-SPOT PRIORITY (2.3 < vol1h < 3.0) ==========
+            const refinedX5_priority = refinedX4.filter(c => c.vol_1h_pct > VOL1H_SWEET_MIN && c.vol_1h_pct < VOL1H_SWEET_MAX);
+            const refinedX5_rest     = refinedX4.filter(c => !(c.vol_1h_pct > VOL1H_SWEET_MIN && c.vol_1h_pct < VOL1H_SWEET_MAX));
+            const refinedX5 = [...refinedX5_priority, ...refinedX5_rest];
+
+            log(`🎯 Stage X5 (Vol1h Sweet-Spot): ${refinedX5_priority.length} priority (${VOL1H_SWEET_MIN}<vol1h<${VOL1H_SWEET_MAX}), ${refinedX5_rest.length} rest`);
+            log("🔬 Top 10 Candidates after X5 (Vol1h Priority):");
+            for (let i = 0; i < Math.min(10, refinedX5.length); i++) {
+              const r = refinedX5[i];
+              const tag = (r.vol_1h_pct > VOL1H_SWEET_MIN && r.vol_1h_pct < VOL1H_SWEET_MAX) ? "⭐ PRIORITY" : "  rest";
+              log(`   ${i+1}. ${r.symbol} ${r.side} vol1h=${r.vol_1h_pct.toFixed(2)}% ${tag} conf=${r.confidence} x2=${r.x2_score}`);
+            }
+            // ─────────────────────────────────────────────────────────
             const TARGET_TOP_N = Math.max(1, TOP_N || 3);
             
             const selected = [];
-            for (const cand of refinedX4) {
+            for (const cand of refinedX5) {
               if (selected.length >= TARGET_TOP_N) break;
               // Simple diversity: don't pick same base twice
               const alreadyHaveBase = selected.some(s => s.base === cand.base);
@@ -1765,7 +1782,7 @@ jobs:
             // Fill remaining slots if needed
             if (selected.length < TARGET_TOP_N) {
               const haveSyms = new Set(selected.map(s => s.symbol));
-              for (const c of refinedX4) {
+              for (const c of refinedX5) {
                 if (selected.length >= TARGET_TOP_N) break;
                 if (!haveSyms.has(c.symbol)) {
                   selected.push(c);
