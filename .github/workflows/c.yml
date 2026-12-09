@@ -1,8 +1,7 @@
-0
 name: Ideas Pusher (MEXC Ultimate 7.7.7)
 on:
   repository_dispatch:
-    types: [run_X]
+    types: [run_n]
   workflow_dispatch: {}
 permissions:
   contents: read
