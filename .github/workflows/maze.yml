@@ -1,4 +1,4 @@
-name: Trend Analyzer (Simple Entry/Exit v5.0 - Full Visibility + SR + Advanced Mode)
+name: Trend Analyzer (Simple Entry/Exit v6.0 - Full Visibility + SR + Advanced Reasoning Loop)
 on:
   repository_dispatch:
     types: [run_X]
@@ -52,11 +52,14 @@ jobs:
       SR_ATR_PERIOD: ${{ vars.ANALYZER_SR_ATR_PERIOD || vars.SR_ATR_PERIOD }}
       SR_ATR_MULT: ${{ vars.ANALYZER_SR_ATR_MULT || vars.SR_ATR_MULT }}
       SR_MIN_STRENGTH: ${{ vars.ANALYZER_SR_MIN_STRENGTH || vars.SR_MIN_STRENGTH }}
-      # ── ADVANCED MODE (NEW v5.0) ──────────────────────────────────────────
+      # ── ADVANCED MODE (v5.0 keys kept; v6.0 reasoning loop) ───────────────
       ADVANCED_MODE: ${{ vars.ANALYZER_ADVANCED_MODE || 'off' }}
       ADVANCED_MIN_CONFIDENCE: ${{ vars.ANALYZER_ADVANCED_MIN_CONFIDENCE || '55' }}
       ADVANCED_AGREEMENT_BONUS: ${{ vars.ANALYZER_ADVANCED_AGREEMENT_BONUS || '5' }}
       ADVANCED_K: ${{ vars.ANALYZER_ADVANCED_K || '4' }}
+      ADVANCED_WATCH_MIN: ${{ vars.ANALYZER_ADVANCED_WATCH_MIN || '3' }}
+      ADVANCED_POLL_SEC: ${{ vars.ANALYZER_ADVANCED_POLL_SEC || '12' }}
+      ADVANCED_VETO_SYMMETRIC: ${{ vars.ANALYZER_ADVANCED_VETO_SYMMETRIC || 'off' }}
     steps:
       - name: Setup Node 20
         uses: actions/setup-node@v4
@@ -80,7 +83,7 @@ jobs:
           'use strict';
           const crypto = require('crypto');
           const WebSocket = require('ws');
-          const VERSION = '5.0.0';
+          const VERSION = '6.0.0';
           const UA = `trend-analyzer/${VERSION}`;
           const log = (...a) => console.log('[analyzer]', ...a);
           const J = (o, n = 400) => { let s; try { s = JSON.stringify(o); } catch { s = String(o); } return s && s.length > n ? s.slice(0, n) + '…' : s; };
@@ -157,12 +160,18 @@ jobs:
           const SR_ATR_MULT = Math.max(0.1, Math.min(3, Number(process.env.SR_ATR_MULT || '0.5')));
           const SR_MIN_STRENGTH = Math.max(1, Math.min(10, Number(process.env.SR_MIN_STRENGTH || '1')));
           const SR_CONCURRENCY = 5;
-          // --- Advanced Mode (NEW v5.0) ---
+          // --- Advanced Mode (v5.0 keys, reused) ---
           const ADVANCED_MODE_RAW = String(process.env.ADVANCED_MODE || 'off').trim().toLowerCase();
           const IS_ADVANCED_MODE = ['on', 'true', '1'].includes(ADVANCED_MODE_RAW);
           const ADVANCED_MIN_CONFIDENCE = Math.max(50, Math.min(99, Number(process.env.ADVANCED_MIN_CONFIDENCE || '55'))) / 100;
           const ADVANCED_AGREEMENT_BONUS = Math.max(0, Math.min(20, Number(process.env.ADVANCED_AGREEMENT_BONUS || '5'))) / 100;
           const ADVANCED_K = Math.max(1, Math.min(10, Number(process.env.ADVANCED_K || '4')));
+          // --- Advanced Mode v6.0 (reasoning loop) ---
+          const ADV_WATCH_MIN = Math.max(1, Math.min(10, Number(process.env.ADVANCED_WATCH_MIN || '3')));
+          const ADV_POLL_SEC = Math.max(10, Math.min(15, Number(process.env.ADVANCED_POLL_SEC || '12')));
+          const ADV_POLL_MS = ADV_POLL_SEC * 1000;
+          const ADV_VETO_SYMMETRIC_RAW = String(process.env.ADVANCED_VETO_SYMMETRIC || 'off').trim().toLowerCase();
+          const ADV_VETO_SYMMETRIC = ['on', 'true', '1'].includes(ADV_VETO_SYMMETRIC_RAW);
           // --- Cooldown ---
           const TTL_SEC = 300;
           const PUSHED_KEEP_MS = Math.max(30 * 60e3, TTL_SEC * 1000 * 2);
@@ -516,10 +525,7 @@ jobs:
             return { passed, dropped };
           }
           // ================================================================
-          //  ADVANCED MODE ENGINE  (NEW v5.0)
-          //  Replaces watch phase + reverse when ADVANCED_MODE=on.
-          //  Takes SR-passed candidates, runs 8 Binance-sourced factors,
-          //  computes logistic probability, returns final ideas directly.
+          //  SHARED MATH HELPERS
           // ================================================================
           function computeRSI(closes, period) {
             if (closes.length < period + 1) return 50;
@@ -534,193 +540,458 @@ jobs:
             return 100 - (100 / (1 + avgG / avgL));
           }
           function logisticP(S, k) { return 1 / (1 + Math.exp(-k * S)); }
-          function clampScore(v) { return Math.max(-1, Math.min(1, v)); }
-          async function safeGet(url, label) {
-            try { return await fetchRetry(url, 2, 400); }
-            catch (e) { log(`  [ADV][${label}] fetch failed: ${e?.message}`); return null; }
+          function clampScore(v) { return Math.max(-1, Math.min(1, Number.isFinite(v) ? v : 0)); }
+          // ================================================================
+          //  ADVANCED MODE ENGINE  (v6.0 — 3-minute active reasoning loop)
+          //  Replaces the v5.0 one-shot 8-factor snapshot when ADVANCED_MODE=on.
+          //  Every SR-passed candidate is investigated in parallel during ONE
+          //  shared window (ADVANCED_WATCH_MIN minutes, polled every
+          //  ADVANCED_POLL_SEC seconds). Q3/Q4/Q5 are re-answered on every poll.
+          //  Q1 structure is frozen at window open; its distance is re-measured
+          //  every poll. Q2 (move nature) is frozen at window open.
+          //  Q6 aggregates everything into P(long)/P(short) with a disagreement
+          //  penalty, a Q1 veto, and an explicit brother-position verdict.
+          //  Watch phase and Reverse are bypassed in this mode.
+          // ================================================================
+          const ADV_QW = { q1: 0.20, q2: 0.15, q3: 0.30, q4: 0.15, q5: 0.20 };
+          const ADV_QNAME = {
+            q1: 'Q1 Structure', q2: 'Q2 Move nature', q3: 'Q3 Order flow (live)',
+            q4: 'Q4 Sentiment', q5: 'Q5 Momentum physics'
+          };
+          const ADV_DEAD = 0.10;   // |score| below this = NEUTRAL vote
+          const ADV_CONC = 4;      // parallel candidates per poll
+          const ADV_DISABLED = new Set(); // endpoints that returned 403 this run
+          const mean = a => (a.length ? a.reduce((s, x) => s + x, 0) / a.length : 0);
+          const sumA = a => a.reduce((s, x) => s + x, 0);
+          const emaOf = (vals, p) => {
+            const k = 2 / (p + 1);
+            let e = vals[0];
+            for (let i = 1; i < vals.length; i++) e = vals[i] * k + e * (1 - k);
+            return e;
+          };
+          const pctTxt = (v, d = 3) => `${v >= 0 ? '+' : ''}${(v * 100).toFixed(d)}%`;
+          const advSign = v => (v > ADV_DEAD ? 'LONG' : v < -ADV_DEAD ? 'SHORT' : 'NEUTRAL');
+          // Weighted average over available components. Unavailable parts drop out
+          // and reduce coverage, so confidence is calibrated to the data we had.
+          const wavg = parts => {
+            let num = 0, den = 0, tot = 0;
+            for (const p of parts) {
+              tot += p.w;
+              if (p.ok) { num += p.v * p.w; den += p.w; }
+            }
+            return { score: den > 0 ? clampScore(num / den) : 0, cov: tot > 0 ? den / tot : 0 };
+          };
+          const parseKlines = raw => (Array.isArray(raw) ? raw : []).map(k => ({
+            openTime: +k[0], open: +k[1], high: +k[2], low: +k[3], close: +k[4],
+            volume: +k[5], closeTime: +k[6], quoteVol: +k[7], takerBuyQuote: +k[10]
+          }));
+          async function mapLimit(items, n, fn) {
+            let i = 0;
+            const out = new Array(items.length);
+            const worker = async () => {
+              while (i < items.length) {
+                const idx = i++;
+                out[idx] = await fn(items[idx], idx);
+              }
+            };
+            await Promise.all(Array.from({ length: Math.min(n, items.length) }, worker));
+            return out;
           }
-          async function runAdvancedAnalysis(srPassedCandidates, sl_bps, tp_bps, isFallback) {
-            log('');
-            log(`━━━ ADVANCED MODE ENGINE (v5.0) — ${srPassedCandidates.length} SR-passed candidate(s) ━━━`);
-            log(`  Config: K=${ADVANCED_K} minConfidence=${(ADVANCED_MIN_CONFIDENCE*100).toFixed(0)}% agreementBonus=${(ADVANCED_AGREEMENT_BONUS*100).toFixed(0)}%`);
-            log(`  Note: Watch phase and Reverse mode are BYPASSED in Advanced Mode.`);
-            const advIdeas = [];
-            for (const c of srPassedCandidates) {
-              const sym = c.symbol;
-              const brotherSide = c.side;
-              log('');
-              log(`  ══ ADV ANALYSIS: ${sym} (brother side: ${brotherSide.toUpperCase()}) ══`);
-              const factors = {
-                sr:         { weight: 0.20, score: 0, label: 'SR Distance/Strength Bias' },
-                exhaustion: { weight: 0.15, score: 0, label: '30-candle Move Exhaustion'  },
-                cvd:        { weight: 0.20, score: 0, label: 'Taker CVD (Binance kline[9])' },
-                orderbook:  { weight: 0.10, score: 0, label: 'Order Book Imbalance'       },
-                funding:    { weight: 0.10, score: 0, label: 'Funding Rate (contrarian)'   },
-                oi:         { weight: 0.10, score: 0, label: 'Open Interest Δ'             },
-                lsratio:    { weight: 0.05, score: 0, label: 'L/S Ratio (contrarian)'      },
-                rsi:        { weight: 0.10, score: 0, label: 'RSI + Momentum'              },
-              };
-              // ── Fetch 1m klines (60 candles) ────────────────────────────
-              const klines1m = await safeGet(
-                `${BINANCE_PUBLIC}/fapi/v1/klines?symbol=${sym}&interval=1m&limit=60`,
-                '1m-klines'
-              );
-              const klinesOK = Array.isArray(klines1m) && klines1m.length >= 10;
-              if (klinesOK) {
-                const candles = klines1m.map(k => ({
-                  open: +k[1], high: +k[2], low: +k[3], close: +k[4],
-                  volume: +k[5], takerBuyVol: +k[9]
-                }));
-                const closes  = candles.map(k => k.close);
-                const price   = closes[closes.length - 1];
-                const atr14   = computeATR(
-                  candles.map((k, i) => ({ ...k })),
-                  14
-                ) || (price * 0.001);
-                // ── FACTOR 1: SR bias ──────────────────────────────────────
-                try {
-                  const lookback = SR_SWING_LOOKBACK;
-                  let nearSupport = 0, nearResist = 0;
-                  const zone = atr14 * 0.5;
-                  for (let i = lookback; i < candles.length - lookback; i++) {
-                    let isH = true, isL = true;
-                    for (let j = i - lookback; j <= i + lookback; j++) {
-                      if (j === i) continue;
-                      if (candles[j].high >= candles[i].high) isH = false;
-                      if (candles[j].low  <= candles[i].low)  isL = false;
-                    }
-                    if (isH && Math.abs(candles[i].high - price) < zone) nearResist++;
-                    if (isL && Math.abs(candles[i].low  - price) < zone) nearSupport++;
-                  }
-                  factors.sr.score = clampScore((nearSupport - nearResist) / 3);
-                  log(`    [SR] support pivots nearby: ${nearSupport} | resist: ${nearResist} | score: ${factors.sr.score.toFixed(3)}`);
-                } catch (e) { log(`    [SR] error: ${e?.message}`); }
-                // ── FACTOR 2: Exhaustion ───────────────────────────────────
-                try {
-                  const last31 = closes.slice(-31);
-                  const move30 = last31[last31.length - 1] - last31[0];
-                  const z = Math.abs(move30) / (atr14 || 1);
-                  const exhScore = z > 2 ? (move30 > 0 ? -1 : 1) * Math.min(1, (z - 2) / 2) : 0;
-                  factors.exhaustion.score = clampScore(exhScore);
-                  log(`    [EXHAUSTION] 30-candle move: ${((move30/last31[0])*100).toFixed(3)}% | z: ${z.toFixed(2)} | score: ${factors.exhaustion.score.toFixed(3)}`);
-                } catch (e) { log(`    [EXHAUSTION] error: ${e?.message}`); }
-                // ── FACTOR 3: CVD ──────────────────────────────────────────
-                try {
-                  const slice = candles.slice(-30);
-                  let cvdSum = 0;
-                  let totalVolWindow = 0;
-                  for (const k of slice) {
-                    const takerSell = k.volume - k.takerBuyVol;
-                    cvdSum += (k.takerBuyVol - takerSell);
-                    totalVolWindow += k.volume;
-                  }
-                  const cvdNorm = totalVolWindow > 0 ? cvdSum / totalVolWindow : 0;
-                  factors.cvd.score = clampScore(cvdNorm * 5);
-                  log(`    [CVD] net taker Δvol: ${cvdSum.toFixed(2)} | normalized: ${cvdNorm.toFixed(4)} | score: ${factors.cvd.score.toFixed(3)}`);
-                } catch (e) { log(`    [CVD] error: ${e?.message}`); }
-                // ── FACTOR 8: RSI + Momentum ───────────────────────────────
-                try {
-                  const rsi14 = computeRSI(closes, 14);
-                  const rsi7  = computeRSI(closes, 7);
-                  const rsiScore = -(rsi14 - 50) / 50;
-                  const momScore = (rsi7 - rsi14) / 30;
-                  factors.rsi.score = clampScore((rsiScore + momScore) / 2);
-                  log(`    [RSI] RSI-14: ${rsi14.toFixed(1)} | RSI-7: ${rsi7.toFixed(1)} | score: ${factors.rsi.score.toFixed(3)}`);
-                } catch (e) { log(`    [RSI] error: ${e?.message}`); }
+          // Single-attempt-per-try GET. 403 disables that endpoint for the run
+          // (no retries, no repeated log spam). Other errors retry once.
+          async function advGet(key, url) {
+            if (ADV_DISABLED.has(key)) return { ok: false, reason: 'disabled' };
+            let lastErr = 'error';
+            for (let attempt = 1; attempt <= 2; attempt++) {
+              const ac = new AbortController();
+              const t = setTimeout(() => ac.abort(), 8000);
+              try {
+                const r = await fetch(url, { signal: ac.signal, headers: { 'User-Agent': UA } });
+                if (r.status === 403) {
+                  ADV_DISABLED.add(key);
+                  log(`    [ADV][${key}] HTTP 403 — endpoint restricted for this run. Its factor scores 0 and its weight is removed from confidence.`);
+                  return { ok: false, reason: '403' };
+                }
+                if (!r.ok) throw new Error(`HTTP ${r.status}`);
+                return { ok: true, data: await r.json() };
+              } catch (e) {
+                lastErr = e?.message || 'error';
+                if (attempt < 2) await sleep(400);
+              } finally { clearTimeout(t); }
+            }
+            return { ok: false, reason: lastErr };
+          }
+          // Q2 — move nature. Frozen at window open.
+          function advAnswerQ2(c1, atr) {
+            const cl = c1.slice(0, -1); // closed candles only
+            if (cl.length < 31) {
+              return { score: 0, cov: 0, text: 'Not enough closed 1m candles to judge the move shape; Q2 abstains.' };
+            }
+            const win = cl.slice(-30);
+            const move = win[win.length - 1].close - win[0].open;
+            const dir = Math.sign(move);
+            const movePct = move / win[0].open;
+            const a = atr > 0 ? atr : win[0].open * 0.001;
+            const z = Math.abs(move) / (a * Math.sqrt(30));
+            const bodies = win.map(c => Math.abs(c.close - c.open));
+            const bodySum = sumA(bodies);
+            const spike = bodySum > 0 ? Math.max(...bodies) / bodySum : 0;
+            const recentVol = mean(win.slice(-10).map(c => c.volume));
+            const priorVol = mean(win.slice(0, 20).map(c => c.volume));
+            const volRatio = priorVol > 0 ? recentVol / priorVol : 1;
+            const impulsive = z >= 1.5;
+            const spiky = spike >= 0.30;
+            let score = 0, kind;
+            if (z < 0.5) { kind = 'drift, no meaningful move'; score = 0; }
+            else if (impulsive && spiky && volRatio < 1) { kind = 'spike running out of volume (exhaustion)'; score = -dir * 0.8; }
+            else if (impulsive && volRatio >= 1) { kind = 'impulsive move with volume behind it (continuation)'; score = dir * 0.5; }
+            else if (!spiky && volRatio >= 1) { kind = 'steady grind with volume (continuation)'; score = dir * 0.5; }
+            else { kind = 'fading grind (weakening)'; score = -dir * 0.2; }
+            const text = `Last 30 closed candles moved ${pctTxt(movePct, 2)} (z=${z.toFixed(2)} vs ATR). ` +
+              `${spiky ? `Shape: one candle carried ${(spike * 100).toFixed(0)}% of the move (spike).` : 'Shape: spread over many candles (grind).'} ` +
+              `Volume in the last 10 candles is ${volRatio.toFixed(2)}x the prior 20. Verdict: ${kind}.` +
+              `${score > ADV_DEAD ? ' Lean LONG.' : score < -ADV_DEAD ? ' Lean SHORT.' : ' No lean.'}`;
+            return { score: clampScore(score), cov: 1, text };
+          }
+          // Q1 — structure. Levels frozen at window open; distance measured at the given price.
+          function advMeasureQ1(q1, price) {
+            const above = q1.resAll.filter(p => p > price);
+            const below = q1.supAll.filter(p => p < price);
+            const rUp = above.length ? Math.min(...above) : null;
+            const sDn = below.length ? Math.max(...below) : null;
+            const atr = q1.atr > 0 ? q1.atr : price * 0.001;
+            const dRes = rUp !== null ? (rUp - price) / atr : 99;
+            const dSup = sDn !== null ? (price - sDn) / atr : 99;
+            const score = clampScore((dRes - dSup) / Math.max(1, dRes + dSup) * 1.5);
+            const vetoLong = dRes < 0.5;
+            const vetoShort = dSup < 0.5;
+            const lean = score > ADV_DEAD
+              ? 'Price is closer to support, so structure leans LONG.'
+              : score < -ADV_DEAD
+                ? 'Price is closer to resistance, so structure leans SHORT.'
+                : 'Price sits roughly midway between levels, so structure is neutral.';
+            const text = `Nearest resistance ${rUp !== null ? rUp.toPrecision(6) : 'none'} is ${dRes.toFixed(2)} ATR above price; ` +
+              `nearest support ${sDn !== null ? sDn.toPrecision(6) : 'none'} is ${dSup.toFixed(2)} ATR below. ${lean}` +
+              (vetoLong ? ' VETO RISK: inside half an ATR of resistance, so LONG would be blocked.' : '');
+            return { score, cov: 1, text, dRes, dSup, rUp, sDn, vetoLong, vetoShort, atr };
+          }
+          // Opens one candidate's investigation: frozen Q1 structure and Q2 shape.
+          async function advOpen(c) {
+            const sym = c.symbol;
+            const B = BINANCE_PUBLIC;
+            const [kR, hR] = await Promise.all([
+              advGet('klines', `${B}/fapi/v1/klines?symbol=${sym}&interval=1m&limit=${SR_CANDLES}`),
+              SR_USE_HTF
+                ? advGet('klines', `${B}/fapi/v1/klines?symbol=${sym}&interval=${SR_HTF_INTERVAL}&limit=${SR_HTF_CANDLES}`)
+                : Promise.resolve({ ok: false, reason: 'htf off' })
+            ]);
+            const c1 = kR.ok ? parseKlines(kR.data) : [];
+            const c15 = hR.ok ? parseKlines(hR.data) : [];
+            const price = c1.length ? c1[c1.length - 1].close : c.currentPrice;
+            const atr = computeATR(c1, 14) || price * 0.001;
+            const enough = arr => arr.length >= SR_SWING_LOOKBACK * 2 + 5;
+            const l1 = enough(c1) ? findSwingLevels(c1, SR_SWING_LOOKBACK, SR_ZONE_PCT, SR_USE_VOLUME, SR_USE_BODY) : { resistances: [], supports: [] };
+            const l15 = enough(c15) ? findSwingLevels(c15, SR_SWING_LOOKBACK, SR_ZONE_PCT, false, false) : { resistances: [], supports: [] };
+            const resAll = [...l1.resistances, ...l15.resistances].map(l => l.price);
+            const supAll = [...l1.supports, ...l15.supports].map(l => l.price);
+            const s = {
+              sym, side: c.side, ref: c, startPrice: price, price,
+              q1: { atr, ok: c1.length > 0 && (resAll.length + supAll.length) > 0, resAll, supAll },
+              q2: advAnswerQ2(c1, atr),
+              polls: [],
+              cvd: 0, cvdHist: [], buyQ: 0, sellQ: 0, lastAggId: null, aggGaps: 0, cvdSrc: 'pending',
+              firstBid: null, firstAsk: null,
+              oiHist: [],
+              maxUp: 0, maxDown: 0
+            };
+            log(`  ── ${sym} | brother ${c.side.toUpperCase()} | window open @ ${price} | 1m ATR14=${atr.toPrecision(4)} | structure: ${resAll.length} resistance + ${supAll.length} support pivots (1m + ${SR_HTF_INTERVAL})`);
+            log(`    Q2 (frozen at window open): ${s.q2.text}`);
+            return s;
+          }
+          // One poll for one candidate: re-answers Q1 (distance), Q3, Q4, Q5.
+          async function advPoll(s, tick) {
+            const sym = s.sym;
+            const B = BINANCE_PUBLIC;
+            const [kR, dR, pR, oiR, aR, lsR] = await Promise.all([
+              advGet('klines', `${B}/fapi/v1/klines?symbol=${sym}&interval=1m&limit=60`),
+              advGet('depth', `${B}/fapi/v1/depth?symbol=${sym}&limit=20`),
+              advGet('premium', `${B}/fapi/v1/premiumIndex?symbol=${sym}`),
+              advGet('openinterest', `${B}/fapi/v1/openInterest?symbol=${sym}`),
+              advGet('aggtrades', `${B}/fapi/v1/aggTrades?symbol=${sym}&limit=1000`),
+              advGet('lsratio', `${B}/futures/data/globalLongShortAccountRatio?symbol=${sym}&period=5m&limit=1`)
+            ]);
+            const k = kR.ok ? parseKlines(kR.data) : [];
+            const kOK = k.length >= 31;
+            if (kOK) s.price = k[k.length - 1].close;
+            const price = s.price;
+            s.maxUp = Math.max(s.maxUp, price / s.startPrice - 1);
+            s.maxDown = Math.min(s.maxDown, price / s.startPrice - 1);
+            const closed = kOK ? k.slice(0, -1) : [];
+            const lastClosed = closed.length ? closed[closed.length - 1] : null;
+
+            // ---- Q1: structure, distance re-measured on frozen levels ----
+            const q1m = advMeasureQ1(s.q1, price);
+
+            // ---- Q3: order flow RIGHT NOW (trend over window) ----
+            const aOK = aR.ok && Array.isArray(aR.data) && aR.data.length > 0;
+            if (aOK) {
+              const trades = aR.data.map(t => ({ id: +t.a, q: +t.p * +t.q, buyer: t.m === false }));
+              const fresh = s.lastAggId === null ? trades : trades.filter(t => t.id > s.lastAggId);
+              if (s.lastAggId !== null && trades[0].id > s.lastAggId + 1) s.aggGaps++;
+              for (const t of fresh) {
+                if (t.buyer) { s.buyQ += t.q; s.cvd += t.q; }
+                else { s.sellQ += t.q; s.cvd -= t.q; }
+              }
+              s.lastAggId = Math.max(...trades.map(t => t.id));
+              s.cvdSrc = 'aggTrades';
+            } else if (kOK) {
+              const last15 = k.slice(-15);
+              s.buyQ = sumA(last15.map(c => c.takerBuyQuote));
+              s.sellQ = sumA(last15.map(c => c.quoteVol - c.takerBuyQuote));
+              s.cvd = s.buyQ - s.sellQ;
+              s.cvdSrc = 'kline fallback (aggTrades unavailable)';
+            }
+            s.cvdHist.push(s.cvd);
+            const totalQ = s.buyQ + s.sellQ;
+            const cvdNorm = totalQ > 0 ? s.cvd / totalQ : 0;
+            let ups = 0, downs = 0;
+            for (let i = 1; i < s.cvdHist.length; i++) {
+              const d = s.cvdHist[i] - s.cvdHist[i - 1];
+              if (d > 0) ups++; else if (d < 0) downs++;
+            }
+            const trendScore = (ups + downs) > 0 ? (ups - downs) / (ups + downs) : 0;
+
+            let bidUsd = null, askUsd = null;
+            if (dR.ok && dR.data && Array.isArray(dR.data.bids) && Array.isArray(dR.data.asks)) {
+              bidUsd = sumA(dR.data.bids.map(b => +b[0] * +b[1]));
+              askUsd = sumA(dR.data.asks.map(a => +a[0] * +a[1]));
+              if (s.firstBid === null) { s.firstBid = bidUsd; s.firstAsk = askUsd; }
+            }
+            const obOK = bidUsd !== null && (bidUsd + askUsd) > 0;
+            const imb = obOK ? (bidUsd - askUsd) / (bidUsd + askUsd) : 0;
+            const bidChg = obOK && s.firstBid > 0 ? bidUsd / s.firstBid - 1 : 0;
+            const askChg = obOK && s.firstAsk > 0 ? askUsd / s.firstAsk - 1 : 0;
+            const shareBuy = totalQ > 0 ? s.buyQ / totalQ : 0.5;
+            const pos = lastClosed && lastClosed.high > lastClosed.low
+              ? (lastClosed.close - lastClosed.low) / (lastClosed.high - lastClosed.low)
+              : 0.5;
+            const q3p = wavg([
+              { v: 0.5 * clampScore(cvdNorm * 5) + 0.5 * trendScore, w: 0.35, ok: totalQ > 0 },
+              { v: 0.5 * clampScore(imb * 3) + 0.5 * clampScore((bidChg - askChg) * 2), w: 0.25, ok: obOK },
+              { v: clampScore((shareBuy - 0.5) * 4), w: 0.25, ok: totalQ > 0 },
+              { v: clampScore((pos - 0.5) * 2), w: 0.15, ok: kOK }
+            ]);
+            const q3t = [
+              `Cumulative volume delta (${s.cvdSrc}) is ${cvdNorm > 0.02 ? 'rising: net aggressive buying' : cvdNorm < -0.02 ? 'falling: net aggressive selling' : 'flat'} (${(cvdNorm * 100).toFixed(1)}% of window volume). It rose in ${ups} of ${ups + downs} poll-to-poll moves.`,
+              obOK
+                ? `Order book since window open: bids ${pctTxt(bidChg, 1)}, asks ${pctTxt(askChg, 1)}. ${bidChg - askChg > 0.02 ? 'Bid side holding while asks are pulled.' : askChg - bidChg > 0.02 ? 'Ask side holding while bids are pulled.' : 'No clear wall change.'} Depth imbalance ${pctTxt(imb, 1)}.`
+                : 'Order book unavailable this poll (scored out of this answer).',
+              `${(shareBuy * 100).toFixed(0)}% of window volume was buyer-initiated. Last closed 1m candle closed in the ${(pos * 100).toFixed(0)}% level of its range (${pos > 0.5 ? 'upper' : 'lower'} half).`
+            ].join(' ');
+
+            // ---- Q4: sentiment agreement (funding, L/S, OI from own polling) ----
+            const fr = pR.ok && pR.data ? +pR.data.lastFundingRate : NaN;
+            const frOK = Number.isFinite(fr);
+            const sF = frOK ? clampScore(-fr / 0.001) : 0;
+            const lsRatio = lsR.ok && Array.isArray(lsR.data) && lsR.data[0] ? +lsR.data[0].longShortRatio : NaN;
+            const lsOK = Number.isFinite(lsRatio);
+            const sLS = lsOK ? clampScore(-(lsRatio - 1) / 0.5) : 0;
+            const oiVal = oiR.ok && oiR.data ? +oiR.data.openInterest : NaN;
+            if (Number.isFinite(oiVal)) s.oiHist.push({ oi: oiVal, px: price });
+            let oiOK = false, sOI = 0, oiTxt = 'Open interest: warming up (needs two polls).';
+            if (s.oiHist.length >= 2) {
+              const f0 = s.oiHist[0], f1 = s.oiHist[s.oiHist.length - 1];
+              const oiChg = (f1.oi - f0.oi) / f0.oi;
+              const pxChg = (f1.px - f0.px) / f0.px;
+              oiOK = true;
+              if (oiChg > 0) {
+                sOI = clampScore(Math.sign(pxChg) * Math.min(1, oiChg * 50));
+                oiTxt = `Open interest ${pctTxt(oiChg, 2)} since open while price is ${pctTxt(pxChg, 2)}: ${pxChg > 0 ? 'new longs entering (conviction)' : pxChg < 0 ? 'new shorts entering (conviction)' : 'no price direction yet'}.`;
               } else {
-                log(`    [KLINES] fetch failed or insufficient — SR/exhaustion/CVD/RSI scored 0`);
+                oiTxt = `Open interest ${pctTxt(oiChg, 2)}: positions are closing, so the move is uncertain (no vote).`;
               }
-              // ── FACTOR 4: Order Book Imbalance ───────────────────────────
-              try {
-                const ob = await safeGet(
-                  `${BINANCE_PUBLIC}/fapi/v1/depth?symbol=${sym}&limit=20`,
-                  'orderbook'
-                );
-                if (ob && ob.bids && ob.asks) {
-                  const bidVol = ob.bids.reduce((s, b) => s + +b[0] * +b[1], 0);
-                  const askVol = ob.asks.reduce((s, a) => s + +a[0] * +a[1], 0);
-                  const total  = bidVol + askVol;
-                  const imb    = total > 0 ? (bidVol - askVol) / total : 0;
-                  factors.orderbook.score = clampScore(imb * 3);
-                  log(`    [OB] bid$: ${bidVol.toFixed(0)} | ask$: ${askVol.toFixed(0)} | imbalance: ${(imb*100).toFixed(1)}% | score: ${factors.orderbook.score.toFixed(3)}`);
-                }
-              } catch (e) { log(`    [OB] error: ${e?.message}`); }
-              // ── FACTOR 5: Funding Rate ────────────────────────────────────
-              try {
-                const fr = await safeGet(
-                  `${BINANCE_PUBLIC}/fapi/v1/premiumIndex?symbol=${sym}`,
-                  'funding'
-                );
-                if (fr && fr.lastFundingRate !== undefined) {
-                  const rate = parseFloat(fr.lastFundingRate);
-                  factors.funding.score = clampScore(-(rate / 0.001));
-                  log(`    [FUNDING] rate: ${(rate*100).toFixed(4)}% | score (contrarian): ${factors.funding.score.toFixed(3)}`);
-                }
-              } catch (e) { log(`    [FUNDING] error: ${e?.message}`); }
-              // ── FACTOR 6: Open Interest Direction ─────────────────────────
-              try {
-                const [oi, oiHist] = await Promise.all([
-                  safeGet(`${BINANCE_PUBLIC}/fapi/v1/openInterest?symbol=${sym}`, 'oi'),
-                  safeGet(`${BINANCE_PUBLIC}/futures/data/openInterestHist?symbol=${sym}&period=5m&limit=3`, 'oi-hist')
-                ]);
-                if (oi && oiHist && Array.isArray(oiHist) && oiHist.length >= 2) {
-                  const latest = parseFloat(oi.openInterest);
-                  const prev   = parseFloat(oiHist[oiHist.length - 2]?.sumOpenInterest || latest);
-                  const oiDelta = (latest - prev) / (prev || 1);
-                  factors.oi.score = clampScore(oiDelta * 100);
-                  log(`    [OI] latest: ${latest.toFixed(0)} | prev: ${prev.toFixed(0)} | Δ: ${(oiDelta*100).toFixed(3)}% | score: ${factors.oi.score.toFixed(3)}`);
-                }
-              } catch (e) { log(`    [OI] error: ${e?.message}`); }
-              // ── FACTOR 7: Long/Short Ratio ────────────────────────────────
-              try {
-                const ls = await safeGet(
-                  `${BINANCE_PUBLIC}/futures/data/globalLongShortAccountRatio?symbol=${sym}&period=5m&limit=1`,
-                  'ls-ratio'
-                );
-                if (ls && Array.isArray(ls) && ls.length > 0) {
-                  const ratio = parseFloat(ls[0].longShortRatio);
-                  factors.lsratio.score = clampScore(-(ratio - 1) / 0.5);
-                  log(`    [L/S RATIO] ratio: ${ratio.toFixed(3)} | score (contrarian): ${factors.lsratio.score.toFixed(3)}`);
-                }
-              } catch (e) { log(`    [L/S] error: ${e?.message}`); }
-              // ── Composite ─────────────────────────────────────────────────
-              let S = 0;
-              for (const f of Object.values(factors)) S += f.weight * f.score;
-              const pLong  = logisticP(S, ADVANCED_K);
-              const pShort = 1 - pLong;
-              // Agreement bonus
-              let adjPLong  = pLong;
-              let adjPShort = pShort;
-              if (brotherSide === 'long') adjPLong  = Math.min(0.99, pLong  + ADVANCED_AGREEMENT_BONUS);
-              else                         adjPShort = Math.min(0.99, pShort + ADVANCED_AGREEMENT_BONUS);
-              const pTotal = adjPLong + adjPShort;
-              adjPLong  /= pTotal;
-              adjPShort /= pTotal;
-              const confidence = Math.max(adjPLong, adjPShort);
-              const pickedSide = adjPLong >= adjPShort ? 'long' : 'short';
-              const agreesWithBrother = pickedSide === brotherSide;
-              log('');
-              log('    ── FACTOR SUMMARY ───────────────────────────────────────');
-              for (const [, f] of Object.entries(factors)) {
-                const bar = f.score >= 0
-                  ? `  LONG  [${'█'.repeat(Math.round(f.score * 5)).padEnd(5)}]`
-                  : `  SHORT [${'█'.repeat(Math.round(Math.abs(f.score) * 5)).padEnd(5)}]`;
-                log(`    ${f.label.padEnd(30)} wt=${(f.weight*100).toFixed(0).padStart(2)}%  score=${f.score >= 0 ? '+' : ''}${f.score.toFixed(3)}${bar}`);
-              }
-              log(`    ─────────────────────────────────────────────────────────`);
-              log(`    Composite S: ${S.toFixed(4)}`);
-              log(`    P(Long): ${(pLong*100).toFixed(1)}% | P(Short): ${(pShort*100).toFixed(1)}%`);
-              log(`    After agreement bonus (${brotherSide.toUpperCase()}): P(Long): ${(adjPLong*100).toFixed(1)}% | P(Short): ${(adjPShort*100).toFixed(1)}%`);
-              log(`    → Picked: ${pickedSide.toUpperCase()} | Confidence: ${(confidence*100).toFixed(1)}% | Agrees with brother: ${agreesWithBrother ? 'YES ✓' : 'NO ✗'}`);
-              if (confidence < ADVANCED_MIN_CONFIDENCE) {
-                log(`    ✗ SKIP: confidence ${(confidence*100).toFixed(1)}% < ADVANCED_MIN_CONFIDENCE ${(ADVANCED_MIN_CONFIDENCE*100).toFixed(0)}%`);
-                await sleep(500);
-                continue;
-              }
-              log(`    ✓ PUSH: ${sym} ${pickedSide.toUpperCase()} @ confidence ${(confidence*100).toFixed(1)}%`);
-              const entry = +c.currentPrice.toPrecision(7);
+            }
+            const q4p = wavg([
+              { v: sF, w: 0.35, ok: frOK },
+              { v: sLS, w: 0.35, ok: lsOK },
+              { v: sOI, w: 0.30, ok: oiOK }
+            ]);
+            const q4t = [
+              frOK
+                ? `Funding ${pctTxt(fr, 4)} per 8h: ${fr > 0.0002 ? 'longs are paying, so the crowd is long and I lean against longs.' : fr < -0.0002 ? 'shorts are paying, so the crowd is short and I lean against shorts.' : 'neutral.'}`
+                : 'Funding unavailable this poll (scored out of this answer).',
+              lsOK
+                ? `Long/short account ratio ${lsRatio.toFixed(2)}: ${lsRatio > 1.2 ? 'more accounts long than short, so contrarian lean SHORT.' : lsRatio < 0.8 ? 'more accounts short than long, so contrarian lean LONG.' : 'balanced.'}`
+                : (ADV_DISABLED.has('lsratio')
+                    ? 'Long/short ratio is restricted (HTTP 403): scored 0, weight removed from confidence.'
+                    : 'Long/short ratio unavailable this poll.'),
+              oiTxt
+            ].join(' ');
+
+            // ---- Q5: physics / momentum ----
+            let q5p = { score: 0, cov: 0 };
+            let q5t = 'Not enough closed candles for momentum physics this poll.';
+            if (closed.length >= 21) {
+              const cls = closed.map(c => c.close);
+              const r14 = computeRSI(cls, 14);
+              const r7 = computeRSI(cls, 7);
+              const e9 = emaOf(cls.slice(-60), 9);
+              const e21 = emaOf(cls.slice(-60), 21);
+              const sma20 = mean(cls.slice(-20));
+              const sd20 = Math.sqrt(mean(cls.slice(-20).map(x => (x - sma20) ** 2)));
+              const upper = sma20 + 2 * sd20;
+              const lower = sma20 - 2 * sd20;
+              const bbPos = upper > lower ? (price - lower) / (upper - lower) : 0.5;
+              const atrC = computeATR(closed, 14) || price * 0.001;
+              const last3 = closed.slice(-3);
+              const prev3 = closed.slice(-6, -3);
+              const signedBody = mean(last3.map(c => c.close - c.open));
+              const mag3 = mean(last3.map(c => Math.abs(c.close - c.open)));
+              const magP = mean(prev3.map(c => Math.abs(c.close - c.open)));
+              const accel = magP > 0 ? mag3 / magP : 1;
+              const velF = accel > 1.2 ? 1 : accel < 0.8 ? 0.5 : 0.8;
+              const sRsi = 0.5 * clampScore(-(r14 - 50) / 25) + 0.5 * clampScore((r7 - r14) / 20);
+              const sEma = clampScore((e9 - e21) / atrC);
+              const sBb = clampScore(-(bbPos - 0.5) * 2);
+              const sVel = clampScore(signedBody / atrC) * velF;
+              q5p = wavg([
+                { v: sRsi, w: 0.35, ok: true },
+                { v: sEma, w: 0.25, ok: true },
+                { v: sBb, w: 0.20, ok: true },
+                { v: sVel, w: 0.20, ok: true }
+              ]);
+              q5t = `RSI-14 ${r14.toFixed(1)} and RSI-7 ${r7.toFixed(1)}: short-term momentum is ${r7 > r14 ? 'above the medium term, still pushing' : 'below the medium term, cooling'}${r14 > 70 ? ' (overbought)' : r14 < 30 ? ' (oversold)' : ''}. ` +
+                `EMA-9 is ${e9 > e21 ? 'above' : 'below'} EMA-21 by ${(Math.abs(e9 - e21) / atrC).toFixed(2)} ATR. ` +
+                `Price is at ${(bbPos * 100).toFixed(0)}% of the Bollinger band${bbPos > 1 ? ' (above the upper band, stretched)' : bbPos < 0 ? ' (below the lower band, stretched)' : ''}. ` +
+                `Last 3 candles are ${accel > 1.2 ? 'getting bigger (accelerating)' : accel < 0.8 ? 'getting smaller (decelerating)' : 'steady in size'}.`;
+            }
+
+            s.polls.push({
+              tick, t: exchISO(), price,
+              q1: { score: q1m.score, cov: s.q1.ok ? 1 : 0, text: q1m.text, vetoLong: q1m.vetoLong, vetoShort: q1m.vetoShort, dRes: q1m.dRes, dSup: q1m.dSup },
+              q3: { score: q3p.score, cov: q3p.cov, text: q3t },
+              q4: { score: q4p.score, cov: q4p.cov, text: q4t },
+              q5: { score: q5p.score, cov: q5p.cov, text: q5t }
+            });
+
+            log(`  [${sym}] poll #${tick} @ ${price} (brother ${s.side.toUpperCase()})`);
+            log(`    Q1 structure (${q1m.score.toFixed(2)}): ${q1m.text}`);
+            log(`    Q3 order flow (${q3p.score.toFixed(2)}): ${q3t}`);
+            log(`    Q4 sentiment (${q4p.score.toFixed(2)}): ${q4t}`);
+            log(`    Q5 physics (${q5p.score.toFixed(2)}): ${q5t}`);
+          }
+          async function advPollAll(states, tick, endAt) {
+            const left = Math.max(0, Math.round((endAt - Date.now()) / 1000));
+            log('');
+            log(`  ── ADV poll #${tick} | ${left}s left | ${states.length} candidate(s) investigated in parallel ──`);
+            await mapLimit(states, ADV_CONC, s =>
+              advPoll(s, tick).catch(e => { log(`  [${s.sym}] poll #${tick} error: ${e?.message}`); })
+            );
+          }
+          // Q6 — final verdict for one candidate. Returns { record, idea|null }.
+          function advVerdict(s, sl_bps, tp_bps, isFallback) {
+            const P = s.polls;
+            const bro = s.side;
+            const sym = s.sym;
+            const q1now = advMeasureQ1(s.q1, s.price);
+            log('');
+            log(`  ══ Q6 FINAL VERDICT: ${sym} (brother ${bro.toUpperCase()}) ══`);
+            if (!P.length) {
+              log(`    No poll produced data. Skipped (insufficient data).`);
+              return { record: { symbol: sym, brother_side: bro, decision: 'skip', skip_reason: 'no_poll_data' }, idea: null };
+            }
+            const last = P[P.length - 1];
+            const Q = {};
+            for (const key of ['q1', 'q3', 'q4', 'q5']) {
+              const sc = P.map(p => p[key].score);
+              const cv = P.map(p => p[key].cov);
+              const avg = mean(sc);
+              const cons = avg === 0 ? 0 : sc.filter(v => Math.sign(v) === Math.sign(avg)).length / sc.length;
+              Q[key] = { score: avg, cov: mean(cv), cons, text: key === 'q1' ? q1now.text : last[key].text };
+            }
+            Q.q2 = { score: s.q2.score, cov: s.q2.cov, cons: 1, text: s.q2.text };
+            // Votes and weights
+            let num = 0, den = 0, longW = 0, shortW = 0, neutralN = 0, baseTot = 0;
+            for (const key of Object.keys(ADV_QW)) {
+              const q = Q[key];
+              const w = ADV_QW[key] * q.cov;
+              baseTot += ADV_QW[key];
+              q.weight = w;
+              q.vote = advSign(q.score);
+              num += w * q.score;
+              den += w;
+              if (q.vote === 'LONG') longW += w * Math.abs(q.score);
+              else if (q.vote === 'SHORT') shortW += w * Math.abs(q.score);
+              else neutralN++;
+            }
+            log(`    Each question votes with its weight. Trend = average over ${P.length} poll(s); consistency = share of polls agreeing with that average.`);
+            for (const key of Object.keys(ADV_QW)) {
+              const q = Q[key];
+              log(`    ${ADV_QNAME[key]}: vote ${q.vote} | score ${q.score.toFixed(2)} | weight ${q.weight.toFixed(2)} | consistency ${(q.cons * 100).toFixed(0)}% | ${q.text}`);
+            }
+            if (den <= 0) {
+              log(`    ✗ SKIP ${sym}: no question had usable data (insufficient_data).`);
+              return {
+                record: { symbol: sym, brother_side: bro, decision: 'skip', skip_reason: 'insufficient_data', polls: P.length },
+                idea: null
+              };
+            }
+            const S = num / den;
+            const opW = longW + shortW;
+            const coherence = opW > 0 ? Math.abs(longW - shortW) / opW : 0;
+            const coverage = baseTot > 0 ? den / baseTot : 0;
+            const damp = coverage * (0.5 + 0.5 * coherence);
+            const pRaw = logisticP(S, ADVANCED_K);
+            let pL = 0.5 + (pRaw - 0.5) * damp;
+            let pS = 1 - pL;
+            const pL0 = pL;
+            let bonusApplied = false;
+            if (bro === 'long' && pL > pS) {
+              pL = Math.min(0.99, pL + ADVANCED_AGREEMENT_BONUS); pS = 1 - pL; bonusApplied = true;
+            } else if (bro === 'short' && pS > pL) {
+              pS = Math.min(0.99, pS + ADVANCED_AGREEMENT_BONUS); pL = 1 - pS; bonusApplied = true;
+            }
+            const pick = pL >= pS ? 'long' : 'short';
+            const conf = Math.max(pL, pS);
+            const agrees = pick === bro;
+            log(`    Weighted direction S=${S.toFixed(3)} (+ = LONG) | votes: LONG=${longW.toFixed(2)} SHORT=${shortW.toFixed(2)} neutral=${neutralN}`);
+            log(`    Coherence=${coherence.toFixed(2)} (1 = unanimous) | data coverage=${(coverage * 100).toFixed(0)}% | confidence multiplier=${damp.toFixed(2)}`);
+            log(`    Raw P(long)=${(pRaw * 100).toFixed(1)}% → after disagreement damping P(long)=${(pL0 * 100).toFixed(1)}%`);
+            log(`    ${bonusApplied
+              ? `Agreement bonus +${(ADVANCED_AGREEMENT_BONUS * 100).toFixed(0)}pp applied to brother's ${bro.toUpperCase()} (model already leaned that way)`
+              : `No agreement bonus: model did not lean toward brother's ${bro.toUpperCase()}, and a bonus never creates a side`}`);
+            log(`    → P(long)=${(pL * 100).toFixed(1)}% | P(short)=${(pS * 100).toFixed(1)}% → model picks ${pick.toUpperCase()} at ${(conf * 100).toFixed(1)}%`);
+            // Explicit brother-position answer
+            const top = Object.keys(ADV_QW)
+              .map(key => ({ key, c: Q[key].weight * Q[key].score * (pick === 'long' ? 1 : -1) }))
+              .sort((a, b) => b.c - a.c);
+            const supporting = top.filter(x => x.c > 0).slice(0, 2)
+              .map(x => `${ADV_QNAME[x.key]} (${Q[x.key].vote}): ${Q[x.key].text}`);
+            const opposing = top.filter(x => x.c < 0).slice(-1)
+              .map(x => `${ADV_QNAME[x.key]} (${Q[x.key].vote}): ${Q[x.key].text}`);
+            const brotherLine = `Brother is ${bro.toUpperCase()}. Model ${agrees ? 'AGREES' : 'DISAGREES'}: it picks ${pick.toUpperCase()} at ${(conf * 100).toFixed(1)}% (threshold ${(ADVANCED_MIN_CONFIDENCE * 100).toFixed(0)}%).`;
+            const whyLine = `Here is why: ${supporting.join(' | ') || 'no question leaned clearly this way'}${opposing.length ? ` || Pushing back: ${opposing[0]}` : ''}`;
+            log(`    ${brotherLine}`);
+            log(`    ${whyLine}`);
+            // Gates: veto first, then confidence
+            let veto = null;
+            if (pick === 'long' && q1now.vetoLong) {
+              veto = `Q1 VETO: price is ${q1now.dRes.toFixed(2)} ATR under resistance (inside half an ATR), so LONG is blocked regardless of other scores`;
+            }
+            if (pick === 'short' && ADV_VETO_SYMMETRIC && q1now.vetoShort) {
+              veto = `Q1 VETO (symmetric): price is ${q1now.dSup.toFixed(2)} ATR above support, so SHORT is blocked`;
+            }
+            let skipReason = null;
+            if (veto) skipReason = 'veto';
+            else if (conf < ADVANCED_MIN_CONFIDENCE) skipReason = 'below_confidence';
+            if (skipReason === 'veto') log(`    ✗ SKIP ${sym}: ${veto}`);
+            else if (skipReason === 'below_confidence') log(`    ✗ SKIP ${sym}: P=${(conf * 100).toFixed(1)}% is not above ${(ADVANCED_MIN_CONFIDENCE * 100).toFixed(0)}%`);
+            else log(`    ✓ QUALIFIES ${sym} ${pick.toUpperCase()}: P=${(conf * 100).toFixed(1)}% > ${(ADVANCED_MIN_CONFIDENCE * 100).toFixed(0)}%, no veto`);
+            let idea = null;
+            if (!skipReason) {
+              const entry = +s.price.toPrecision(7);
               let tp_abs, sl_abs;
-              if (pickedSide === 'long') {
+              if (pick === 'long') {
                 tp_abs = +(entry * (1 + tp_bps / 10000)).toPrecision(7);
                 sl_abs = +(entry * (1 - sl_bps / 10000)).toPrecision(7);
               } else {
@@ -728,42 +999,128 @@ jobs:
                 sl_abs = +(entry * (1 + sl_bps / 10000)).toPrecision(7);
               }
               const rrr = +(tp_bps / sl_bps).toFixed(2);
-              advIdeas.push({
-                symbol: c.symbol,
-                base: c.symbol.replace('USDT', ''),
+              const c = s.ref;
+              const live = c.live || null;
+              const adverse = pick === 'long' ? -s.maxDown : s.maxUp;
+              const favorable = pick === 'long' ? s.maxUp : -s.maxDown;
+              idea = {
+                symbol: sym,
+                base: sym.replace('USDT', ''),
                 quote: 'USDT',
-                side: pickedSide,
+                side: pick,
                 entry, tp_abs, sl_abs, tp_bps, sl_bps, rrr,
                 ref_entry: entry,
                 score_bps: +c.score.toFixed(1),
                 fallback: isFallback,
                 hedged: IS_HEDGE,
                 hedge_leg: false,
-                watched_side: brotherSide,
-                watch_max_adverse_pct: 0,
-                watch_max_favorable_pct: 0,
-                live_follow: !!c.live,
-                live_pnl: c.live ? c.live.livePnl : null,
-                closed_leg_pnl: (c.live && c.live.gate) ? c.live.gate.closedPnl : null,
+                watched_side: bro,
+                watch_max_adverse_pct: +Math.max(0, adverse).toFixed(3),
+                watch_max_favorable_pct: +Math.max(0, favorable).toFixed(3),
+                live_follow: !!live,
+                live_pnl: live ? live.livePnl : null,
+                closed_leg_pnl: (live && live.gate) ? live.gate.closedPnl : null,
                 funding_rate: c.ticker?.fundingRate || 0,
                 volume_24h: c.ticker?.turnover24h || 0,
                 adv_composite_score: +S.toFixed(4),
-                adv_confidence_pct: +(confidence * 100).toFixed(1),
-                adv_agrees_with_brother: agreesWithBrother,
-                adv_brother_side: brotherSide,
+                adv_confidence_pct: +(conf * 100).toFixed(1),
+                adv_p_long_pct: +(pL * 100).toFixed(1),
+                adv_p_short_pct: +(pS * 100).toFixed(1),
+                adv_coherence: +coherence.toFixed(3),
+                adv_coverage_pct: +(coverage * 100).toFixed(0),
+                adv_agrees_with_brother: agrees,
+                adv_brother_side: bro,
                 adv_mode: true,
+                adv_version: VERSION,
+                adv_votes: Object.fromEntries(Object.keys(ADV_QW).map(key => [key, {
+                  vote: Q[key].vote, score: +Q[key].score.toFixed(3), weight: +Q[key].weight.toFixed(3)
+                }])),
                 reasons: [
-                  `Advanced Mode: multi-factor analysis (8 factors, Binance data)`,
-                  `Composite score S=${S.toFixed(4)} → P(${pickedSide})=${(confidence*100).toFixed(1)}% (K=${ADVANCED_K})`,
-                  `Brother's side: ${brotherSide.toUpperCase()} | Model agrees: ${agreesWithBrother ? 'YES' : 'NO'} | Agreement bonus: ${(ADVANCED_AGREEMENT_BONUS*100).toFixed(0)}%`
+                  `Advanced Mode v6: ${ADV_WATCH_MIN}-min reasoning loop, ${P.length} poll(s); Q3/Q4/Q5 re-answered each poll`,
+                  brotherLine,
+                  whyLine,
+                  `Confidence calibrated for disagreement: coherence ${coherence.toFixed(2)} | data coverage ${(coverage * 100).toFixed(0)}% | multiplier ${damp.toFixed(2)}`
                 ],
                 generated_at: new Date().toISOString()
-              });
-              await sleep(500);
+              };
+            }
+            const record = {
+              symbol: sym,
+              brother_side: bro,
+              model_pick: pick,
+              decision: skipReason ? 'skip' : 'qualifies',
+              skip_reason: skipReason,
+              veto,
+              p_long_pct: +(pL * 100).toFixed(1),
+              p_short_pct: +(pS * 100).toFixed(1),
+              confidence_pct: +(conf * 100).toFixed(1),
+              agrees_with_brother: agrees,
+              S: +S.toFixed(4),
+              coherence: +coherence.toFixed(3),
+              coverage_pct: +(coverage * 100).toFixed(0),
+              damping: +damp.toFixed(3),
+              bonus_applied: bonusApplied,
+              questions: Object.fromEntries(Object.keys(ADV_QW).map(key => [key, {
+                vote: Q[key].vote,
+                score: +Q[key].score.toFixed(3),
+                weight: +Q[key].weight.toFixed(3),
+                cov: +Q[key].cov.toFixed(2),
+                consistency: +Q[key].cons.toFixed(2),
+                text: Q[key].text
+              }])),
+              polls: P.map(p => ({
+                tick: p.tick, t: p.t, price: p.price,
+                q1: +p.q1.score.toFixed(3), q3: +p.q3.score.toFixed(3),
+                q4: +p.q4.score.toFixed(3), q5: +p.q5.score.toFixed(3)
+              })),
+              brother_line: brotherLine,
+              why_line: whyLine,
+              max_up_pct: +(s.maxUp * 100).toFixed(3),
+              max_down_pct: +(s.maxDown * 100).toFixed(3),
+              cvd_source: s.cvdSrc,
+              agg_gaps: s.aggGaps,
+              endpoints_disabled: [...ADV_DISABLED]
+            };
+            return { record, idea };
+          }
+          async function runAdvancedAnalysis(srPassedCandidates, sl_bps, tp_bps, isFallback) {
+            log('');
+            log(`━━━ ADVANCED MODE ENGINE (v6.0 reasoning loop) — ${srPassedCandidates.length} SR-passed candidate(s) ━━━`);
+            log(`  Window: ${ADV_WATCH_MIN} min active investigation | poll every ${ADV_POLL_SEC}s | Q3/Q4/Q5 re-answered each poll`);
+            log(`  Gate: P(direction) must be above ${(ADVANCED_MIN_CONFIDENCE * 100).toFixed(0)}% | K=${ADVANCED_K} | agreement bonus ${(ADVANCED_AGREEMENT_BONUS * 100).toFixed(0)}pp (only if model already leans to brother's side) | symmetric veto=${ADV_VETO_SYMMETRIC ? 'on' : 'off'}`);
+            log(`  Watch phase and Reverse are BYPASSED in Advanced Mode.`);
+            const pool = srPassedCandidates.slice(0, WATCH_POOL);
+            const cut = srPassedCandidates.slice(WATCH_POOL);
+            const verdicts = cut.map(c => ({
+              symbol: c.symbol, brother_side: c.side, decision: 'skip', skip_reason: 'pool_cut'
+            }));
+            if (!pool.length) {
+              log('  Nothing to investigate.');
+              return { ideas: [], verdicts };
+            }
+            log(`  Investigating ${pool.length} candidate(s) (WATCH_POOL=${WATCH_POOL})${cut.length ? `; ${cut.length} cut by pool size` : ''}`);
+            const states = await mapLimit(pool, ADV_CONC, advOpen);
+            const endAt = Date.now() + ADV_WATCH_MIN * 60e3;
+            let tick = 0;
+            while (true) {
+              tick++;
+              await advPollAll(states, tick, endAt);
+              const rem = endAt - Date.now();
+              if (rem <= 0) break;
+              await sleep(Math.min(ADV_POLL_MS, rem));
             }
             log('');
-            log(`Advanced Mode result: ${advIdeas.length} / ${srPassedCandidates.length} passed confidence gate`);
-            return advIdeas;
+            log(`  ── WINDOW CLOSED after ${tick} poll(s). Running Q6 final verdicts. ──`);
+            const ideas = [];
+            for (const s of states) {
+              const { record, idea } = advVerdict(s, sl_bps, tp_bps, isFallback);
+              verdicts.push(record);
+              if (idea) ideas.push(idea);
+            }
+            ideas.sort((a, b) => b.adv_confidence_pct - a.adv_confidence_pct);
+            log('');
+            log(`Advanced Mode result: ${ideas.length} / ${pool.length} investigated candidate(s) qualified (P > ${(ADVANCED_MIN_CONFIDENCE * 100).toFixed(0)}% and no veto)`);
+            return { ideas, verdicts };
           }
           // ================================================================
           //  CORE: direction
@@ -978,7 +1335,7 @@ jobs:
           //  MAIN EXECUTION
           // ================================================================
           log('==================================================');
-          log(`  Simple Entry/Exit Analyzer v${VERSION}  (full visibility + SR + Advanced Mode)`);
+          log(`  Simple Entry/Exit Analyzer v${VERSION}  (full visibility + SR + Advanced Reasoning Loop)`);
           log('==================================================');
           step('STEP 0: Configuration');
           log(`  WORKER_MODE        = ${WORKER_MODE}   (raw="${process.env.WORKER_MODE || ''}") useW1=${USE_W1} useW2=${USE_W2}`);
@@ -989,13 +1346,13 @@ jobs:
           log(`  MAX_ADVERSE_GUARD  = ${IS_MAX_ADVERSE_GUARD ? 'ON' : 'OFF'}   (raw="${process.env.MAX_ADVERSE_GUARD || ''}") ${IS_ADVANCED_MODE ? '[BYPASSED: ADVANCED_MODE=on]' : ''}`);
           log(`  SR_CHECK           = ${SR_CHECK_ENABLED ? 'ON' : 'OFF'}   (raw="${process.env.SR_CHECK || ''}") [only active when HEDGE=off] candles=${SR_CANDLES} lookback=${SR_SWING_LOOKBACK} zone=${SR_ZONE_PCT}% minStrength=${SR_MIN_STRENGTH}`);
           log(`  SR enhancements    = volume=${SR_USE_VOLUME}(ratioMin=${SR_VOLUME_RATIO_MIN}) body=${SR_USE_BODY} htf=${SR_USE_HTF}(${SR_HTF_INTERVAL}x${SR_HTF_CANDLES}) atr=${SR_USE_ATR}(period=${SR_ATR_PERIOD} mult=${SR_ATR_MULT})`);
-          log(`  ADVANCED_MODE      = ${IS_ADVANCED_MODE ? 'ON' : 'OFF'}   (raw="${process.env.ADVANCED_MODE || ''}") minConf=${(ADVANCED_MIN_CONFIDENCE*100).toFixed(0)}% agreementBonus=${(ADVANCED_AGREEMENT_BONUS*100).toFixed(0)}% K=${ADVANCED_K}`);
+          log(`  ADVANCED_MODE      = ${IS_ADVANCED_MODE ? 'ON' : 'OFF'}   (raw="${process.env.ADVANCED_MODE || ''}") v6 reasoning loop: window=${ADV_WATCH_MIN}min poll=${ADV_POLL_SEC}s minConf=${(ADVANCED_MIN_CONFIDENCE*100).toFixed(0)}% agreementBonus=${(ADVANCED_AGREEMENT_BONUS*100).toFixed(0)}% K=${ADVANCED_K} symmetricVeto=${ADV_VETO_SYMMETRIC ? 'on' : 'off'}`);
           log(`  TOP_N=${TOP_N} WATCH_POOL=${WATCH_POOL} WATCH_MIN=${WATCH_MIN}${IS_ADVANCED_MODE ? ' [bypassed]' : ''} ARTIFICIAL_SL_PCT=${ARTIFICIAL_SL_PCT}%${IS_ADVANCED_MODE ? ' [bypassed]' : ''}`);
           log(`  TP_BPS=${TP_BPS_CFG} SL_BPS=${SL_BPS_CFG} MAX_SL_BPS=${MAX_SL_BPS} MIN_MOVE_BPS=${MIN_MOVE_BPS} NOTIONAL=${NOTIONAL}`);
           log(`  PNL_LIMIT=${PNL_LIMIT} cooldown=${TTL_SEC}s pollMs=${POLL_MS} wsStaleMs=${WS_STALE_MS} debounceTicks=${DEBOUNCE_TICKS} (1 strike max per ${WS_STRIKE_GAP_MS}ms) restFallbackTicks=${REST_FALLBACK_TICKS}`);
           log(`  Worker2 URL configured: ${WORKER_URL_2 ? 'yes' : 'no'} | Push configured: ${PUSH_URL && PUSH_TOKEN ? 'yes' : 'no'} | Binance REST: ${BINANCE_PUBLIC} | Binance WS base: ${BINANCE_WS_BASE}`);
           log(`  Flow: ${IS_ADVANCED_MODE
-            ? `ADVANCED MODE: ${LIVE_MODE ? 'live positions' : 'trend scan'} -> score -> SR check -> 8-factor analysis -> confidence gate -> push`
+            ? `ADVANCED MODE v6: ${LIVE_MODE ? 'live positions' : 'trend scan'} -> ${!IS_HEDGE ? 'SR check -> ' : ''}${ADV_WATCH_MIN}-min reasoning loop (Q1-Q5 polled, Q6 verdict) -> confidence gate + Q1 veto -> cooldown -> topN`
             : LIVE_MODE
               ? `LIVE positions of worker 1 ${IS_PAIR_GATE ? '+ PAIR GATE (closed opposite leg & live pnl > 0 & live pnl > closed pnl)' : '(no gate)'} -> score -> ${!IS_HEDGE ? 'SR check -> ' : ''}watch -> guard -> cooldown -> topN`
               : `ORIGINAL trend scan -> score -> ${!IS_HEDGE ? 'SR check -> ' : ''}watch (+ fallback to worker 1)`}`);
@@ -1296,7 +1653,8 @@ jobs:
               watchMeta: { polls: 0, wsConnected: false, wsRawTotal: 0 },
               adverseGuardDropped: [],
               srDropped: [],
-              live: null
+              live: null,
+              advVerdicts: []
             };
             if (!LIVE_MODE && ((useW1 && !pnlData.length) || (useW2 && !pnlData2.length))) {
               log('');
@@ -1434,15 +1792,17 @@ jobs:
             res.srDropped = srOutcome.dropped;
             const srPassedCandidates = srOutcome.passed;
             // ================================================================
-            //  ADVANCED MODE BRANCH  (NEW v5.0)
+            //  ADVANCED MODE BRANCH  (v6.0)
             //  When ADVANCED_MODE=on: skip watch phase + reverse entirely.
-            //  Run 8-factor analysis on SR-passed candidates instead.
+            //  Run the ADVANCED_WATCH_MIN-minute reasoning loop on SR-passed
+            //  candidates, then Q6 verdict per candidate.
             // ================================================================
             if (IS_ADVANCED_MODE) {
-              step(`${tag}STEP 6 [ADVANCED MODE]: Multi-factor analysis (watch phase + reverse BYPASSED)`);
+              step(`${tag}STEP 6 [ADVANCED MODE v6]: ${ADV_WATCH_MIN}-min reasoning loop (watch phase + reverse BYPASSED)`);
               log(`  SR-passed candidates forwarded to Advanced Engine: ${srPassedCandidates.length}`);
-              const advIdeas = await runAdvancedAnalysis(srPassedCandidates, sl_bps, tp_bps, isFallback);
-              // Apply cooldown check on advanced ideas (same as standard path)
+              const adv = await runAdvancedAnalysis(srPassedCandidates, sl_bps, tp_bps, isFallback);
+              res.advVerdicts = adv.verdicts;
+              const advIdeas = adv.ideas;
               const advIdeasCooled = [];
               for (const idea of advIdeas) {
                 if (cooldownActive(idea.symbol, idea.side)) {
@@ -1453,7 +1813,7 @@ jobs:
               }
               log(`Advanced ideas after cooldown: ${advIdeasCooled.length} / ${advIdeas.length}`);
               res.finalIdeas = advIdeasCooled.slice(0, TOP_N);
-              res.pool = srPassedCandidates;
+              res.pool = srPassedCandidates.slice(0, WATCH_POOL);
               res.watch = [];
               res.survivors = srPassedCandidates;
               res.watchMeta = { polls: 0, wsConnected: false, wsRawTotal: 0, advancedMode: true };
@@ -1666,12 +2026,12 @@ jobs:
             if (!IS_REVERSE) log(`  Reverse off: ${finalIdeas.length} idea(s) pass through unchanged.`);
           }
           log('');
-          log(`Final ideas to push: ${pushIdeas.length} (before reverse: ${finalIdeas.length})${fallbackUsed ? ' (from fallback)' : ''}${LIVE_MODE ? ` [LIVE SOURCE${IS_PAIR_GATE ? ' + PAIR GATE' : ''}]` : ''}${IS_ADVANCED_MODE ? ' [ADVANCED MODE]' : IS_REVERSE ? ` [REVERSE MODE ON, margin=${REVERSE_MARGIN_PCT}%]` : ''}${IS_MAX_ADVERSE_GUARD && !IS_ADVANCED_MODE ? ' [MAX-ADVERSE-GUARD ON]' : ''}${!IS_HEDGE && SR_CHECK_ENABLED ? ' [SR CHECK ON]' : ''}`);
+          log(`Final ideas to push: ${pushIdeas.length} (before reverse: ${finalIdeas.length})${fallbackUsed ? ' (from fallback)' : ''}${LIVE_MODE ? ` [LIVE SOURCE${IS_PAIR_GATE ? ' + PAIR GATE' : ''}]` : ''}${IS_ADVANCED_MODE ? ' [ADVANCED MODE v6]' : IS_REVERSE ? ` [REVERSE MODE ON, margin=${REVERSE_MARGIN_PCT}%]` : ''}${IS_MAX_ADVERSE_GUARD && !IS_ADVANCED_MODE ? ' [MAX-ADVERSE-GUARD ON]' : ''}${!IS_HEDGE && SR_CHECK_ENABLED ? ' [SR CHECK ON]' : ''}`);
           if (!IS_ADVANCED_MODE && IS_REVERSE && reverseSkippedSymbols.length) {
             log(`Reverse-skip dropped ${reverseSkippedSymbols.length} symbol(s): ${reverseSkippedSymbols.map(s => s.symbol).join(', ')}`);
           }
           pushIdeas.forEach((i, n) => {
-            const advInfo = i.adv_mode ? ` conf=${i.adv_confidence_pct}% S=${i.adv_composite_score} agrees=${i.adv_agrees_with_brother}` : '';
+            const advInfo = i.adv_mode ? ` P(${i.side})=${i.adv_confidence_pct}% brother=${i.adv_brother_side.toUpperCase()} agrees=${i.adv_agrees_with_brother}` : '';
             log(`  #${n + 1} ${i.symbol} ${i.side.toUpperCase()} entry=${i.entry} tp=${i.tp_abs} sl=${i.sl_abs} score=${i.score_bps}bps livePnl=${i.live_pnl ?? 'n/a'} closedLegPnl=${i.closed_leg_pnl ?? 'n/a'}${advInfo}${i.hedge_leg ? ' (hedge leg)' : ''}`);
           });
           step('FUNNEL SUMMARY');
@@ -1686,7 +2046,7 @@ jobs:
           log(`  SR blocked                 : ${srDropped.length}${IS_HEDGE ? ' (n/a, hedge on)' : ''}`);
           if (IS_ADVANCED_MODE) {
             log(`  Advanced engine input      : ${(srDropped ? candidates.length - srDropped.length : candidates.length)}`);
-            log(`  Advanced engine passed     : ${finalIdeas.length}`);
+            log(`  Advanced engine verdicts   : ${result.advVerdicts.length} (qualified ${finalIdeas.length} before cooldown/TOP_N)`);
             log(`  After cooldown/TOP_N       : ${pushIdeas.length}`);
           } else {
             log(`  Watch pool                 : ${pool.length}`);
@@ -1761,6 +2121,20 @@ jobs:
             ideas: pushIdeas,
             debug_per_symbol: perSymbolDebug,
             pushed: pushedNext,
+            ...(IS_ADVANCED_MODE ? {
+              advanced_engine: {
+                version: VERSION,
+                window_min: ADV_WATCH_MIN,
+                poll_sec: ADV_POLL_SEC,
+                veto_symmetric: ADV_VETO_SYMMETRIC,
+                min_confidence_pct: +(ADVANCED_MIN_CONFIDENCE * 100).toFixed(0),
+                agreement_bonus_pct: +(ADVANCED_AGREEMENT_BONUS * 100).toFixed(0),
+                k: ADVANCED_K,
+                question_weights: ADV_QW,
+                endpoints_disabled: [...ADV_DISABLED]
+              },
+              advanced_verdicts: result.advVerdicts || []
+            } : {}),
             config: {
               worker_mode: WORKER_MODE,
               live_source: LIVE_MODE,
@@ -1789,7 +2163,10 @@ jobs:
               advanced_mode: IS_ADVANCED_MODE,
               advanced_min_confidence: ADVANCED_MIN_CONFIDENCE,
               advanced_agreement_bonus: ADVANCED_AGREEMENT_BONUS,
-              advanced_k: ADVANCED_K
+              advanced_k: ADVANCED_K,
+              advanced_watch_min: ADV_WATCH_MIN,
+              advanced_poll_sec: ADV_POLL_SEC,
+              advanced_veto_symmetric: ADV_VETO_SYMMETRIC
             }
           };
           let gistOk = await writeAnalysisGist(output);
@@ -1807,7 +2184,8 @@ jobs:
                 hedge: IS_HEDGE, reverse: IS_REVERSE, reverse_margin_pct: REVERSE_MARGIN_PCT,
                 max_adverse_guard: IS_MAX_ADVERSE_GUARD, fallback: fallbackUsed,
                 sr_check: SR_CHECK_ENABLED,
-                advanced_mode: IS_ADVANCED_MODE
+                advanced_mode: IS_ADVANCED_MODE,
+                advanced_watch_min: IS_ADVANCED_MODE ? ADV_WATCH_MIN : null
               },
               top_n: pushIdeas.length,
               ideas: pushIdeas.map((idea, i) => ({
@@ -1838,10 +2216,16 @@ jobs:
                 ...(idea.adv_mode ? {
                   adv_composite_score: idea.adv_composite_score,
                   adv_confidence_pct: idea.adv_confidence_pct,
+                  adv_p_long_pct: idea.adv_p_long_pct,
+                  adv_p_short_pct: idea.adv_p_short_pct,
+                  adv_coherence: idea.adv_coherence,
+                  adv_coverage_pct: idea.adv_coverage_pct,
                   adv_agrees_with_brother: idea.adv_agrees_with_brother,
-                  adv_brother_side: idea.adv_brother_side
+                  adv_brother_side: idea.adv_brother_side,
+                  adv_version: idea.adv_version,
+                  adv_votes: idea.adv_votes
                 } : {}),
-                reasons: idea.reasons.map(r => ({ factor: idea.adv_mode ? 'advanced' : 'trend', value: r, contribution: 0 })),
+                reasons: idea.reasons.map(r => ({ factor: idea.adv_mode ? 'advanced_v6' : 'trend', value: r, contribution: 0 })),
                 reasons_text: idea.reasons
               }))
             };
