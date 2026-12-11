@@ -1,4 +1,4 @@
-name: Trend Analyzer (Simple Entry/Exit v4.9 - Full Visibility + SR)
+name: Trend Analyzer (Simple Entry/Exit v4.8 - Full Visibility)
 on:
   repository_dispatch:
     types: [run_X]
@@ -38,20 +38,6 @@ jobs:
       MAX_ADVERSE_GUARD: ${{ vars.ANALYZER_MAX_ADVERSE_GUARD || vars.MAX_ADVERSE_GUARD }}
       PAIR_GATE: ${{ vars.ANALYZER_PAIR_GATE || vars.PAIR_GATE }}
       LIVE_SOURCE: ${{ vars.ANALYZER_LIVE_SOURCE || vars.LIVE_SOURCE }}
-      SR_CHECK: ${{ vars.ANALYZER_SR_CHECK || vars.SR_CHECK }}
-      SR_CANDLES: ${{ vars.ANALYZER_SR_CANDLES || vars.SR_CANDLES }}
-      SR_SWING_LOOKBACK: ${{ vars.ANALYZER_SR_SWING_LOOKBACK || vars.SR_SWING_LOOKBACK }}
-      SR_ZONE_PCT: ${{ vars.ANALYZER_SR_ZONE_PCT || vars.SR_ZONE_PCT }}
-      SR_USE_VOLUME: ${{ vars.ANALYZER_SR_USE_VOLUME || vars.SR_USE_VOLUME }}
-      SR_VOLUME_RATIO_MIN: ${{ vars.ANALYZER_SR_VOLUME_RATIO_MIN || vars.SR_VOLUME_RATIO_MIN }}
-      SR_USE_BODY: ${{ vars.ANALYZER_SR_USE_BODY || vars.SR_USE_BODY }}
-      SR_USE_HTF: ${{ vars.ANALYZER_SR_USE_HTF || vars.SR_USE_HTF }}
-      SR_HTF_INTERVAL: ${{ vars.ANALYZER_SR_HTF_INTERVAL || vars.SR_HTF_INTERVAL }}
-      SR_HTF_CANDLES: ${{ vars.ANALYZER_SR_HTF_CANDLES || vars.SR_HTF_CANDLES }}
-      SR_USE_ATR: ${{ vars.ANALYZER_SR_USE_ATR || vars.SR_USE_ATR }}
-      SR_ATR_PERIOD: ${{ vars.ANALYZER_SR_ATR_PERIOD || vars.SR_ATR_PERIOD }}
-      SR_ATR_MULT: ${{ vars.ANALYZER_SR_ATR_MULT || vars.SR_ATR_MULT }}
-      SR_MIN_STRENGTH: ${{ vars.ANALYZER_SR_MIN_STRENGTH || vars.SR_MIN_STRENGTH }}
     steps:
       - name: Setup Node 20
         uses: actions/setup-node@v4
@@ -75,7 +61,7 @@ jobs:
           'use strict';
           const crypto = require('crypto');
           const WebSocket = require('ws');
-          const VERSION = '4.9.0';
+          const VERSION = '4.8.1';
           const UA = `trend-analyzer/${VERSION}`;
           const log = (...a) => console.log('[analyzer]', ...a);
           const J = (o, n = 400) => { let s; try { s = JSON.stringify(o); } catch { s = String(o); } return s && s.length > n ? s.slice(0, n) + '…' : s; };
@@ -131,27 +117,6 @@ jobs:
           const PAIR_GATE_RAW = String(process.env.PAIR_GATE || '').trim().toLowerCase();
           const IS_PAIR_GATE = ['on', 'true', '1'].includes(PAIR_GATE_RAW);
           const LEG_LOOKBACK_MS = 6 * 3600e3;
-          // --- Support/Resistance (SR) check — only applies when HEDGE is off ---
-          const SR_CHECK_RAW = String(process.env.SR_CHECK || 'on').trim().toLowerCase();
-          const SR_CHECK_ENABLED = !['off', 'false', '0'].includes(SR_CHECK_RAW);
-          const SR_CANDLES = Math.max(50, Math.min(500, Number(process.env.SR_CANDLES || '200')));
-          const SR_SWING_LOOKBACK = Math.max(2, Math.min(20, Number(process.env.SR_SWING_LOOKBACK || '5')));
-          const SR_ZONE_PCT = Math.max(0.05, Math.min(3, Number(process.env.SR_ZONE_PCT || '0.3')));
-          const SR_USE_VOLUME_RAW = String(process.env.SR_USE_VOLUME || 'on').trim().toLowerCase();
-          const SR_USE_VOLUME = !['off', 'false', '0'].includes(SR_USE_VOLUME_RAW);
-          const SR_VOLUME_RATIO_MIN = Math.max(1, Math.min(10, Number(process.env.SR_VOLUME_RATIO_MIN || '1.2')));
-          const SR_USE_BODY_RAW = String(process.env.SR_USE_BODY || 'on').trim().toLowerCase();
-          const SR_USE_BODY = !['off', 'false', '0'].includes(SR_USE_BODY_RAW);
-          const SR_USE_HTF_RAW = String(process.env.SR_USE_HTF || 'on').trim().toLowerCase();
-          const SR_USE_HTF = !['off', 'false', '0'].includes(SR_USE_HTF_RAW);
-          const SR_HTF_INTERVAL = String(process.env.SR_HTF_INTERVAL || '15m').trim();
-          const SR_HTF_CANDLES = Math.max(30, Math.min(300, Number(process.env.SR_HTF_CANDLES || '100')));
-          const SR_USE_ATR_RAW = String(process.env.SR_USE_ATR || 'on').trim().toLowerCase();
-          const SR_USE_ATR = !['off', 'false', '0'].includes(SR_USE_ATR_RAW);
-          const SR_ATR_PERIOD = Math.max(5, Math.min(50, Number(process.env.SR_ATR_PERIOD || '14')));
-          const SR_ATR_MULT = Math.max(0.1, Math.min(3, Number(process.env.SR_ATR_MULT || '0.5')));
-          const SR_MIN_STRENGTH = Math.max(1, Math.min(10, Number(process.env.SR_MIN_STRENGTH || '1')));
-          const SR_CONCURRENCY = 5;
           // --- Cooldown ---
           const TTL_SEC = 300;
           const PUSHED_KEEP_MS = Math.max(30 * 60e3, TTL_SEC * 1000 * 2);
@@ -302,215 +267,6 @@ jobs:
             return map;
           }
           // ================================================================
-          //  SUPPORT / RESISTANCE (SR) ENGINE  — only used when HEDGE is off
-          //  Fractal/swing pivot detection + clustering, enhanced with:
-          //    - volume confirmation
-          //    - body(close)-based confirmation
-          //    - higher-timeframe (HTF) confluence
-          //    - ATR-based dynamic zone width
-          //  Composite "strength" score gates whether a level actually blocks.
-          // ================================================================
-          async function fetchKlines(symbol, interval, limit) {
-            const url = `${BINANCE_PUBLIC}/fapi/v1/klines?symbol=${symbol}&interval=${interval}&limit=${limit}`;
-            const raw = await fetchRetry(url, 2, 400);
-            if (!Array.isArray(raw)) return [];
-            return raw.map(k => ({
-              openTime: k[0], open: +k[1], high: +k[2], low: +k[3],
-              close: +k[4], volume: +k[5], closeTime: k[6]
-            }));
-          }
-          function computeATR(candles, period) {
-            if (!candles || candles.length < period + 1) return null;
-            const trs = [];
-            for (let i = 1; i < candles.length; i++) {
-              const c = candles[i], p = candles[i - 1];
-              const tr = Math.max(c.high - c.low, Math.abs(c.high - p.close), Math.abs(c.low - p.close));
-              trs.push(tr);
-            }
-            const last = trs.slice(-period);
-            if (last.length < period) return null;
-            return last.reduce((a, b) => a + b, 0) / last.length;
-          }
-          function clusterPivots(raw, zonePct, useVolume) {
-            const sorted = [...raw].sort((a, b) => a.price - b.price);
-            const clusters = [];
-            for (const p of sorted) {
-              const found = clusters.find(cl => Math.abs(p.price - cl.price) / cl.price * 100 <= zonePct);
-              if (found) {
-                found.touches++;
-                found._prices.push(p.price);
-                found.price = found._prices.reduce((a, b) => a + b, 0) / found._prices.length;
-                if (useVolume) {
-                  if (p.volRatio >= SR_VOLUME_RATIO_MIN) found.volConfirmedTouches++;
-                  found.maxVolRatio = Math.max(found.maxVolRatio, p.volRatio);
-                }
-              } else {
-                clusters.push({
-                  price: p.price, touches: 1, _prices: [p.price],
-                  volConfirmedTouches: useVolume && p.volRatio >= SR_VOLUME_RATIO_MIN ? 1 : 0,
-                  maxVolRatio: useVolume ? p.volRatio : 1,
-                  bodyConfirmed: false
-                });
-              }
-            }
-            return clusters;
-          }
-          function findSwingLevels(candles, lookback, zonePct, useVolume, useBody) {
-            const n = candles.length;
-            const avgVolume = useVolume && n ? candles.reduce((s, c) => s + c.volume, 0) / n : 0;
-            const rawRes = [], rawSup = [];
-            for (let i = lookback; i < n - lookback; i++) {
-              const c = candles[i];
-              let isHigh = true, isLow = true;
-              for (let j = i - lookback; j <= i + lookback; j++) {
-                if (j === i) continue;
-                if (candles[j].high >= c.high) isHigh = false;
-                if (candles[j].low <= c.low) isLow = false;
-                if (!isHigh && !isLow) break;
-              }
-              const volRatio = useVolume && avgVolume > 0 ? c.volume / avgVolume : 1;
-              if (isHigh) rawRes.push({ price: c.high, volRatio });
-              if (isLow) rawSup.push({ price: c.low, volRatio });
-            }
-            let rawResBody = [], rawSupBody = [];
-            if (useBody) {
-              for (let i = lookback; i < n - lookback; i++) {
-                const c = candles[i];
-                let isHigh = true, isLow = true;
-                for (let j = i - lookback; j <= i + lookback; j++) {
-                  if (j === i) continue;
-                  if (candles[j].close >= c.close) isHigh = false;
-                  if (candles[j].close <= c.close) isLow = false;
-                  if (!isHigh && !isLow) break;
-                }
-                if (isHigh) rawResBody.push({ price: c.close, volRatio: 1 });
-                if (isLow) rawSupBody.push({ price: c.close, volRatio: 1 });
-              }
-            }
-            const resClusters = clusterPivots(rawRes, zonePct, useVolume);
-            const supClusters = clusterPivots(rawSup, zonePct, useVolume);
-            if (useBody) {
-              const bodyResClusters = clusterPivots(rawResBody, zonePct, false);
-              const bodySupClusters = clusterPivots(rawSupBody, zonePct, false);
-              for (const rc of resClusters) {
-                if (bodyResClusters.some(bc => Math.abs(bc.price - rc.price) / rc.price * 100 <= zonePct)) rc.bodyConfirmed = true;
-              }
-              for (const sc of supClusters) {
-                if (bodySupClusters.some(bc => Math.abs(bc.price - sc.price) / sc.price * 100 <= zonePct)) sc.bodyConfirmed = true;
-              }
-            }
-            for (const c of [...resClusters, ...supClusters]) delete c._prices;
-            return { resistances: resClusters, supports: supClusters, avgVolume };
-          }
-          async function fetchHTFLevels(symbol) {
-            try {
-              const htfCandles = await fetchKlines(symbol, SR_HTF_INTERVAL, SR_HTF_CANDLES);
-              if (htfCandles.length < SR_SWING_LOOKBACK * 2 + 5) return null;
-              return findSwingLevels(htfCandles, SR_SWING_LOOKBACK, SR_ZONE_PCT, SR_USE_VOLUME, SR_USE_BODY);
-            } catch (e) {
-              log(`    SR: HTF kline fetch failed for ${symbol}: ${e?.message}`);
-              return null;
-            }
-          }
-          function computeStrength(level, htfLevels, sideTag) {
-            let strength = level.touches;
-            if (SR_USE_VOLUME) strength += level.volConfirmedTouches;
-            if (SR_USE_BODY && level.bodyConfirmed) strength += 1;
-            let htfConfluence = false;
-            if (SR_USE_HTF && htfLevels) {
-              const list = sideTag === 'resistance' ? htfLevels.resistances : htfLevels.supports;
-              htfConfluence = list.some(l => Math.abs(l.price - level.price) / level.price * 100 <= SR_ZONE_PCT);
-              if (htfConfluence) strength += 2;
-            }
-            return { strength, htfConfluence };
-          }
-          function checkSRAlignment(levels, htfLevels, side, currentPrice, effectiveZonePct) {
-            const blockingList = side === 'long' ? levels.resistances : levels.supports;
-            const sideTag = side === 'long' ? 'resistance' : 'support';
-            let nearestBlock = null;
-            for (const lvl of blockingList) {
-              const isAhead = side === 'long' ? lvl.price > currentPrice : lvl.price < currentPrice;
-              if (!isAhead) continue;
-              const distPct = Math.abs(lvl.price - currentPrice) / currentPrice * 100;
-              if (distPct > effectiveZonePct) continue;
-              const { strength, htfConfluence } = computeStrength(lvl, htfLevels, sideTag);
-              if (strength >= SR_MIN_STRENGTH && (!nearestBlock || distPct < nearestBlock.distPct)) {
-                nearestBlock = {
-                  price: lvl.price, touches: lvl.touches,
-                  volConfirmedTouches: lvl.volConfirmedTouches, maxVolRatio: lvl.maxVolRatio,
-                  bodyConfirmed: lvl.bodyConfirmed, htfConfluence, strength, distPct
-                };
-              }
-            }
-            return nearestBlock;
-          }
-          async function filterBySR(candidates, tag) {
-            if (!SR_CHECK_ENABLED) {
-              log(`  SR check: OFF (SR_CHECK=off) — skipping filter`);
-              return { passed: candidates, dropped: [] };
-            }
-            if (IS_HEDGE) {
-              log(`  SR check: skipped (HEDGE mode is ON — SR filter only applies when HEDGE=off)`);
-              return { passed: candidates, dropped: [] };
-            }
-            if (!candidates.length) {
-              log(`  SR check: no candidates to check`);
-              return { passed: candidates, dropped: [] };
-            }
-            log(`  SR check: ON — verifying ${candidates.length} candidate(s) against 1m swing levels (candles=${SR_CANDLES} lookback=${SR_SWING_LOOKBACK} zone=${SR_ZONE_PCT}% minStrength=${SR_MIN_STRENGTH} useVolume=${SR_USE_VOLUME}(ratioMin=${SR_VOLUME_RATIO_MIN}) useBody=${SR_USE_BODY} useHTF=${SR_USE_HTF}(${SR_HTF_INTERVAL}x${SR_HTF_CANDLES}) useATR=${SR_USE_ATR}(period=${SR_ATR_PERIOD} mult=${SR_ATR_MULT}))`);
-            const passed = [];
-            const dropped = [];
-            let idx = 0;
-            async function worker() {
-              while (idx < candidates.length) {
-                const myIdx = idx++;
-                const c = candidates[myIdx];
-                try {
-                  const candles = await fetchKlines(c.symbol, '1m', SR_CANDLES);
-                  if (candles.length < SR_SWING_LOOKBACK * 2 + 5) {
-                    log(`    ${c.symbol}: insufficient 1m candles (${candles.length}) — SR check skipped, candidate kept`);
-                    passed.push(c);
-                    continue;
-                  }
-                  const atr = SR_USE_ATR ? computeATR(candles, SR_ATR_PERIOD) : null;
-                  const atrPct = atr ? (atr / c.currentPrice * 100) : 0;
-                  const effectiveZonePct = (SR_USE_ATR && atrPct > 0) ? Math.max(SR_ZONE_PCT, atrPct * SR_ATR_MULT) : SR_ZONE_PCT;
-                  const levels = findSwingLevels(candles, SR_SWING_LOOKBACK, SR_ZONE_PCT, SR_USE_VOLUME, SR_USE_BODY);
-                  let htfLevels = null;
-                  if (SR_USE_HTF) htfLevels = await fetchHTFLevels(c.symbol);
-                  const block = checkSRAlignment(levels, htfLevels, c.side, c.currentPrice, effectiveZonePct);
-                  if (block) {
-                    log(`    ${c.symbol} ${c.side.toUpperCase()}: BLOCKED by ${c.side === 'long' ? 'resistance' : 'support'}@${block.price.toPrecision(7)} touches=${block.touches} vol=${block.volConfirmedTouches} body=${block.bodyConfirmed} htf=${block.htfConfluence} strength=${block.strength}/${SR_MIN_STRENGTH} dist=${block.distPct.toFixed(3)}% zone=${effectiveZonePct.toFixed(3)}%(atr=${atrPct.toFixed(3)}%)`);
-                    dropped.push({
-                      symbol: c.symbol, side: c.side,
-                      level_price: block.price,
-                      touches: block.touches,
-                      vol_confirmed_touches: block.volConfirmedTouches,
-                      max_vol_ratio: block.maxVolRatio != null ? +block.maxVolRatio.toFixed(3) : null,
-                      body_confirmed: block.bodyConfirmed,
-                      htf_confluence: block.htfConfluence,
-                      strength: block.strength,
-                      min_strength_required: SR_MIN_STRENGTH,
-                      dist_pct: +block.distPct.toFixed(3),
-                      effective_zone_pct: +effectiveZonePct.toFixed(3),
-                      atr_pct: +atrPct.toFixed(3)
-                    });
-                  } else {
-                    log(`    ${c.symbol} ${c.side.toUpperCase()}: aligned (no blocking level within zone=${effectiveZonePct.toFixed(3)}% atr=${atrPct.toFixed(3)}%)`);
-                    passed.push(c);
-                  }
-                } catch (e) {
-                  log(`    ${c.symbol}: SR check error (${e?.message}) — candidate kept (fail-open)`);
-                  passed.push(c);
-                }
-              }
-            }
-            const workers = Array.from({ length: Math.min(SR_CONCURRENCY, candidates.length) }, () => worker());
-            await Promise.all(workers);
-            log(`  SR check result: ${passed.length} passed, ${dropped.length} blocked`);
-            return { passed, dropped };
-          }
-          // ================================================================
           //  CORE: direction
           // ================================================================
           function computeDirection(trades, currentPrice) {
@@ -658,6 +414,7 @@ jobs:
             log(`    gate[4] using most recent matching leg: closed ${iso(leg.closedAt)} pnl=${leg.pnl ?? 'n/a'}`);
             if (leg.pnl === null) return { pass: false, reason: 'closed_leg_pnl_unknown', closedPnl: null, closedAt: leg.closedAt };
             if (e.livePnl === null) return { pass: false, reason: 'live_pnl_unknown', closedPnl: leg.pnl, closedAt: leg.closedAt };
+            // ---- FIX: live leg must be strictly positive AND greater than closed leg ----
             const liveIsPositive = e.livePnl > 0;
             const liveIsGreater  = e.livePnl > leg.pnl;
             log(`    gate[5] livePnl=${e.livePnl} positive=${liveIsPositive} vs closedLegPnl=${leg.pnl} greater=${liveIsGreater}`);
@@ -726,7 +483,7 @@ jobs:
           //  MAIN EXECUTION
           // ================================================================
           log('==================================================');
-          log(`  Simple Entry/Exit Analyzer v${VERSION}  (full visibility + SR)`);
+          log(`  Simple Entry/Exit Analyzer v${VERSION}  (full visibility)`);
           log('==================================================');
           step('STEP 0: Configuration');
           log(`  WORKER_MODE        = ${WORKER_MODE}   (raw="${process.env.WORKER_MODE || ''}") useW1=${USE_W1} useW2=${USE_W2}`);
@@ -735,13 +492,11 @@ jobs:
           log(`  HEDGE              = ${IS_HEDGE ? 'ON' : 'OFF'}   (raw="${process.env.HEDGE || ''}")`);
           log(`  REVERSE            = ${IS_REVERSE ? 'ON' : 'OFF'}   (raw="${process.env.REVERSE || ''}") marginPct=${REVERSE_MARGIN_PCT}`);
           log(`  MAX_ADVERSE_GUARD  = ${IS_MAX_ADVERSE_GUARD ? 'ON' : 'OFF'}   (raw="${process.env.MAX_ADVERSE_GUARD || ''}")`);
-          log(`  SR_CHECK           = ${SR_CHECK_ENABLED ? 'ON' : 'OFF'}   (raw="${process.env.SR_CHECK || ''}") [only active when HEDGE=off] candles=${SR_CANDLES} lookback=${SR_SWING_LOOKBACK} zone=${SR_ZONE_PCT}% minStrength=${SR_MIN_STRENGTH}`);
-          log(`  SR enhancements    = volume=${SR_USE_VOLUME}(ratioMin=${SR_VOLUME_RATIO_MIN}) body=${SR_USE_BODY} htf=${SR_USE_HTF}(${SR_HTF_INTERVAL}x${SR_HTF_CANDLES}) atr=${SR_USE_ATR}(period=${SR_ATR_PERIOD} mult=${SR_ATR_MULT})`);
           log(`  TOP_N=${TOP_N} WATCH_POOL=${WATCH_POOL} WATCH_MIN=${WATCH_MIN} ARTIFICIAL_SL_PCT=${ARTIFICIAL_SL_PCT}%`);
           log(`  TP_BPS=${TP_BPS_CFG} SL_BPS=${SL_BPS_CFG} MAX_SL_BPS=${MAX_SL_BPS} MIN_MOVE_BPS=${MIN_MOVE_BPS} NOTIONAL=${NOTIONAL}`);
           log(`  PNL_LIMIT=${PNL_LIMIT} cooldown=${TTL_SEC}s pollMs=${POLL_MS} wsStaleMs=${WS_STALE_MS} debounceTicks=${DEBOUNCE_TICKS} (1 strike max per ${WS_STRIKE_GAP_MS}ms) restFallbackTicks=${REST_FALLBACK_TICKS}`);
           log(`  Worker2 URL configured: ${WORKER_URL_2 ? 'yes' : 'no'} | Push configured: ${PUSH_URL && PUSH_TOKEN ? 'yes' : 'no'} | Binance REST: ${BINANCE_PUBLIC} | Binance WS base: ${BINANCE_WS_BASE}`);
-          log(`  Flow: ${LIVE_MODE ? `LIVE positions of worker 1 ${IS_PAIR_GATE ? '+ PAIR GATE (closed opposite leg & live pnl > 0 & live pnl > closed pnl)' : '(no gate)'} -> score -> ${!IS_HEDGE ? 'SR check -> ' : ''}watch -> guard -> cooldown -> topN` : `ORIGINAL trend scan -> score -> ${!IS_HEDGE ? 'SR check -> ' : ''}watch (+ fallback to worker 1)`}`);
+          log(`  Flow: ${LIVE_MODE ? `LIVE positions of worker 1 ${IS_PAIR_GATE ? '+ PAIR GATE (closed opposite leg & live pnl > 0 & live pnl > closed pnl)' : '(no gate)'} -> score -> watch -> guard -> cooldown -> topN` : 'ORIGINAL trend scan (+ fallback to worker 1)'}`);
           step('STEP 0b: Exchange time sync + previous gist');
           await syncServerTime();
           const prev = await readAnalysisGist();
@@ -1038,7 +793,6 @@ jobs:
               candidates: [], pool: [], watch: [], survivors: [], finalIdeas: [],
               watchMeta: { polls: 0, wsConnected: false, wsRawTotal: 0 },
               adverseGuardDropped: [],
-              srDropped: [],
               live: null
             };
             if (!LIVE_MODE && ((useW1 && !pnlData.length) || (useW2 && !pnlData2.length))) {
@@ -1169,19 +923,12 @@ jobs:
             step(`${tag}STEP 5: Score + rank candidates`);
             candidates.sort((a, b) => b.score - a.score);
             candidates.forEach((c, i) => {
-              log(`  #${i + 1} ${c.symbol} ${c.side.toUpperCase()} score=${c.score.toFixed(1)}bps`);
+              log(`  #${i + 1} ${c.symbol} ${c.side.toUpperCase()} score=${c.score.toFixed(1)}bps ${i < WATCH_POOL ? '-> in watch pool' : `-> CUT (pool size ${WATCH_POOL})`}`);
             });
             if (!candidates.length) log('  (no candidates)');
-            step(`${tag}STEP 5.5: Support/Resistance alignment check (HEDGE=${IS_HEDGE ? 'on -> skipped' : 'off'})`);
-            const srOutcome = await filterBySR(candidates, tag);
-            res.srDropped = srOutcome.dropped;
-            const srPassedCandidates = srOutcome.passed;
-            const pool = srPassedCandidates.slice(0, WATCH_POOL);
+            const pool = candidates.slice(0, WATCH_POOL);
             res.pool = pool;
-            srPassedCandidates.forEach((c, i) => {
-              log(`  ${i < WATCH_POOL ? '✓' : '✗'} ${c.symbol} ${c.side.toUpperCase()} score=${c.score.toFixed(1)}bps ${i < WATCH_POOL ? '-> in watch pool' : `-> CUT (pool size ${WATCH_POOL})`}`);
-            });
-            log(`Watch pool: ${pool.length} candidate(s) of ${srPassedCandidates.length} SR-passed (${candidates.length} total candidates, ${res.srDropped.length} SR-blocked)`);
+            log(`Watch pool: ${pool.length} candidate(s) of ${candidates.length}`);
             step(`${tag}STEP 6: Watch phase (${WATCH_MIN} min, artificial SL ${ARTIFICIAL_SL_PCT}%, dual-source confirm)`);
             const { watch, polls, wsConnected, wsRawTotal } = await runWatchPhase(pool, tag);
             res.watch = watch;
@@ -1340,7 +1087,7 @@ jobs:
           } else {
             log('Fallback not needed (primary pass produced ideas).');
           }
-          const { commonSymbols, rows, perSymbolDebug, candidates, pool, watch, survivors, finalIdeas, watchMeta, adverseGuardDropped, srDropped } = result;
+          const { commonSymbols, rows, perSymbolDebug, candidates, pool, watch, survivors, finalIdeas, watchMeta, adverseGuardDropped } = result;
           // ================================================================
           //  REVERSE
           // ================================================================
@@ -1374,7 +1121,7 @@ jobs:
             : finalIdeas;
           if (!IS_REVERSE) log(`  Reverse off: ${finalIdeas.length} idea(s) pass through unchanged.`);
           log('');
-          log(`Final ideas to push: ${pushIdeas.length} (before reverse: ${finalIdeas.length})${fallbackUsed ? ' (from fallback)' : ''}${LIVE_MODE ? ` [LIVE SOURCE${IS_PAIR_GATE ? ' + PAIR GATE' : ''}]` : ''}${IS_REVERSE ? ` [REVERSE MODE ON, margin=${REVERSE_MARGIN_PCT}%]` : ''}${IS_MAX_ADVERSE_GUARD ? ' [MAX-ADVERSE-GUARD ON]' : ''}${!IS_HEDGE && SR_CHECK_ENABLED ? ' [SR CHECK ON]' : ''}`);
+          log(`Final ideas to push: ${pushIdeas.length} (before reverse: ${finalIdeas.length})${fallbackUsed ? ' (from fallback)' : ''}${LIVE_MODE ? ` [LIVE SOURCE${IS_PAIR_GATE ? ' + PAIR GATE' : ''}]` : ''}${IS_REVERSE ? ` [REVERSE MODE ON, margin=${REVERSE_MARGIN_PCT}%]` : ''}${IS_MAX_ADVERSE_GUARD ? ' [MAX-ADVERSE-GUARD ON]' : ''}`);
           if (IS_REVERSE && reverseSkippedSymbols.length) {
             log(`Reverse-skip dropped ${reverseSkippedSymbols.length} symbol(s): ${reverseSkippedSymbols.map(s => s.symbol).join(', ')}`);
           }
@@ -1390,7 +1137,6 @@ jobs:
           }
           log(`  Symbols priced             : ${rows.length}`);
           log(`  Candidates                 : ${candidates.length}`);
-          log(`  SR blocked                 : ${srDropped.length}${IS_HEDGE ? ' (n/a, hedge on)' : ''}`);
           log(`  Watch pool                 : ${pool.length}`);
           log(`  Alive after watch          : ${watch.filter(w => !w.eliminated).length}`);
           log(`  Survivors (after checks)   : ${survivors.length}${IS_MAX_ADVERSE_GUARD ? ` (guard dropped ${adverseGuardDropped.length})` : ''}`);
@@ -1422,7 +1168,6 @@ jobs:
             open_positions: positions.length,
             common_symbols: commonSymbols.length,
             candidates_found: candidates.length,
-            sr_dropped: srDropped,
             watch_pool: pool.length,
             survivors: survivors.length,
             max_adverse_guard_dropped: adverseGuardDropped,
@@ -1469,21 +1214,7 @@ jobs:
               max_adverse_guard: IS_MAX_ADVERSE_GUARD,
               top_n: TOP_N, tp_bps, sl_bps, min_move_bps: MIN_MOVE_BPS, notional_usd: NOTIONAL,
               watch_min: WATCH_MIN, artificial_sl_pct: ARTIFICIAL_SL_PCT,
-              watch_pool: WATCH_POOL, cooldown_sec: TTL_SEC, pnl_limit: PNL_LIMIT,
-              sr_check: SR_CHECK_ENABLED,
-              sr_candles: SR_CANDLES,
-              sr_swing_lookback: SR_SWING_LOOKBACK,
-              sr_zone_pct: SR_ZONE_PCT,
-              sr_use_volume: SR_USE_VOLUME,
-              sr_volume_ratio_min: SR_VOLUME_RATIO_MIN,
-              sr_use_body: SR_USE_BODY,
-              sr_use_htf: SR_USE_HTF,
-              sr_htf_interval: SR_HTF_INTERVAL,
-              sr_htf_candles: SR_HTF_CANDLES,
-              sr_use_atr: SR_USE_ATR,
-              sr_atr_period: SR_ATR_PERIOD,
-              sr_atr_mult: SR_ATR_MULT,
-              sr_min_strength: SR_MIN_STRENGTH
+              watch_pool: WATCH_POOL, cooldown_sec: TTL_SEC, pnl_limit: PNL_LIMIT
             }
           };
           let gistOk = await writeAnalysisGist(output);
@@ -1498,8 +1229,7 @@ jobs:
                 origin: 'github_actions_analyzer', version: VERSION,
                 worker_regime: regime, worker_mode: WORKER_MODE,
                 live_source: LIVE_MODE, pair_gate: IS_PAIR_GATE,
-                hedge: IS_HEDGE, reverse: IS_REVERSE, reverse_margin_pct: REVERSE_MARGIN_PCT, max_adverse_guard: IS_MAX_ADVERSE_GUARD, fallback: fallbackUsed,
-                sr_check: SR_CHECK_ENABLED
+                hedge: IS_HEDGE, reverse: IS_REVERSE, reverse_margin_pct: REVERSE_MARGIN_PCT, max_adverse_guard: IS_MAX_ADVERSE_GUARD, fallback: fallbackUsed
               },
               top_n: pushIdeas.length,
               ideas: pushIdeas.map((idea, i) => ({
