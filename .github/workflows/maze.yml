@@ -1,3 +1,4 @@
+0
 name: Trend Analyzer (Simple Entry/Exit v4.9 - Full Visibility + SR)
 on:
   repository_dispatch:
