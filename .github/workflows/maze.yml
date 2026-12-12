@@ -1,4 +1,4 @@
-name: Trend Analyzer (Simple Entry/Exit v4.8 - Full Visibility)
+name: Trend Analyzer (Simple Entry/Exit v4.9 - Adaptive Reverse & Full Visibility)
 on:
   repository_dispatch:
     types: [run_X]
@@ -35,6 +35,8 @@ jobs:
       HEDGE: ${{ vars.ANALYZER_HEDGE || vars.HEDGE }}
       REVERSE: ${{ vars.ANALYZER_REVERSE || vars.REVERSE }}
       REVERSE_MARGIN_PCT: ${{ vars.ANALYZER_REVERSE_MARGIN_PCT || vars.REVERSE_MARGIN_PCT }}
+      ADAPTIVE_REVERSE: ${{ vars.ANALYZER_ADAPTIVE_REVERSE || vars.ADAPTIVE_REVERSE }}
+      ADAPTIVE_REVERSE_THRESHOLD: ${{ vars.ANALYZER_ADAPTIVE_REVERSE_THRESHOLD || vars.ADAPTIVE_REVERSE_THRESHOLD }}
       MAX_ADVERSE_GUARD: ${{ vars.ANALYZER_MAX_ADVERSE_GUARD || vars.MAX_ADVERSE_GUARD }}
       PAIR_GATE: ${{ vars.ANALYZER_PAIR_GATE || vars.PAIR_GATE }}
       LIVE_SOURCE: ${{ vars.ANALYZER_LIVE_SOURCE || vars.LIVE_SOURCE }}
@@ -61,7 +63,7 @@ jobs:
           'use strict';
           const crypto = require('crypto');
           const WebSocket = require('ws');
-          const VERSION = '4.8.1';
+          const VERSION = '4.9.0';
           const UA = `trend-analyzer/${VERSION}`;
           const log = (...a) => console.log('[analyzer]', ...a);
           const J = (o, n = 400) => { let s; try { s = JSON.stringify(o); } catch { s = String(o); } return s && s.length > n ? s.slice(0, n) + '…' : s; };
@@ -102,12 +104,20 @@ jobs:
           const WORKER_MODE = ['1', '2', 'both'].includes(WORKER_MODE_RAW) ? WORKER_MODE_RAW : 'both';
           const USE_W1 = WORKER_MODE === '1' || WORKER_MODE === 'both';
           const USE_W2 = WORKER_MODE === '2' || WORKER_MODE === 'both';
-          // --- Hedge / Reverse / Guard ---
+          // --- Hedge / Reverse / Adaptive Reverse / Guard ---
           const HEDGE_RAW = String(process.env.HEDGE || '').trim().toLowerCase();
           const IS_HEDGE = ['on', 'true', '1'].includes(HEDGE_RAW);
           const REVERSE_RAW = String(process.env.REVERSE || '').trim().toLowerCase();
-          const IS_REVERSE = ['on', 'true', '1'].includes(REVERSE_RAW);
+          const IS_REVERSE_MANUAL = ['on', 'true', '1'].includes(REVERSE_RAW);
           const REVERSE_MARGIN_PCT = Math.max(0, Number(process.env.REVERSE_MARGIN_PCT || '0.6'));
+          const ADAPTIVE_REVERSE_RAW = String(process.env.ADAPTIVE_REVERSE || '').trim().toLowerCase();
+          const IS_ADAPTIVE_REVERSE = ['on', 'true', '1'].includes(ADAPTIVE_REVERSE_RAW);
+          const ADAPTIVE_REVERSE_THRESHOLD = Math.max(0, Math.min(100, Number(process.env.ADAPTIVE_REVERSE_THRESHOLD || '40')));
+          let isReverseActive = IS_REVERSE_MANUAL;
+          let adaptiveReverseTriggered = false;
+          let last5HedgeWr = null;
+          let last5HedgeTotal = null;
+
           const MAX_ADVERSE_GUARD_RAW = String(process.env.MAX_ADVERSE_GUARD || '').trim().toLowerCase();
           const IS_MAX_ADVERSE_GUARD = ['on', 'true', '1'].includes(MAX_ADVERSE_GUARD_RAW);
           // --- Live source ---
@@ -392,10 +402,7 @@ jobs:
           }
           let closedLegs1 = {};
           // ================================================================
-          //  PAIR GATE  — v4.8.1 FIX: live leg must be POSITIVE, not just
-          //  less-negative than the closed leg. A losing live leg that is
-          //  merely a smaller loss than the closed leg is NOT a winner and
-          //  must be blocked.
+          //  PAIR GATE
           // ================================================================
           function evalPairGate(e) {
             const opp = e.side === 'long' ? 'short' : 'long';
@@ -414,7 +421,6 @@ jobs:
             log(`    gate[4] using most recent matching leg: closed ${iso(leg.closedAt)} pnl=${leg.pnl ?? 'n/a'}`);
             if (leg.pnl === null) return { pass: false, reason: 'closed_leg_pnl_unknown', closedPnl: null, closedAt: leg.closedAt };
             if (e.livePnl === null) return { pass: false, reason: 'live_pnl_unknown', closedPnl: leg.pnl, closedAt: leg.closedAt };
-            // ---- FIX: live leg must be strictly positive AND greater than closed leg ----
             const liveIsPositive = e.livePnl > 0;
             const liveIsGreater  = e.livePnl > leg.pnl;
             log(`    gate[5] livePnl=${e.livePnl} positive=${liveIsPositive} vs closedLegPnl=${leg.pnl} greater=${liveIsGreater}`);
@@ -490,7 +496,8 @@ jobs:
           log(`  LIVE_SOURCE        = ${LIVE_MODE ? 'ON' : 'OFF'}   (raw="${process.env.LIVE_SOURCE || ''}", default on)`);
           log(`  PAIR_GATE          = ${IS_PAIR_GATE ? 'ON' : 'OFF'}   (raw="${process.env.PAIR_GATE || ''}") ${LIVE_MODE ? '' : '[ignored: LIVE_SOURCE off]'}`);
           log(`  HEDGE              = ${IS_HEDGE ? 'ON' : 'OFF'}   (raw="${process.env.HEDGE || ''}")`);
-          log(`  REVERSE            = ${IS_REVERSE ? 'ON' : 'OFF'}   (raw="${process.env.REVERSE || ''}") marginPct=${REVERSE_MARGIN_PCT}`);
+          log(`  REVERSE (MANUAL)   = ${IS_REVERSE_MANUAL ? 'ON' : 'OFF'}   (raw="${process.env.REVERSE || ''}") marginPct=${REVERSE_MARGIN_PCT}`);
+          log(`  ADAPTIVE_REVERSE   = ${IS_ADAPTIVE_REVERSE ? 'ON' : 'OFF'}   (raw="${process.env.ADAPTIVE_REVERSE || ''}") threshold=${ADAPTIVE_REVERSE_THRESHOLD}%`);
           log(`  MAX_ADVERSE_GUARD  = ${IS_MAX_ADVERSE_GUARD ? 'ON' : 'OFF'}   (raw="${process.env.MAX_ADVERSE_GUARD || ''}")`);
           log(`  TOP_N=${TOP_N} WATCH_POOL=${WATCH_POOL} WATCH_MIN=${WATCH_MIN} ARTIFICIAL_SL_PCT=${ARTIFICIAL_SL_PCT}%`);
           log(`  TP_BPS=${TP_BPS_CFG} SL_BPS=${SL_BPS_CFG} MAX_SL_BPS=${MAX_SL_BPS} MIN_MOVE_BPS=${MIN_MOVE_BPS} NOTIONAL=${NOTIONAL}`);
@@ -541,6 +548,31 @@ jobs:
           } catch (e) {
             log('WARN: Cannot reach worker state /json:', e?.message);
           }
+
+          // --- ADAPTIVE REVERSE EVALUATION ---
+          if (IS_ADAPTIVE_REVERSE) {
+            const l5 = stateData?.winrates?.hedge?.last5;
+            if (l5 && typeof l5 === 'object') {
+              last5HedgeTotal = Number(l5.total ?? 0);
+              last5HedgeWr = last5HedgeTotal > 0 ? Number(l5.rate ?? 0) : 100;
+              log(`[adaptive-reverse] Worker 1 Last 5 Hedge WR = ${last5HedgeTotal > 0 ? last5HedgeWr.toFixed(1) + '%' : '100% (0 completed sets)'} (sets=${last5HedgeTotal}, threshold=${ADAPTIVE_REVERSE_THRESHOLD}%)`);
+              if (last5HedgeWr < ADAPTIVE_REVERSE_THRESHOLD) {
+                isReverseActive = true;
+                adaptiveReverseTriggered = true;
+                log(`[adaptive-reverse] ⚡ WR (${last5HedgeWr.toFixed(1)}%) < ${ADAPTIVE_REVERSE_THRESHOLD}% -> AUTOMATIC REVERSE ACTIVATED`);
+              } else {
+                isReverseActive = false;
+                adaptiveReverseTriggered = false;
+                log(`[adaptive-reverse] ✓ WR (${last5HedgeWr.toFixed(1)}%) >= ${ADAPTIVE_REVERSE_THRESHOLD}% -> Normal mode (no reverse)`);
+              }
+            } else {
+              log('[adaptive-reverse] WARN: winrates.hedge.last5 not found in /json. Keeping manual REVERSE:', isReverseActive ? 'ON' : 'OFF');
+            }
+          } else {
+            isReverseActive = IS_REVERSE_MANUAL;
+            log(`[adaptive-reverse] OFF -> Manual REVERSE mode active (${isReverseActive ? 'ON' : 'OFF'})`);
+          }
+
           let pnlData2 = [];
           if (USE_W2) {
             if (WORKER_URL_2) {
@@ -1089,11 +1121,11 @@ jobs:
           }
           const { commonSymbols, rows, perSymbolDebug, candidates, pool, watch, survivors, finalIdeas, watchMeta, adverseGuardDropped } = result;
           // ================================================================
-          //  REVERSE
+          //  REVERSE (MANUAL OR ADAPTIVE)
           // ================================================================
-          step(`STEP 8: Reverse mode (${IS_REVERSE ? 'ON' : 'OFF'})`);
+          step(`STEP 8: Reverse mode (${isReverseActive ? 'ON' : 'OFF'}${IS_ADAPTIVE_REVERSE ? ` [ADAPTIVE: L5 WR=${last5HedgeWr !== null ? last5HedgeWr.toFixed(1) + '%' : 'n/a'} threshold=${ADAPTIVE_REVERSE_THRESHOLD}% triggered=${adaptiveReverseTriggered}]` : ' [MANUAL]'})`);
           const reverseSkippedSymbols = [];
-          const pushIdeas = IS_REVERSE
+          const pushIdeas = isReverseActive
             ? finalIdeas.map(idea => {
                 const margin = idea.watch_max_favorable_pct - idea.watch_max_adverse_pct;
                 log(`  ${idea.symbol} ${idea.side.toUpperCase()}: favorable=${idea.watch_max_favorable_pct}% adverse=${idea.watch_max_adverse_pct}% margin=${margin.toFixed(3)}% threshold=${REVERSE_MARGIN_PCT}%`);
@@ -1119,10 +1151,10 @@ jobs:
                 return { ...idea, side: flippedSide, tp_abs, sl_abs };
               }).filter(Boolean)
             : finalIdeas;
-          if (!IS_REVERSE) log(`  Reverse off: ${finalIdeas.length} idea(s) pass through unchanged.`);
+          if (!isReverseActive) log(`  Reverse off: ${finalIdeas.length} idea(s) pass through unchanged.`);
           log('');
-          log(`Final ideas to push: ${pushIdeas.length} (before reverse: ${finalIdeas.length})${fallbackUsed ? ' (from fallback)' : ''}${LIVE_MODE ? ` [LIVE SOURCE${IS_PAIR_GATE ? ' + PAIR GATE' : ''}]` : ''}${IS_REVERSE ? ` [REVERSE MODE ON, margin=${REVERSE_MARGIN_PCT}%]` : ''}${IS_MAX_ADVERSE_GUARD ? ' [MAX-ADVERSE-GUARD ON]' : ''}`);
-          if (IS_REVERSE && reverseSkippedSymbols.length) {
+          log(`Final ideas to push: ${pushIdeas.length} (before reverse: ${finalIdeas.length})${fallbackUsed ? ' (from fallback)' : ''}${LIVE_MODE ? ` [LIVE SOURCE${IS_PAIR_GATE ? ' + PAIR GATE' : ''}]` : ''}${isReverseActive ? ` [REVERSE MODE ON (${IS_ADAPTIVE_REVERSE ? 'ADAPTIVE' : 'MANUAL'}), margin=${REVERSE_MARGIN_PCT}%]` : ''}${IS_MAX_ADVERSE_GUARD ? ' [MAX-ADVERSE-GUARD ON]' : ''}`);
+          if (isReverseActive && reverseSkippedSymbols.length) {
             log(`Reverse-skip dropped ${reverseSkippedSymbols.length} symbol(s): ${reverseSkippedSymbols.map(s => s.symbol).join(', ')}`);
           }
           pushIdeas.forEach((i, n) => {
@@ -1157,7 +1189,13 @@ jobs:
             pair_gate: IS_PAIR_GATE,
             live_follow: result.live,
             hedge_mode: IS_HEDGE,
-            reverse_mode: IS_REVERSE,
+            reverse_mode: isReverseActive,
+            reverse_manual: IS_REVERSE_MANUAL,
+            adaptive_reverse: IS_ADAPTIVE_REVERSE,
+            adaptive_reverse_threshold: ADAPTIVE_REVERSE_THRESHOLD,
+            adaptive_reverse_triggered: adaptiveReverseTriggered,
+            last_5_hedge_wr: last5HedgeWr,
+            last_5_hedge_total: last5HedgeTotal,
             reverse_margin_pct: REVERSE_MARGIN_PCT,
             reverse_skipped_symbols: reverseSkippedSymbols,
             max_adverse_guard: IS_MAX_ADVERSE_GUARD,
@@ -1209,7 +1247,10 @@ jobs:
               live_source: LIVE_MODE,
               pair_gate: IS_PAIR_GATE,
               hedge: IS_HEDGE,
-              reverse: IS_REVERSE,
+              reverse: isReverseActive,
+              reverse_manual: IS_REVERSE_MANUAL,
+              adaptive_reverse: IS_ADAPTIVE_REVERSE,
+              adaptive_reverse_threshold: ADAPTIVE_REVERSE_THRESHOLD,
               reverse_margin_pct: REVERSE_MARGIN_PCT,
               max_adverse_guard: IS_MAX_ADVERSE_GUARD,
               top_n: TOP_N, tp_bps, sl_bps, min_move_bps: MIN_MOVE_BPS, notional_usd: NOTIONAL,
@@ -1229,7 +1270,12 @@ jobs:
                 origin: 'github_actions_analyzer', version: VERSION,
                 worker_regime: regime, worker_mode: WORKER_MODE,
                 live_source: LIVE_MODE, pair_gate: IS_PAIR_GATE,
-                hedge: IS_HEDGE, reverse: IS_REVERSE, reverse_margin_pct: REVERSE_MARGIN_PCT, max_adverse_guard: IS_MAX_ADVERSE_GUARD, fallback: fallbackUsed
+                hedge: IS_HEDGE, reverse: isReverseActive,
+                adaptive_reverse: IS_ADAPTIVE_REVERSE,
+                adaptive_reverse_triggered: adaptiveReverseTriggered,
+                last_5_hedge_wr: last5HedgeWr,
+                reverse_margin_pct: REVERSE_MARGIN_PCT,
+                max_adverse_guard: IS_MAX_ADVERSE_GUARD, fallback: fallbackUsed
               },
               top_n: pushIdeas.length,
               ideas: pushIdeas.map((idea, i) => ({
