@@ -15,6 +15,8 @@ jobs:
     env:
       WORKER_URL: ${{ secrets.WORKER_URL }}
       WORKER_URL_2: ${{ secrets.WORKER_URL_2 }}
+      ANALYSIS_GIST_ID: ${{ secrets.ANALYSIS_GIST_ID }}
+      GIST_TOKEN: ${{ secrets.GIST_TOKEN }}
       BINANCE_BASE_URL: ${{ secrets.BINANCE_BASE_URL }}
       BINANCE_WS_BASE: ${{ vars.BINANCE_WS_BASE }}
       WORKER_PUSH_URL: ${{ secrets.WORKER_PUSH_URL }}
@@ -52,6 +54,9 @@ jobs:
           if [[ -z "${WORKER_URL:-}" ]]; then
             echo "[analyzer] Missing WORKER_URL"; exit 1
           fi
+          if [[ -z "${ANALYSIS_GIST_ID:-}" || -z "${GIST_TOKEN:-}" ]]; then
+            echo "[analyzer] Missing ANALYSIS_GIST_ID or GIST_TOKEN"; exit 1
+          fi
           set +e
           node - <<'NODE'
           (async () => {
@@ -69,6 +74,8 @@ jobs:
           // ================================================================
           const WORKER_URL = (process.env.WORKER_URL || '').replace(/\/+$/, '');
           const WORKER_URL_2 = (process.env.WORKER_URL_2 || '').replace(/\/+$/, '');
+          const ANALYSIS_GIST_ID = process.env.ANALYSIS_GIST_ID || '';
+          const GIST_TOKEN = process.env.GIST_TOKEN || '';
           const PUSH_URL = process.env.WORKER_PUSH_URL || '';
           const PUSH_TOKEN = process.env.PUSH_TOKEN || '';
           const TOP_N = Math.max(1, Math.min(10, Number(process.env.TOP_N || '3')));
@@ -164,12 +171,69 @@ jobs:
           const exchNow = () => Date.now() + serverOffsetMs;
           const exchISO = () => new Date(exchNow()).toISOString();
           // ================================================================
-          //  NO GIST (stateless analyzer; cooldown lives only for this run)
+          //  GIST I/O
           // ================================================================
-          async function readAnalysisGist() { return {}; }
+          async function readAnalysisGist() {
+            try {
+              const r = await fetch(`https://api.github.com/gists/${ANALYSIS_GIST_ID}`, {
+                headers: {
+                  Authorization: `Bearer ${GIST_TOKEN}`,
+                  Accept: 'application/vnd.github+json',
+                  'User-Agent': UA
+                }
+              });
+              log(`readGist status: ${r.status} (rate-limit remaining=${r.headers.get('x-ratelimit-remaining') ?? 'n/a'})`);
+              if (!r.ok) {
+                let b = ''; try { b = await r.text(); } catch {}
+                log('readGist body:', b.slice(0, 300));
+                return {};
+              }
+              const g = await r.json();
+              const c = g.files?.['trend_analysis.json']?.content;
+              return c ? JSON.parse(c) : {};
+            } catch (e) {
+              log('readGist warn:', e?.message);
+              return {};
+            }
+          }
           async function writeAnalysisGist(data) {
-            log(`output built (${JSON.stringify(data).length} bytes), not persisted`);
-            return true;
+            const body = JSON.stringify({
+              files: { 'trend_analysis.json': { content: JSON.stringify(data, null, 2) } }
+            });
+            log(`writeGist: sending ${body.length} bytes`);
+            const MAX_TRIES = 3;
+            for (let attempt = 1; attempt <= MAX_TRIES; attempt++) {
+              try {
+                const r = await fetch(`https://api.github.com/gists/${ANALYSIS_GIST_ID}`, {
+                  method: 'PATCH',
+                  headers: {
+                    Authorization: `Bearer ${GIST_TOKEN}`,
+                    Accept: 'application/vnd.github+json',
+                    'Content-Type': 'application/json',
+                    'User-Agent': UA
+                  },
+                  body
+                });
+                const h = n => r.headers.get(n) ?? 'n/a';
+                log(`writeGist status: ${r.status} (attempt ${attempt}/${MAX_TRIES}) rate-limit remaining=${h('x-ratelimit-remaining')} reset=${h('x-ratelimit-reset')} retry-after=${h('retry-after')} accepted-perms=${h('x-accepted-github-permissions')}`);
+                if (r.ok) return true;
+                let txt = ''; try { txt = await r.text(); } catch {}
+                log('writeGist body:', txt.slice(0, 400));
+                const retryable = r.status === 403 || r.status === 429 || r.status >= 500;
+                if (retryable && attempt < MAX_TRIES) {
+                  const ra = Number(r.headers.get('retry-after'));
+                  const waitMs = ra > 0 ? Math.min(ra, 30) * 1000 : 5000 * attempt;
+                  log(`writeGist: retrying in ${Math.round(waitMs / 1000)}s`);
+                  await sleep(waitMs);
+                  continue;
+                }
+                return false;
+              } catch (e) {
+                log(`writeGist error (attempt ${attempt}/${MAX_TRIES}):`, e?.message);
+                if (attempt < MAX_TRIES) await sleep(2000);
+              }
+            }
+            return false;
           }
           // ================================================================
           //  BINANCE FUTURES REST
@@ -339,43 +403,36 @@ jobs:
           // ================================================================
           //  PAIR GATE
           // ================================================================
-          const baseSym = s => String(s).toUpperCase().replace(/USDT$/, '');
-          // Closed leg = newest closed row on this symbol with the OPPOSITE side,
-          // closed AFTER this position opened. One row only (no merging).
-          function lastClosedLeg(e) {
-            if (!(e.openedAt > 0)) return null;
-            const opp = e.side === 'long' ? 'short' : 'long';
-            const rows = closedRows
-              .filter(r => baseSym(r.symbol) === baseSym(e.symbol) && r.side === opp && r.time > e.openedAt)
-              .sort((a, b) => b.time - a.time);
-            if (!rows.length) return null;
-            return { pnl: rows[0].pnl, time: rows[0].time, fills: 1 };
-          }
           function evalPairGate(e) {
-            const opp = e.side === 'long' ? 'SHORT' : 'LONG';
-            log(`    gate[1] need an opposite-side (${opp}) closed row on ${e.symbol} closed after open ${e.openedAt ? iso(e.openedAt) : 'n/a'} (from dashboard table /json freshLast10)`);
-            const leg = lastClosedLeg(e);
-            if (!leg) {
-              log(`    gate[2] BLOCK: no opposite-side (${opp}) closed row for ${e.symbol} after open in dashboard table`);
-              return { pass: false, reason: 'no_closed_leg', closedPnl: null };
+            const opp = e.side === 'long' ? 'short' : 'long';
+            const floor = e.openedAt || (exchNow() - LEG_LOOKBACK_MS);
+            const floorSrc = e.openedAt ? 'live position open time' : `no open time -> last ${LEG_LOOKBACK_MS / 3600e3}h`;
+            const all = closedLegs1[e.symbol] || [];
+            log(`    gate[1] need a closed ${opp.toUpperCase()} leg on ${e.symbol} closed after ${iso(floor)} (${floorSrc})`);
+            log(`    gate[2] closed trades on ${e.symbol} in history: ${all.length}${all.length > 8 ? ' (showing last 8)' : ''}`);
+            for (const l of all.slice(-8)) {
+              log(`      - closed ${iso(l.closedAt)} side=${l.side ?? '?'} [${l.sideVia}] pnl=${l.pnl ?? 'n/a'}${l.pnlKey ? ` (${l.pnlKey})` : ''} entry=${l.entryPrice} exit=${l.exitPrice} | sideMatch=${l.side === opp} afterFloor=${l.closedAt >= floor}`);
             }
-            log(`    gate[2] closed leg: ${leg.fills} row closed ${iso(leg.time)} pnl=${leg.pnl}`);
-            if (e.livePnl === null || e.livePnl === undefined || !Number.isFinite(Number(e.livePnl))) {
-              log(`    gate[3] BLOCK: live uPnL unknown`);
-              return { pass: false, reason: 'live_pnl_unknown', closedPnl: leg.pnl, closedAt: leg.time };
+            const legs = all.filter(l => l.side === opp && l.closedAt >= floor);
+            log(`    gate[3] matching closed ${opp.toUpperCase()} legs: ${legs.length}`);
+            if (!legs.length) return { pass: false, reason: 'no_closed_opposite_leg', closedPnl: null };
+            const leg = legs.at(-1);
+            log(`    gate[4] using most recent matching leg: closed ${iso(leg.closedAt)} pnl=${leg.pnl ?? 'n/a'}`);
+            if (leg.pnl === null) return { pass: false, reason: 'closed_leg_pnl_unknown', closedPnl: null, closedAt: leg.closedAt };
+            if (e.livePnl === null) return { pass: false, reason: 'live_pnl_unknown', closedPnl: leg.pnl, closedAt: leg.closedAt };
+            const liveIsPositive = e.livePnl > 0;
+            const liveIsGreater  = e.livePnl > leg.pnl;
+            log(`    gate[5] livePnl=${e.livePnl} positive=${liveIsPositive} vs closedLegPnl=${leg.pnl} greater=${liveIsGreater}`);
+            if (!liveIsPositive) {
+              log(`    gate[5] BLOCK: live leg is not profitable (livePnl=${e.livePnl} <= 0)`);
+              return { pass: false, reason: 'live_pnl_not_positive', closedPnl: leg.pnl, closedAt: leg.closedAt };
             }
-            const livePnl = Number(e.livePnl);
-            log(`    gate[3] livePnl=${livePnl} closedLegPnl=${leg.pnl}`);
-            if (!(livePnl > 0)) {
-              log(`    gate[3] BLOCK: live leg is not profitable (livePnl=${livePnl} <= 0)`);
-              return { pass: false, reason: 'live_pnl_not_positive', closedPnl: leg.pnl, closedAt: leg.time };
+            if (!liveIsGreater) {
+              log(`    gate[5] BLOCK: live pnl not greater than closed leg pnl`);
+              return { pass: false, reason: 'live_pnl_not_greater', closedPnl: leg.pnl, closedAt: leg.closedAt };
             }
-            if (!(livePnl > leg.pnl)) {
-              log(`    gate[4] BLOCK: live pnl not greater than closed leg pnl`);
-              return { pass: false, reason: 'live_pnl_not_greater', closedPnl: leg.pnl, closedAt: leg.time };
-            }
-            log(`    gate[4] PASS: live leg is profitable AND greater than closed leg`);
-            return { pass: true, reason: 'live_pnl_positive_and_greater_than_closed_leg', closedPnl: leg.pnl, closedAt: leg.time };
+            log(`    gate[5] PASS: live leg is profitable AND greater than closed leg`);
+            return { pass: true, reason: 'live_pnl_positive_and_greater_than_closed_leg', closedPnl: leg.pnl, closedAt: leg.closedAt };
           }
           function buildLiveSelection() {
             const considered = [];
@@ -446,13 +503,17 @@ jobs:
           log(`  PNL_LIMIT=${PNL_LIMIT} cooldown=${TTL_SEC}s pollMs=${POLL_MS} wsStaleMs=${WS_STALE_MS} debounceTicks=${DEBOUNCE_TICKS} (1 strike max per ${WS_STRIKE_GAP_MS}ms) restFallbackTicks=${REST_FALLBACK_TICKS}`);
           log(`  Worker2 URL configured: ${WORKER_URL_2 ? 'yes' : 'no'} | Push configured: ${PUSH_URL && PUSH_TOKEN ? 'yes' : 'no'} | Binance REST: ${BINANCE_PUBLIC} | Binance WS base: ${BINANCE_WS_BASE}`);
           log(`  Flow: ${LIVE_MODE ? `LIVE positions of worker 1 ${IS_PAIR_GATE ? '+ PAIR GATE (closed opposite leg & live pnl > 0 & live pnl > closed pnl)' : '(no gate)'} -> score -> watch -> guard -> cooldown -> topN` : 'ORIGINAL trend scan (+ fallback to worker 1)'}`);
-          step('STEP 0b: Exchange time sync (no gist)');
+          step('STEP 0b: Exchange time sync + previous gist');
           await syncServerTime();
           const prev = await readAnalysisGist();
           const pushedPrev = prev.pushed || {};
           pushedPrevRef.v = pushedPrev;
           const prevKeys = Object.keys(pushedPrev);
-          log(`Previous state: none (stateless run) pushed-keys=${prevKeys.length}`);
+          log(`Previous gist: ts=${prev.ts || 'n/a'} version=${prev.version || 'n/a'} pushed-keys=${prevKeys.length}`);
+          for (const k of prevKeys) {
+            const ageS = Math.round((Date.now() - pushedPrev[k]) / 1000);
+            log(`  cooldown key ${k}: pushed ${ageS}s ago -> ${ageS < TTL_SEC ? `ACTIVE (${TTL_SEC - ageS}s left)` : 'expired'}`);
+          }
           step('STEP 1: Fetch worker data');
           let pnlData = [];
           let stateData = {};
@@ -486,19 +547,6 @@ jobs:
           } catch (e) {
             log('WARN: Cannot reach worker state /json:', e?.message);
           }
-          // Closed legs exactly as the dashboard "Last 15 Closed Trades" table shows them
-          // (worker field freshLast10; side = LONG/SHORT from the matched fill)
-          const closedRows = (Array.isArray(stateData?.freshLast10) ? stateData.freshLast10 : []).map(r => {
-            const t = Number(r?.closedAt ?? r?.updatedTime ?? r?.time ?? 0);
-            const sd = String(r?.side ?? '').trim().toLowerCase();
-            return {
-              symbol: String(r?.symbol || ''),
-              pnl: Number(r?.closedPnl ?? r?.income ?? r?.pnl ?? 0),
-              time: (t > 0 && t < 1e11) ? t * 1000 : t,
-              side: (sd === 'buy' || sd === 'long') ? 'long' : (sd === 'sell' || sd === 'short') ? 'short' : null,
-            };
-          }).filter(r => r.symbol && Number.isFinite(r.pnl) && r.time > 0);
-          log(`closed legs from dashboard table (/json freshLast10): ${closedRows.length} | with side: ${closedRows.filter(r => r.side).length}`);
           // --- ADAPTIVE REVERSE EVALUATION ---
           if (IS_ADAPTIVE_REVERSE) {
             const l5 = stateData?.winrates?.hedge?.last5;
@@ -553,6 +601,7 @@ jobs:
           step('STEP 1b: Normalize trade history');
           const bySymbol1 = (USE_W1 || LIVE_MODE) ? normalizeWorker1Trades(pnlData) : {};
           const bySymbol2 = USE_W2 ? normalizeWorker2Trades(pnlData2) : {};
+          closedLegs1 = (LIVE_MODE && IS_PAIR_GATE) ? normalizeClosedLegs(pnlData) : {};
           const sl_bps = Math.min(SL_BPS_CFG, MAX_SL_BPS);
           const tp_bps = TP_BPS_CFG;
           log(`Effective TP=${tp_bps}bps SL=${sl_bps}bps (SL capped by MAX_SL_BPS=${MAX_SL_BPS}) RRR=${(tp_bps / sl_bps).toFixed(2)}`);
@@ -1118,7 +1167,7 @@ jobs:
           log(`  Survivors (after checks)   : ${survivors.length}${IS_MAX_ADVERSE_GUARD ? ` (guard dropped ${adverseGuardDropped.length})` : ''}`);
           log(`  Ideas built                : ${finalIdeas.length}`);
           log(`  Ideas after reverse        : ${pushIdeas.length}`);
-          step('STEP 9: Output (no gist)');
+          step('STEP 9: Write analysis Gist');
           const pushedNext = {};
           for (const [k, ts] of Object.entries(pushedPrev)) {
             if (Date.now() - ts < PUSHED_KEEP_MS) pushedNext[k] = ts;
@@ -1203,7 +1252,7 @@ jobs:
             }
           };
           let gistOk = await writeAnalysisGist(output);
-          log('Output built (no gist persistence).');
+          log(gistOk ? 'Analysis Gist written.' : '⚠ Analysis Gist NOT written (see status/body above).');
           if (PUSH_URL && PUSH_TOKEN && pushIdeas.length > 0) {
             step('STEP 10: Push ideas to worker & confirm receipt');
             const pushPayload = {
@@ -1300,6 +1349,7 @@ jobs:
                   response: resJson || txt
                 };
                 gistOk = await writeAnalysisGist(output);
+                if (!gistOk) log('⚠ Cooldown state NOT saved to gist — the next run may push the same ideas again.');
               } else {
                 log(`❌ FAILED: Push rejected or not confirmed by worker. Response:`, (txt || '').slice(0, 300));
                 output.push_confirmation = {
@@ -1328,8 +1378,9 @@ jobs:
             step('STEP 10: Push');
             log('Push skipped (no WORKER_PUSH_URL or PUSH_TOKEN).');
           }
+          if (!gistOk) process.exitCode = 1;
           log('');
-          log(`═══ Analysis complete (exitCode=${process.exitCode || 0}) ═══`);
+          log(`═══ Analysis complete (exitCode=${process.exitCode || 0}, gistOk=${gistOk}) ═══`);
           })().catch(e => { console.error('[analyzer] FATAL', e); process.exit(1); });
           NODE
           EXIT_CODE=$?
