@@ -340,25 +340,26 @@ jobs:
           //  PAIR GATE
           // ================================================================
           const baseSym = s => String(s).toUpperCase().replace(/USDT$/, '');
-          // Sums the newest close on this symbol (several fills of one close are added together)
-          function lastClosedLeg(symbol) {
-            const floor = exchNow() - LEG_LOOKBACK_MS;
+          // Closed leg = newest closed row on this symbol with the OPPOSITE side,
+          // closed AFTER this position opened. One row only (no merging).
+          function lastClosedLeg(e) {
+            if (!(e.openedAt > 0)) return null;
+            const opp = e.side === 'long' ? 'short' : 'long';
             const rows = closedRows
-              .filter(r => baseSym(r.symbol) === baseSym(symbol) && r.time >= floor)
+              .filter(r => baseSym(r.symbol) === baseSym(e.symbol) && r.side === opp && r.time > e.openedAt)
               .sort((a, b) => b.time - a.time);
             if (!rows.length) return null;
-            const t0 = rows[0].time;
-            const fills = rows.filter(r => t0 - r.time <= 60000);
-            return { pnl: fills.reduce((s, r) => s + r.pnl, 0), time: t0, fills: fills.length };
+            return { pnl: rows[0].pnl, time: rows[0].time, fills: 1 };
           }
           function evalPairGate(e) {
-            log(`    gate[1] need a closed leg on ${e.symbol} in the last ${LEG_LOOKBACK_MS / 3600e3}h (from /json closedPnl)`);
-            const leg = lastClosedLeg(e.symbol);
+            const opp = e.side === 'long' ? 'SHORT' : 'LONG';
+            log(`    gate[1] need an opposite-side (${opp}) closed row on ${e.symbol} closed after open ${e.openedAt ? iso(e.openedAt) : 'n/a'} (from dashboard table /json freshLast10)`);
+            const leg = lastClosedLeg(e);
             if (!leg) {
-              log(`    gate[2] BLOCK: no closed leg for ${e.symbol} in /json closedPnl`);
+              log(`    gate[2] BLOCK: no opposite-side (${opp}) closed row for ${e.symbol} after open in dashboard table`);
               return { pass: false, reason: 'no_closed_leg', closedPnl: null };
             }
-            log(`    gate[2] closed leg: ${leg.fills} fill(s) closed ${iso(leg.time)} pnl=${leg.pnl}`);
+            log(`    gate[2] closed leg: ${leg.fills} row closed ${iso(leg.time)} pnl=${leg.pnl}`);
             if (e.livePnl === null || e.livePnl === undefined || !Number.isFinite(Number(e.livePnl))) {
               log(`    gate[3] BLOCK: live uPnL unknown`);
               return { pass: false, reason: 'live_pnl_unknown', closedPnl: leg.pnl, closedAt: leg.time };
@@ -485,17 +486,19 @@ jobs:
           } catch (e) {
             log('WARN: Cannot reach worker state /json:', e?.message);
           }
-          // Closed legs exactly as the dashboard shows them (from /json closedPnl)
-          // Note: toMs is not used here (it is defined later in the file)
-          const closedRows = (Array.isArray(stateData?.closedPnl) ? stateData.closedPnl : []).map(r => {
-            const t = Number(r?.updatedTime ?? r?.time ?? r?.closedAt ?? r?.createdTime ?? 0);
+          // Closed legs exactly as the dashboard "Last 15 Closed Trades" table shows them
+          // (worker field freshLast10; side = LONG/SHORT from the matched fill)
+          const closedRows = (Array.isArray(stateData?.freshLast10) ? stateData.freshLast10 : []).map(r => {
+            const t = Number(r?.closedAt ?? r?.updatedTime ?? r?.time ?? 0);
+            const sd = String(r?.side ?? '').trim().toLowerCase();
             return {
               symbol: String(r?.symbol || ''),
-              pnl: Number(r?.closedPnl ?? r?.income ?? r?.pnl ?? r?.realizedPnl ?? 0),
+              pnl: Number(r?.closedPnl ?? r?.income ?? r?.pnl ?? 0),
               time: (t > 0 && t < 1e11) ? t * 1000 : t,
+              side: (sd === 'buy' || sd === 'long') ? 'long' : (sd === 'sell' || sd === 'short') ? 'short' : null,
             };
           }).filter(r => r.symbol && Number.isFinite(r.pnl) && r.time > 0);
-          log(`closed legs from dashboard list (/json closedPnl): ${closedRows.length}`);
+          log(`closed legs from dashboard table (/json freshLast10): ${closedRows.length} | with side: ${closedRows.filter(r => r.side).length}`);
           // --- ADAPTIVE REVERSE EVALUATION ---
           if (IS_ADAPTIVE_REVERSE) {
             const l5 = stateData?.winrates?.hedge?.last5;
