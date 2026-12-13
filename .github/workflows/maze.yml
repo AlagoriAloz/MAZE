@@ -117,7 +117,6 @@ jobs:
           let adaptiveReverseTriggered = false;
           let last5HedgeWr = null;
           let last5HedgeTotal = null;
-
           const MAX_ADVERSE_GUARD_RAW = String(process.env.MAX_ADVERSE_GUARD || '').trim().toLowerCase();
           const IS_MAX_ADVERSE_GUARD = ['on', 'true', '1'].includes(MAX_ADVERSE_GUARD_RAW);
           // --- Live source ---
@@ -548,7 +547,6 @@ jobs:
           } catch (e) {
             log('WARN: Cannot reach worker state /json:', e?.message);
           }
-
           // --- ADAPTIVE REVERSE EVALUATION ---
           if (IS_ADAPTIVE_REVERSE) {
             const l5 = stateData?.winrates?.hedge?.last5;
@@ -572,7 +570,6 @@ jobs:
             isReverseActive = IS_REVERSE_MANUAL;
             log(`[adaptive-reverse] OFF -> Manual REVERSE mode active (${isReverseActive ? 'ON' : 'OFF'})`);
           }
-
           let pnlData2 = [];
           if (USE_W2) {
             if (WORKER_URL_2) {
@@ -1130,12 +1127,8 @@ jobs:
                 const margin = idea.watch_max_favorable_pct - idea.watch_max_adverse_pct;
                 log(`  ${idea.symbol} ${idea.side.toUpperCase()}: favorable=${idea.watch_max_favorable_pct}% adverse=${idea.watch_max_adverse_pct}% margin=${margin.toFixed(3)}% threshold=${REVERSE_MARGIN_PCT}%`);
                 if (margin > REVERSE_MARGIN_PCT) {
-                  log(`    -> DROPPED: margin > threshold (clean move, skipping symbol)`);
-                  reverseSkippedSymbols.push({
-                    symbol: idea.symbol, side: idea.side,
-                    margin_pct: +margin.toFixed(3)
-                  });
-                  return null;
+                  log(`    -> PASSTHROUGH: margin > threshold (clean move, keeping original direction)`);
+                  return idea;
                 }
                 const flippedSide = idea.side === 'long' ? 'short' : 'long';
                 const entry = idea.entry;
