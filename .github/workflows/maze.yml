@@ -278,6 +278,7 @@ jobs:
           // ================================================================
           //  CORE: direction
           // ================================================================
+          const flipSide = s => (s === 'long' ? 'short' : 'long');
           function computeDirection(trades, currentPrice) {
             if (!trades || !trades.length) return {
               direction: 'neutral', reason: 'no_trades',
@@ -889,6 +890,7 @@ jobs:
               const d2 = useW2 ? computeDirection(bySymbol2[sym], currentPrice) : null;
               const used = LIVE_MODE ? [d1].filter(Boolean) : [d1, d2].filter(Boolean);
               let side, agree, skip = null;
+              let primarySide = null;
               const score = used.length ? used.reduce((s, d) => s + Math.abs(d.moveBps), 0) / used.length : 0;
               const live = LIVE_MODE ? liveMap.get(sym) : null;
               log(`  ${sym}: price=${currentPrice}`);
@@ -896,15 +898,18 @@ jobs:
               if (d2) log(`    W2: lastExit=${d2.lastExit ?? 'n/a'} move=${d2.moveBps.toFixed(1)}bps dir=${d2.direction} (${d2.reason})${LIVE_MODE ? ' [info only, not in score]' : ''}`);
               log(`    score=${score.toFixed(1)}bps (avg |move| over ${used.length} worker(s)${LIVE_MODE ? ', W1 only in live mode' : ''})`);
               if (LIVE_MODE) {
-                side = live.side;
+                primarySide = live.side;
+                side = isReverseActive ? flipSide(primarySide) : primarySide;
                 agree = true;
-                log(`    side=${side.toUpperCase()} (follows live position) | open_position skip bypassed in live mode`);
+                if (isReverseActive) log(`    REVERSE before watch: live ${primarySide.toUpperCase()} -> watching ${side.toUpperCase()}`);
+                log(`    side=${side.toUpperCase()} (follows live position${isReverseActive ? ', reversed' : ''}) | open_position skip bypassed in live mode`);
                 if (!IS_HEDGE && cooldownActive(sym, side)) skip = 'cooldown';
                 log(`    cooldown(${side}): ${cdText(sym, side)}${IS_HEDGE ? ' [hedge on: checked per side later]' : ''}`);
               } else {
-                side = used[0].direction;
-                agree = side !== 'neutral' && used.every(d => d.direction === side);
-                log(`    side=${side.toUpperCase()} agree=${agree}`);
+                primarySide = used[0].direction;
+                agree = primarySide !== 'neutral' && used.every(d => d.direction === primarySide);
+                side = (isReverseActive && primarySide !== 'neutral') ? flipSide(primarySide) : primarySide;
+                log(`    side=${side.toUpperCase()}${isReverseActive ? ` (reversed from ${primarySide.toUpperCase()} before watch)` : ''} agree=${agree}`);
                 if (!agree) skip = 'no_agreement';
                 else if (openSyms.has(sym)) skip = 'open_position';
                 else if (!IS_HEDGE && cooldownActive(sym, side)) skip = 'cooldown';
@@ -929,7 +934,7 @@ jobs:
               });
               perSymbolDebug[sym] = { currentPrice, worker1: d1, worker2: d2, agree, skip, live: live || null };
               if (skip) continue;
-              candidates.push({ symbol: sym, side, score, currentPrice, ticker, live });
+              candidates.push({ symbol: sym, side, primarySide, score, currentPrice, ticker, live });
             }
             log('');
             log('Symbol         | Side  | LivePnL    | ClosedPnL  | W1 LastExit  | W2 LastExit  | Current      | W1 move bps | Trend(W1) | Trend(W2) | Score  | Agree? | Skip');
@@ -1037,12 +1042,14 @@ jobs:
               const survivedText = `Survived ${WATCH_MIN}min dual-source watch (artificial SL ${ARTIFICIAL_SL_PCT}%, max adverse ${c.maxAdversePct.toFixed(3)}%)`;
               const hedgeText = `Hedge counterpart of ${c.side} signal (not separately watched; primary ${survivedText.charAt(0).toLowerCase()}${survivedText.slice(1)})`;
               const live = c.live || null;
+              const origSide = c.primarySide || c.side;
+              const reversedText = origSide !== c.side ? ` [reversed from ${origSide} before watch]` : '';
               const gateText = (live && IS_PAIR_GATE && live.gate)
-                ? `; pair gate passed: closed ${c.side === 'long' ? 'short' : 'long'} leg pnl=${live.gate.closedPnl}`
+                ? `; pair gate passed: closed ${origSide === 'long' ? 'short' : 'long'} leg pnl=${live.gate.closedPnl}`
                 : '';
               const firstReason = live
-                ? `Worker 1 live ${c.side} position (uPnL=${live.livePnl ?? 'n/a'})${gateText}${hedgeLabel}`
-                : `${basis} ${side === 'long' ? 'above' : 'below'} last exit price${hedgeLabel}`;
+                ? `Worker 1 live ${origSide} position (uPnL=${live.livePnl ?? 'n/a'})${gateText}${reversedText}${hedgeLabel}`
+                : `${basis} ${side === 'long' ? 'above' : 'below'} last exit price${reversedText}${hedgeLabel}`;
               return {
                 symbol: c.symbol,
                 base: c.symbol.replace('USDT', ''),
@@ -1118,35 +1125,16 @@ jobs:
           }
           const { commonSymbols, rows, perSymbolDebug, candidates, pool, watch, survivors, finalIdeas, watchMeta, adverseGuardDropped } = result;
           // ================================================================
-          //  REVERSE (MANUAL OR ADAPTIVE)
+          //  REVERSE (APPLIED BEFORE WATCH — see runPass)
           // ================================================================
           step(`STEP 8: Reverse mode (${isReverseActive ? 'ON' : 'OFF'}${IS_ADAPTIVE_REVERSE ? ` [ADAPTIVE: L5 WR=${last5HedgeWr !== null ? last5HedgeWr.toFixed(1) + '%' : 'n/a'} threshold=${ADAPTIVE_REVERSE_THRESHOLD}% triggered=${adaptiveReverseTriggered}]` : ' [MANUAL]'})`);
           const reverseSkippedSymbols = [];
-          const pushIdeas = isReverseActive
-            ? finalIdeas.map(idea => {
-                const margin = idea.watch_max_favorable_pct - idea.watch_max_adverse_pct;
-                log(`  ${idea.symbol} ${idea.side.toUpperCase()}: favorable=${idea.watch_max_favorable_pct}% adverse=${idea.watch_max_adverse_pct}% margin=${margin.toFixed(3)}% threshold=${REVERSE_MARGIN_PCT}%`);
-                if (margin > REVERSE_MARGIN_PCT) {
-                  log(`    -> PASSTHROUGH: margin > threshold (clean move, keeping original direction)`);
-                  return idea;
-                }
-                const flippedSide = idea.side === 'long' ? 'short' : 'long';
-                const entry = idea.entry;
-                let tp_abs, sl_abs;
-                if (flippedSide === 'long') {
-                  tp_abs = +(entry * (1 + idea.tp_bps / 10000)).toPrecision(7);
-                  sl_abs = +(entry * (1 - idea.sl_bps / 10000)).toPrecision(7);
-                } else {
-                  tp_abs = +(entry * (1 - idea.tp_bps / 10000)).toPrecision(7);
-                  sl_abs = +(entry * (1 + idea.sl_bps / 10000)).toPrecision(7);
-                }
-                log(`    -> REVERSED ${idea.side.toUpperCase()} → ${flippedSide.toUpperCase()} entry=${entry} tp=${tp_abs} sl=${sl_abs}`);
-                return { ...idea, side: flippedSide, tp_abs, sl_abs };
-              }).filter(Boolean)
-            : finalIdeas;
-          if (!isReverseActive) log(`  Reverse off: ${finalIdeas.length} idea(s) pass through unchanged.`);
+          // Reverse is applied BEFORE the watch (see runPass), so ideas are already flipped.
+          const pushIdeas = finalIdeas;
+          if (isReverseActive) log('  Reverse ON: ideas were flipped before watch; no post-watch reverse/margin step.');
+          else log(`  Reverse off: ${finalIdeas.length} idea(s) pass through unchanged.`);
           log('');
-          log(`Final ideas to push: ${pushIdeas.length} (before reverse: ${finalIdeas.length})${fallbackUsed ? ' (from fallback)' : ''}${LIVE_MODE ? ` [LIVE SOURCE${IS_PAIR_GATE ? ' + PAIR GATE' : ''}]` : ''}${isReverseActive ? ` [REVERSE MODE ON (${IS_ADAPTIVE_REVERSE ? 'ADAPTIVE' : 'MANUAL'}), margin=${REVERSE_MARGIN_PCT}%]` : ''}${IS_MAX_ADVERSE_GUARD ? ' [MAX-ADVERSE-GUARD ON]' : ''}`);
+          log(`Final ideas to push: ${pushIdeas.length} (before reverse: ${finalIdeas.length})${fallbackUsed ? ' (from fallback)' : ''}${LIVE_MODE ? ` [LIVE SOURCE${IS_PAIR_GATE ? ' + PAIR GATE' : ''}]` : ''}${isReverseActive ? ` [REVERSE MODE ON (${IS_ADAPTIVE_REVERSE ? 'ADAPTIVE' : 'MANUAL'}), applied before watch]` : ''}${IS_MAX_ADVERSE_GUARD ? ' [MAX-ADVERSE-GUARD ON]' : ''}`);
           if (isReverseActive && reverseSkippedSymbols.length) {
             log(`Reverse-skip dropped ${reverseSkippedSymbols.length} symbol(s): ${reverseSkippedSymbols.map(s => s.symbol).join(', ')}`);
           }
