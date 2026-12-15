@@ -1045,10 +1045,10 @@ jobs:
             res.survivors = survivors;
             log(`Survivors: ${survivors.length}`);
             if (IS_MAX_ADVERSE_GUARD) {
-              log('Max-adverse-guard: ON (drop if maxFavorable > maxAdverse)');
+              log('Max-adverse-guard: ON (drop if maxAdverse > maxFavorable)');
               const kept = [];
               for (const s of survivors) {
-                const drop = s.maxFavorablePct > s.maxAdversePct;
+                const drop = s.maxAdversePct > s.maxFavorablePct;
                 log(`  ${s.symbol} ${s.side.toUpperCase()}: adverse=${s.maxAdversePct.toFixed(3)}% favorable=${s.maxFavorablePct.toFixed(3)}% -> ${drop ? 'DROPPED' : 'kept'}`);
                 if (drop) {
                   res.adverseGuardDropped.push({
