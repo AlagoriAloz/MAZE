@@ -1,4 +1,3 @@
-0
 name: Trend Analyzer (Simple Entry/Exit v4.9 - Adaptive Reverse & Full Visibility)
 on:
   repository_dispatch:
@@ -41,6 +40,8 @@ jobs:
       MAX_ADVERSE_GUARD: ${{ vars.ANALYZER_MAX_ADVERSE_GUARD || vars.MAX_ADVERSE_GUARD }}
       PAIR_GATE: ${{ vars.ANALYZER_PAIR_GATE || vars.PAIR_GATE }}
       LIVE_SOURCE: ${{ vars.ANALYZER_LIVE_SOURCE || vars.LIVE_SOURCE }}
+      RECHECK_POSITIONS: ${{ vars.ANALYZER_RECHECK_POSITIONS || 'on' }}
+      ENABLE_COOLDOWN: ${{ vars.ANALYZER_ENABLE_COOLDOWN || 'on' }}
     steps:
       - name: Setup Node 20
         uses: actions/setup-node@v4
@@ -127,6 +128,11 @@ jobs:
           const PAIR_GATE_RAW = String(process.env.PAIR_GATE || '').trim().toLowerCase();
           const IS_PAIR_GATE = ['on', 'true', '1'].includes(PAIR_GATE_RAW);
           const LEG_LOOKBACK_MS = 6 * 3600e3;
+          // --- Re-check positions / Cooldown toggles (default ON) ---
+          const RECHECK_POSITIONS_RAW = String(process.env.RECHECK_POSITIONS || 'on').trim().toLowerCase();
+          const IS_RECHECK_POSITIONS = !['off', 'false', '0'].includes(RECHECK_POSITIONS_RAW);
+          const ENABLE_COOLDOWN_RAW = String(process.env.ENABLE_COOLDOWN || 'on').trim().toLowerCase();
+          const IS_ENABLE_COOLDOWN = !['off', 'false', '0'].includes(ENABLE_COOLDOWN_RAW);
           // --- Cooldown ---
           const TTL_SEC = 300;
           const PUSHED_KEEP_MS = Math.max(30 * 60e3, TTL_SEC * 1000 * 2);
@@ -485,6 +491,9 @@ jobs:
             return Math.max(0, Math.ceil((TTL_SEC * 1000 - (Date.now() - ts)) / 1000));
           };
           const cooldownActive = (sym, side) => cooldownLeftSec(sym, side) > 0;
+          // Single gate for every cooldown check (candidate select, Step 7, idea build).
+          // When ENABLE_COOLDOWN=off this always returns false.
+          const cooldownBlocked = (sym, side) => IS_ENABLE_COOLDOWN && cooldownActive(sym, side);
           const cdText = (sym, side) => { const s = cooldownLeftSec(sym, side); return s > 0 ? `ACTIVE (${s}s left)` : 'none'; };
           // ================================================================
           //  MAIN EXECUTION
@@ -500,6 +509,8 @@ jobs:
           log(`  REVERSE (MANUAL)   = ${IS_REVERSE_MANUAL ? 'ON' : 'OFF'}   (raw="${process.env.REVERSE || ''}") marginPct=${REVERSE_MARGIN_PCT}`);
           log(`  ADAPTIVE_REVERSE   = ${IS_ADAPTIVE_REVERSE ? 'ON' : 'OFF'}   (raw="${process.env.ADAPTIVE_REVERSE || ''}") threshold=${ADAPTIVE_REVERSE_THRESHOLD}%`);
           log(`  MAX_ADVERSE_GUARD  = ${IS_MAX_ADVERSE_GUARD ? 'ON' : 'OFF'}   (raw="${process.env.MAX_ADVERSE_GUARD || ''}")`);
+          log(`  RECHECK_POSITIONS  = ${IS_RECHECK_POSITIONS ? 'ON' : 'OFF'}   (raw="${process.env.RECHECK_POSITIONS || ''}")`);
+          log(`  ENABLE_COOLDOWN    = ${IS_ENABLE_COOLDOWN ? 'ON' : 'OFF'}   (raw="${process.env.ENABLE_COOLDOWN || ''}")`);
           log(`  TOP_N=${TOP_N} WATCH_POOL=${WATCH_POOL} WATCH_MIN=${WATCH_MIN} ARTIFICIAL_SL_PCT=${ARTIFICIAL_SL_PCT}%`);
           log(`  TP_BPS=${TP_BPS_CFG} SL_BPS=${SL_BPS_CFG} MAX_SL_BPS=${MAX_SL_BPS} MIN_MOVE_BPS=${MIN_MOVE_BPS} NOTIONAL=${NOTIONAL}`);
           log(`  PNL_LIMIT=${PNL_LIMIT} cooldown=${TTL_SEC}s pollMs=${POLL_MS} wsStaleMs=${WS_STALE_MS} debounceTicks=${DEBOUNCE_TICKS} (1 strike max per ${WS_STRIKE_GAP_MS}ms) restFallbackTicks=${REST_FALLBACK_TICKS}`);
@@ -904,8 +915,8 @@ jobs:
                 agree = true;
                 if (isReverseActive) log(`    REVERSE before watch: live ${primarySide.toUpperCase()} -> watching ${side.toUpperCase()}`);
                 log(`    side=${side.toUpperCase()} (follows live position${isReverseActive ? ', reversed' : ''}) | open_position skip bypassed in live mode`);
-                if (!IS_HEDGE && cooldownActive(sym, side)) skip = 'cooldown';
-                log(`    cooldown(${side}): ${cdText(sym, side)}${IS_HEDGE ? ' [hedge on: checked per side later]' : ''}`);
+                if (!IS_HEDGE && cooldownBlocked(sym, side)) skip = 'cooldown';
+                log(`    cooldown(${side}): ${cdText(sym, side)}${IS_HEDGE ? ' [hedge on: checked per side later]' : ''}${IS_ENABLE_COOLDOWN ? '' : ' [ENABLE_COOLDOWN=off: not enforced]'}`);
               } else {
                 primarySide = used[0].direction;
                 agree = primarySide !== 'neutral' && used.every(d => d.direction === primarySide);
@@ -913,8 +924,8 @@ jobs:
                 log(`    side=${side.toUpperCase()}${isReverseActive ? ` (reversed from ${primarySide.toUpperCase()} before watch)` : ''} agree=${agree}`);
                 if (!agree) skip = 'no_agreement';
                 else if (openSyms.has(sym)) skip = 'open_position';
-                else if (!IS_HEDGE && cooldownActive(sym, side)) skip = 'cooldown';
-                log(`    open_position=${openSyms.has(sym)} cooldown(${side})=${cdText(sym, side)}`);
+                else if (!IS_HEDGE && cooldownBlocked(sym, side)) skip = 'cooldown';
+                log(`    open_position=${openSyms.has(sym)} cooldown(${side})=${cdText(sym, side)}${IS_ENABLE_COOLDOWN ? '' : ' [ENABLE_COOLDOWN=off: not enforced]'}`);
               }
               log(`    -> ${skip ? `SKIPPED: ${skip}` : 'CANDIDATE'}`);
               rows.push({
@@ -969,13 +980,17 @@ jobs:
             res.watch = watch;
             res.watchMeta = { polls, wsConnected, wsRawTotal: wsRawTotal || 0 };
             step(`${tag}STEP 7: Select top N from survivors`);
-            try {
-              const st2 = await fetchRetry(`${WORKER_URL}/json`, 2, 300);
-              const x = extractOpenSyms(st2);
-              positions = x.pos; openSyms = x.syms;
-              log(`Re-checked open positions: ${positions.length} -> ${[...openSyms].join(', ') || '(none)'}`);
-            } catch (e) {
-              log('WARN: re-check of open positions failed (using earlier list):', e?.message);
+            if (IS_RECHECK_POSITIONS) {
+              try {
+                const st2 = await fetchRetry(`${WORKER_URL}/json`, 2, 300);
+                const x = extractOpenSyms(st2);
+                positions = x.pos; openSyms = x.syms;
+                log(`Re-checked open positions: ${positions.length} -> ${[...openSyms].join(', ') || '(none)'}`);
+              } catch (e) {
+                log('WARN: re-check of open positions failed (using earlier list):', e?.message);
+              }
+            } else {
+              log(`Re-check open positions: SKIPPED (RECHECK_POSITIONS=off) -> using list from start: ${positions.length} -> ${[...openSyms].join(', ') || '(none)'}`);
             }
             log('Survivor filter per candidate:');
             for (const w of watch) {
@@ -1014,13 +1029,19 @@ jobs:
             } else {
               log('Max-adverse-guard: OFF');
             }
-            log(`Cooldown eligibility (hedge=${IS_HEDGE ? 'on: needs at least one side free' : 'off: primary side only'}):`);
-            const eligible = survivors.filter(c => {
-              const sides = IS_HEDGE ? ['long', 'short'] : [c.side];
-              const ok = sides.some(s => !cooldownActive(c.symbol, s));
-              log(`  ${c.symbol}: ${sides.map(s => `${s}=${cdText(c.symbol, s)}`).join(' ')} -> ${ok ? 'eligible' : 'NOT eligible'}`);
-              return ok;
-            });
+            let eligible;
+            if (IS_ENABLE_COOLDOWN) {
+              log(`Cooldown eligibility (hedge=${IS_HEDGE ? 'on: needs at least one side free' : 'off: primary side only'}):`);
+              eligible = survivors.filter(c => {
+                const sides = IS_HEDGE ? ['long', 'short'] : [c.side];
+                const ok = sides.some(s => !cooldownBlocked(c.symbol, s));
+                log(`  ${c.symbol}: ${sides.map(s => `${s}=${cdText(c.symbol, s)}`).join(' ')} -> ${ok ? 'eligible' : 'NOT eligible'}`);
+                return ok;
+              });
+            } else {
+              log('Cooldown check: SKIPPED (ENABLE_COOLDOWN=off) -> all survivors treated as eligible');
+              eligible = survivors.slice();
+            }
             const top = eligible.slice(0, TOP_N);
             log(`Survivors: ${survivors.length} | Eligible: ${eligible.length} | Selected (top ${TOP_N}): ${top.length}`);
             eligible.forEach((c, i) => log(`  #${i + 1} ${c.symbol} ${c.side.toUpperCase()} score=${c.score.toFixed(1)}bps ${i < TOP_N ? '-> SELECTED' : '-> cut by TOP_N'}`));
@@ -1083,7 +1104,7 @@ jobs:
             for (const c of top) {
               const sides = IS_HEDGE ? ['long', 'short'] : [c.side];
               for (const s of sides) {
-                if (cooldownActive(c.symbol, s)) {
+                if (cooldownBlocked(c.symbol, s)) {
                   log(`  ${c.symbol} ${s.toUpperCase()} skipped: cooldown ${cdText(c.symbol, s)}`);
                   continue;
                 }
@@ -1181,6 +1202,8 @@ jobs:
             reverse_margin_pct: REVERSE_MARGIN_PCT,
             reverse_skipped_symbols: reverseSkippedSymbols,
             max_adverse_guard: IS_MAX_ADVERSE_GUARD,
+            recheck_positions: IS_RECHECK_POSITIONS,
+            enable_cooldown: IS_ENABLE_COOLDOWN,
             fallback_used: fallbackUsed,
             primary_pass: primarySummary,
             worker_regime: regime,
@@ -1235,6 +1258,8 @@ jobs:
               adaptive_reverse_threshold: ADAPTIVE_REVERSE_THRESHOLD,
               reverse_margin_pct: REVERSE_MARGIN_PCT,
               max_adverse_guard: IS_MAX_ADVERSE_GUARD,
+              recheck_positions: IS_RECHECK_POSITIONS,
+              enable_cooldown: IS_ENABLE_COOLDOWN,
               top_n: TOP_N, tp_bps, sl_bps, min_move_bps: MIN_MOVE_BPS, notional_usd: NOTIONAL,
               watch_min: WATCH_MIN, artificial_sl_pct: ARTIFICIAL_SL_PCT,
               watch_pool: WATCH_POOL, cooldown_sec: TTL_SEC, pnl_limit: PNL_LIMIT
