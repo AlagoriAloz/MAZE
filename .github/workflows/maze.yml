@@ -42,6 +42,8 @@ jobs:
       LIVE_SOURCE: ${{ vars.ANALYZER_LIVE_SOURCE || vars.LIVE_SOURCE }}
       RECHECK_POSITIONS: ${{ vars.ANALYZER_RECHECK_POSITIONS || 'on' }}
       ENABLE_COOLDOWN: ${{ vars.ANALYZER_ENABLE_COOLDOWN || 'on' }}
+      RETRY_DISPATCH_EVENT: ${{ vars.ANALYZER_RETRY_DISPATCH_EVENT || vars.RETRY_DISPATCH_EVENT }}
+      GITHUB_REPOSITORY: ${{ github.repository }}
     steps:
       - name: Setup Node 20
         uses: actions/setup-node@v4
@@ -133,6 +135,9 @@ jobs:
           const IS_RECHECK_POSITIONS = !['off', 'false', '0'].includes(RECHECK_POSITIONS_RAW);
           const ENABLE_COOLDOWN_RAW = String(process.env.ENABLE_COOLDOWN || 'on').trim().toLowerCase();
           const IS_ENABLE_COOLDOWN = !['off', 'false', '0'].includes(ENABLE_COOLDOWN_RAW);
+          // --- Retry dispatch ---
+          const RETRY_DISPATCH_EVENT = process.env.RETRY_DISPATCH_EVENT || '';
+          const GITHUB_REPOSITORY = process.env.GITHUB_REPOSITORY || '';
           // --- Cooldown ---
           const TTL_SEC = 300;
           const PUSHED_KEEP_MS = Math.max(30 * 60e3, TTL_SEC * 1000 * 2);
@@ -241,6 +246,39 @@ jobs:
               }
             }
             return false;
+          }
+          // ================================================================
+          //  RETRY DISPATCH HELPER
+          // ================================================================
+          async function triggerRetryDispatch() {
+            if (!RETRY_DISPATCH_EVENT || !GITHUB_REPOSITORY || !GIST_TOKEN) {
+              log('Retry dispatch skipped — RETRY_DISPATCH_EVENT, GITHUB_REPOSITORY or GIST_TOKEN not set.');
+              return;
+            }
+            log(`No ideas found — dispatching retry workflow event: "${RETRY_DISPATCH_EVENT}" on ${GITHUB_REPOSITORY}`);
+            try {
+              const ac = new AbortController();
+              const t = setTimeout(() => ac.abort(), 10000);
+              const r = await fetch(`https://api.github.com/repos/${GITHUB_REPOSITORY}/dispatches`, {
+                method: 'POST',
+                signal: ac.signal,
+                headers: {
+                  Authorization: `Bearer ${GIST_TOKEN}`,
+                  Accept: 'application/vnd.github+json',
+                  'Content-Type': 'application/json',
+                  'User-Agent': UA
+                },
+                body: JSON.stringify({ event_type: RETRY_DISPATCH_EVENT })
+              });
+              clearTimeout(t);
+              log(`Retry dispatch status: ${r.status} ${r.ok ? '✅ triggered' : '❌ failed'}`);
+              if (!r.ok) {
+                let b = ''; try { b = await r.text(); } catch {}
+                log('Retry dispatch error body:', b.slice(0, 300));
+              }
+            } catch (e) {
+              log('Retry dispatch error:', e?.message);
+            }
           }
           // ================================================================
           //  BINANCE FUTURES REST
@@ -491,8 +529,6 @@ jobs:
             return Math.max(0, Math.ceil((TTL_SEC * 1000 - (Date.now() - ts)) / 1000));
           };
           const cooldownActive = (sym, side) => cooldownLeftSec(sym, side) > 0;
-          // Single gate for every cooldown check (candidate select, Step 7, idea build).
-          // When ENABLE_COOLDOWN=off this always returns false.
           const cooldownBlocked = (sym, side) => IS_ENABLE_COOLDOWN && cooldownActive(sym, side);
           const cdText = (sym, side) => { const s = cooldownLeftSec(sym, side); return s > 0 ? `ACTIVE (${s}s left)` : 'none'; };
           // ================================================================
@@ -511,6 +547,7 @@ jobs:
           log(`  MAX_ADVERSE_GUARD  = ${IS_MAX_ADVERSE_GUARD ? 'ON' : 'OFF'}   (raw="${process.env.MAX_ADVERSE_GUARD || ''}")`);
           log(`  RECHECK_POSITIONS  = ${IS_RECHECK_POSITIONS ? 'ON' : 'OFF'}   (raw="${process.env.RECHECK_POSITIONS || ''}")`);
           log(`  ENABLE_COOLDOWN    = ${IS_ENABLE_COOLDOWN ? 'ON' : 'OFF'}   (raw="${process.env.ENABLE_COOLDOWN || ''}")`);
+          log(`  RETRY_DISPATCH     = ${RETRY_DISPATCH_EVENT ? `"${RETRY_DISPATCH_EVENT}" on ${GITHUB_REPOSITORY}` : 'not configured'}`);
           log(`  TOP_N=${TOP_N} WATCH_POOL=${WATCH_POOL} WATCH_MIN=${WATCH_MIN} ARTIFICIAL_SL_PCT=${ARTIFICIAL_SL_PCT}%`);
           log(`  TP_BPS=${TP_BPS_CFG} SL_BPS=${SL_BPS_CFG} MAX_SL_BPS=${MAX_SL_BPS} MIN_MOVE_BPS=${MIN_MOVE_BPS} NOTIONAL=${NOTIONAL}`);
           log(`  PNL_LIMIT=${PNL_LIMIT} cooldown=${TTL_SEC}s pollMs=${POLL_MS} wsStaleMs=${WS_STALE_MS} debounceTicks=${DEBOUNCE_TICKS} (1 strike max per ${WS_STRIKE_GAP_MS}ms) restFallbackTicks=${REST_FALLBACK_TICKS}`);
@@ -1151,7 +1188,6 @@ jobs:
           // ================================================================
           step(`STEP 8: Reverse mode (${isReverseActive ? 'ON' : 'OFF'}${IS_ADAPTIVE_REVERSE ? ` [ADAPTIVE: L5 WR=${last5HedgeWr !== null ? last5HedgeWr.toFixed(1) + '%' : 'n/a'} threshold=${ADAPTIVE_REVERSE_THRESHOLD}% triggered=${adaptiveReverseTriggered}]` : ' [MANUAL]'})`);
           const reverseSkippedSymbols = [];
-          // Reverse is applied BEFORE the watch (see runPass), so ideas are already flipped.
           const pushIdeas = finalIdeas;
           if (isReverseActive) log('  Reverse ON: ideas were flipped before watch; no post-watch reverse/margin step.');
           else log(`  Reverse off: ${finalIdeas.length} idea(s) pass through unchanged.`);
@@ -1262,7 +1298,8 @@ jobs:
               enable_cooldown: IS_ENABLE_COOLDOWN,
               top_n: TOP_N, tp_bps, sl_bps, min_move_bps: MIN_MOVE_BPS, notional_usd: NOTIONAL,
               watch_min: WATCH_MIN, artificial_sl_pct: ARTIFICIAL_SL_PCT,
-              watch_pool: WATCH_POOL, cooldown_sec: TTL_SEC, pnl_limit: PNL_LIMIT
+              watch_pool: WATCH_POOL, cooldown_sec: TTL_SEC, pnl_limit: PNL_LIMIT,
+              retry_dispatch_event: RETRY_DISPATCH_EVENT || null
             }
           };
           let gistOk = await writeAnalysisGist(output);
@@ -1386,8 +1423,12 @@ jobs:
               process.exitCode = 1;
             }
           } else if (pushIdeas.length === 0) {
+            // ----------------------------------------------------------------
+            //  NO IDEAS — trigger retry workflow dispatch
+            // ----------------------------------------------------------------
             step('STEP 10: Push');
             log('No new ideas to push.');
+            await triggerRetryDispatch();
           } else {
             step('STEP 10: Push');
             log('Push skipped (no WORKER_PUSH_URL or PUSH_TOKEN).');
