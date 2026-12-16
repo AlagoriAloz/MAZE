@@ -112,7 +112,7 @@ jobs:
           const UNIVERSE_SCAN_RAW = String(process.env.UNIVERSE_SCAN || '').trim().toLowerCase();
           const IS_UNIVERSE_SCAN = ['on', 'true', '1'].includes(UNIVERSE_SCAN_RAW);
           const UNIVERSE_TOP_N = Math.max(1, Math.min(10, Number(process.env.UNIVERSE_TOP_N || '3')));
-          const UNIVERSE_WATCH_MIN = 15;                       // fixed forward window
+          const UNIVERSE_WATCH_MIN = 4;                       // fixed forward window
           const UNIVERSE_POOL = Math.min(30, Math.max(UNIVERSE_TOP_N, WATCH_POOL));
           const UNI_KLINE_LIMIT = 150;                         // 5m candles per symbol
           const UNI_CONC = 4;                                  // parallel kline requests
