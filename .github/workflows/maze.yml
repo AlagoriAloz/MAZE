@@ -1,4 +1,4 @@
-name: Trend Analyzer (Simple Entry/Exit v4.12 - Shared Universe)
+name: Trend Analyzer (Simple Entry/Exit v4.9 - Adaptive Reverse & Full Visibility)
 on:
   repository_dispatch:
     types: [run_X]
@@ -19,7 +19,6 @@ jobs:
       GIST_TOKEN: ${{ secrets.GIST_TOKEN }}
       BINANCE_BASE_URL: ${{ secrets.BINANCE_BASE_URL }}
       BINANCE_WS_BASE: ${{ vars.BINANCE_WS_BASE }}
-      BYBIT_BASE_URL: ${{ secrets.BYBIT_BASE_URL || vars.BYBIT_BASE_URL }}
       WORKER_PUSH_URL: ${{ secrets.WORKER_PUSH_URL }}
       PUSH_TOKEN: ${{ secrets.PUSH_TOKEN }}
       TOP_N: ${{ vars.ANALYZER_TOP_N }}
@@ -46,7 +45,6 @@ jobs:
       RETRY_DISPATCH_EVENT: ${{ vars.ANALYZER_RETRY_DISPATCH_EVENT || vars.RETRY_DISPATCH_EVENT }}
       UNIVERSE_SCAN: ${{ vars.ANALYZER_UNIVERSE_SCAN || vars.UNIVERSE_SCAN }}
       UNIVERSE_TOP_N: ${{ vars.ANALYZER_UNIVERSE_TOP_N || vars.UNIVERSE_TOP_N }}
-      UNIVERSE_WATCH_POOL: ${{ vars.ANALYZER_UNIVERSE_WATCH_POOL || vars.UNIVERSE_WATCH_POOL }}
       GITHUB_REPOSITORY: ${{ github.repository }}
     steps:
       - name: Setup Node 20
@@ -74,13 +72,12 @@ jobs:
           'use strict';
           const crypto = require('crypto');
           const WebSocket = require('ws');
-          const VERSION = '4.12.0';
+          const VERSION = '4.10.0';
           const UA = `trend-analyzer/${VERSION}`;
           const log = (...a) => console.log('[analyzer]', ...a);
           const J = (o, n = 400) => { let s; try { s = JSON.stringify(o); } catch { s = String(o); } return s && s.length > n ? s.slice(0, n) + '…' : s; };
           const step = (title) => { log(''); log(`━━━ ${title} ━━━`); };
           const iso = ms => (ms > 0 ? new Date(ms).toISOString() : 'n/a');
-          const hostOf = u => { try { return new URL(u).host; } catch { return 'invalid-url'; } };
           // ================================================================
           //  CONFIGURATION
           // ================================================================
@@ -97,9 +94,8 @@ jobs:
           const NOTIONAL = Math.max(50, Number(process.env.NOTIONAL_USD || '300'));
           const BINANCE_PUBLIC = (process.env.BINANCE_BASE_URL || 'https://fapi.binance.com').replace(/\/+$/, '');
           const BINANCE_WS_BASE = (process.env.BINANCE_WS_BASE || 'wss://fstream.binance.com').replace(/\/+$/, '');
-          const BYBIT_BASE = (process.env.BYBIT_BASE_URL || 'https://api.bybit.com').replace(/\/+$/, '');
           const MIN_MOVE_BPS = Math.max(0, Number(process.env.MIN_MOVE_BPS || '5'));
-          // --- Watch phase (worker flow) ---
+          // --- Watch phase ---
           const WATCH_MIN = Math.max(0, Math.min(15, Number(process.env.WATCH_MIN || '3')));
           const ARTIFICIAL_SL_PCT = Math.max(0.01, Math.min(5, Number(process.env.ARTIFICIAL_SL_PCT || '0.3')));
           const WATCH_POOL = Math.max(TOP_N, Math.min(30, Number(process.env.WATCH_POOL || '10')));
@@ -113,29 +109,18 @@ jobs:
           const TICKLOG_CAP = 60;
           const PNL_LIMIT = Math.max(100, Number(process.env.PNL_LIMIT || '1000'));
           // --- Universe scan (independent signal generator, OFF by default) ---
-          // Shared-only: symbols listed on BOTH Bybit linear and Binance USDT perpetuals.
-          // Scoring + ticks: Bybit. Watch: Binance bookTicker WS, Bybit REST cross-check each poll.
           const UNIVERSE_SCAN_RAW = String(process.env.UNIVERSE_SCAN || '').trim().toLowerCase();
           const IS_UNIVERSE_SCAN = ['on', 'true', '1'].includes(UNIVERSE_SCAN_RAW);
-          const UNIVERSE_SOURCE = 'bybit';                     // scoring klines, tick sizes, execution venue
-          const UNIVERSE_WATCH_FEED = 'binance-bookTicker';    // WebSocket feed for the watch
-          const UNIVERSE_CROSS_CHECK = 'bybit-rest';           // REST cross-check on every poll
-          const UNIVERSE_TOP_N = Math.max(1, Math.min(30, Math.floor(Number(process.env.UNIVERSE_TOP_N || '3')) || 3));
-          const UNIVERSE_WATCH_POOL_CFG = Math.floor(Number(process.env.UNIVERSE_WATCH_POOL || '10')) || 10;
+          const UNIVERSE_TOP_N = Math.max(1, Math.min(10, Number(process.env.UNIVERSE_TOP_N || '3')));
           const UNIVERSE_WATCH_MIN = 15;                       // fixed forward window
-          const UNIVERSE_POOL = Math.min(50, Math.max(UNIVERSE_TOP_N, UNIVERSE_WATCH_POOL_CFG));
+          const UNIVERSE_POOL = Math.min(30, Math.max(UNIVERSE_TOP_N, WATCH_POOL));
           const UNI_KLINE_LIMIT = 150;                         // 5m candles per symbol
-          const UNI_CONC = 2;                                  // parallel kline requests
-          const UNI_BATCH_SLEEP_MS = 250;                      // keeps Bybit per-UID rate limits comfortable
-          const UNI_SCAN_BUDGET_MS = 7 * 60e3;                 // hard cap on scan time (25-min job limit)
+          const UNI_CONC = 4;                                  // parallel kline requests
+          const UNI_BATCH_SLEEP_MS = 150;                      // keeps weight well under 2400/min
           const UNI_TREND_N = 5;                               // trigger: last 5 closed 5m candles
           const UNI_PRIOR_N = 20;                              // context before the trend
           const UNI_FWD_N = 3;                                 // 3 x 5m = 15 min forward window
           const UNI_HIST_MIN = 3;                              // min samples for full history weight
-          const UNI_WS_MIN_MSGS = 3;                           // ws_verified: min Binance WS messages in the watch
-          const UNI_WS_FRESH_MS = 60e3;                        // ws_verified: last Binance WS message must be this fresh at the end
-          const UNI_STRIKE_GAP_MS = 2000;                      // universe: strikes at least 2 s apart
-          const UNI_GAP_FLAG_BPS = 30;                         // flag Binance vs Bybit mid gaps above this
           // --- Worker mode ---
           const WORKER_MODE_RAW = String(process.env.WORKER_MODE || '').trim().toLowerCase();
           const WORKER_MODE = ['1', '2', 'both'].includes(WORKER_MODE_RAW) ? WORKER_MODE_RAW : 'both';
@@ -163,7 +148,7 @@ jobs:
           const PAIR_GATE_RAW = String(process.env.PAIR_GATE || '').trim().toLowerCase();
           const IS_PAIR_GATE = !IS_UNIVERSE_SCAN && ['on', 'true', '1'].includes(PAIR_GATE_RAW);
           const LEG_LOOKBACK_MS = 6 * 3600e3;
-          // --- Re-check positions / Cooldown toggles ---
+          // --- Re-check positions / Cooldown toggles (default ON) ---
           const RECHECK_POSITIONS_RAW = String(process.env.RECHECK_POSITIONS || 'on').trim().toLowerCase();
           const IS_RECHECK_POSITIONS = !IS_UNIVERSE_SCAN && !['off', 'false', '0'].includes(RECHECK_POSITIONS_RAW);
           const ENABLE_COOLDOWN_RAW = String(process.env.ENABLE_COOLDOWN || 'on').trim().toLowerCase();
@@ -197,40 +182,14 @@ jobs:
               }
             }
           }
-          // Bybit V5 GET: checks retCode (Bybit can return HTTP 200 with an error code),
-          // retries rate-limit errors (10006 / HTTP 429) with backoff. Returns `result`.
-          async function bybitGet(path, params = {}, tries = 3) {
-            const qs = new URLSearchParams(params).toString();
-            const url = `${BYBIT_BASE}${path}${qs ? '?' + qs : ''}`;
-            let lastErr = null;
-            for (let i = 0; i < tries; i++) {
-              try {
-                const j = await fetchJSON(url);
-                if (j && j.retCode === 0) return j.result;
-                lastErr = new Error(`Bybit retCode ${j?.retCode}: ${j?.retMsg}`);
-                if (j?.retCode !== 10006) break;          // not a rate limit: do not retry
-              } catch (e) {
-                lastErr = e;                              // HTTP error (incl. 429) or network
-              }
-              if (i < tries - 1) await sleep(1000 * (i + 1));
-            }
-            throw lastErr || new Error(`Bybit GET failed: ${path}`);
-          }
           // ================================================================
           //  EXCHANGE TIME SYNC
           // ================================================================
           let serverOffsetMs = 0;
           async function syncServerTime() {
             try {
-              let serverMs = 0;
-              if (IS_UNIVERSE_SCAN) {
-                log(`Time source: Bybit (${hostOf(BYBIT_BASE)})`);
-                const bt = await bybitGet('/v5/market/time');
-                serverMs = (+bt?.timeSecond) * 1000;
-              } else {
-                const st = await fetchJSON(`${BINANCE_PUBLIC}/fapi/v1/time`);
-                serverMs = Number(st?.serverTime);
-              }
+              const st = await fetchJSON(`${BINANCE_PUBLIC}/fapi/v1/time`);
+              const serverMs = Number(st?.serverTime);
               if (serverMs > 0) {
                 serverOffsetMs = serverMs - Date.now();
                 log(`Exchange time offset: ${serverOffsetMs.toFixed(0)}ms (exchange now=${iso(serverMs)})`);
@@ -340,7 +299,7 @@ jobs:
             }
           }
           // ================================================================
-          //  BINANCE FUTURES REST (worker flow + universe exchangeInfo)
+          //  BINANCE FUTURES REST
           // ================================================================
           async function getBinanceTicker(symbol) {
             try {
@@ -378,69 +337,6 @@ jobs:
               if (m) { m.bid = +b.bidPrice || 0; m.ask = +b.askPrice || 0; }
             }
             return map;
-          }
-          // Binance USDT perpetuals currently TRADING (universe overlap only).
-          async function loadBinancePerpetuals() {
-            const r = await fetchRetry(`${BINANCE_PUBLIC}/fapi/v1/exchangeInfo`, 3, 600);
-            const set = new Set();
-            for (const s of Array.isArray(r?.symbols) ? r.symbols : []) {
-              if (s.status === 'TRADING' && s.contractType === 'PERPETUAL' && s.quoteAsset === 'USDT') set.add(s.symbol);
-            }
-            return set;
-          }
-          // ================================================================
-          //  BYBIT LINEAR REST (universe scoring + watch cross-check)
-          // ================================================================
-          async function loadBybitUniverse() {
-            const symbols = [];
-            const tick = {};
-            let cursor = '';
-            for (let page = 0; page < 20; page++) {
-              const params = { category: 'linear', limit: '1000' };
-              if (cursor) params.cursor = cursor;
-              const r = await bybitGet('/v5/market/instruments-info', params, 3);
-              for (const s of Array.isArray(r?.list) ? r.list : []) {
-                if (s.status === 'Trading' && s.quoteCoin === 'USDT' && s.contractType === 'LinearPerpetual') {
-                  symbols.push(s.symbol);
-                  tick[s.symbol] = +s.priceFilter?.tickSize || 0;
-                }
-              }
-              cursor = r?.nextPageCursor || '';
-              if (!cursor) break;
-            }
-            return { symbols, tick };
-          }
-          // All linear tickers in one call: { SYMBOL: { last, bid, ask, quoteVol } }
-          async function getBybitTickersMap() {
-            const r = await bybitGet('/v5/market/tickers', { category: 'linear' }, 3);
-            const map = {};
-            for (const t of Array.isArray(r?.list) ? r.list : []) {
-              const last = +t.lastPrice;
-              if (last > 0) {
-                map[t.symbol] = {
-                  last,
-                  bid: +t.bid1Price || 0,
-                  ask: +t.ask1Price || 0,
-                  quoteVol: +t.turnover24h || 0
-                };
-              }
-            }
-            return map;
-          }
-          // Closed 5m candles only. Bybit returns newest first, so reverse to oldest first.
-          async function fetchClosedKlines(sym) {
-            try {
-              const r = await bybitGet('/v5/market/kline', {
-                category: 'linear', symbol: sym, interval: '5', limit: String(UNI_KLINE_LIMIT)
-              }, 2);
-              const list = Array.isArray(r?.list) ? r.list.slice().reverse() : null;
-              if (!list) return null;
-              const now = exchNow();
-              // drop the still-forming candle: its start + 5 min is still in the future
-              return list
-                .filter(k => (+k[0]) + 5 * 60e3 <= now)
-                .map(k => ({ o: +k[1], h: +k[2], l: +k[3], c: +k[4] }));
-            } catch { return null; }
           }
           // ================================================================
           //  CORE: direction
@@ -658,7 +554,17 @@ jobs:
           // ================================================================
           // Trigger : side = direction of the last 5 closed 5m candles (net move).
           // Score   : trend + prior range compression + prior opposite move + history + volume - exhaustion.
-          // No hard gates. Every shared symbol is scored and ranked.
+          // No hard gates. Every USDT perpetual is scored and ranked.
+          async function fetchClosedKlines(sym) {
+            const url = `${BINANCE_PUBLIC}/fapi/v1/klines?symbol=${sym}&interval=5m&limit=${UNI_KLINE_LIMIT}`;
+            try {
+              const raw = await fetchRetry(url, 2, 400);
+              if (!Array.isArray(raw)) return null;
+              const now = exchNow();
+              // drop the still-forming candle (closeTime in the future)
+              return raw.filter(k => +k[6] < now).map(k => ({ o: +k[1], h: +k[2], l: +k[3], c: +k[4] }));
+            } catch { return null; }
+          }
           function scoreUniverseSymbol(sym, cs, tk) {
             const N = cs.length;
             if (N < UNI_PRIOR_N + UNI_TREND_N + 1) return { skip: 'few_candles' };
@@ -671,20 +577,24 @@ jobs:
             const sgn = netBps > 0 ? 1 : -1;
             const side = sgn > 0 ? 'long' : 'short';
             const absNet = Math.abs(netBps);
+
             // 1) trend quality
             const sameDir = T.filter(k => sgn * (k.c - k.o) > 0).length;
             const rangeSum = T.reduce((s, k) => s + (k.h - k.l), 0);
             const eff = rangeSum > 0 ? Math.min(1, Math.abs(endP - startP) / rangeSum) : 0;
             const trend = Math.min(40, absNet / 5) * eff * (0.5 + 0.5 * sameDir / UNI_TREND_N);
+
             // 2) prior range compression (20 candles before the trend), relative to trend size
             const pHi = Math.max(...P.map(k => k.h));
             const pLo = Math.min(...P.map(k => k.l));
             const pMid = P.reduce((s, k) => s + k.c, 0) / P.length;
             const priorRangeBps = pMid > 0 ? (pHi - pLo) / pMid * 1e4 : 0;
             const priorRange = 10 * Math.min(1, Math.max(0, 1 - priorRangeBps / (3 * absNet)));
+
             // 3) prior opposite move (the 20 candles before the trend went the other way)
             const priorMoveBps = (P[P.length - 1].c / P[0].o - 1) * 1e4;
             const priorOpp = (priorMoveBps * sgn < 0) ? Math.min(10, Math.abs(priorMoveBps) / 50) : 0;
+
             // 4) exhaustion penalty: last candle body vs average body of the trend
             const lastK = T[T.length - 1];
             const lastBody = Math.abs(lastK.c - lastK.o);
@@ -692,7 +602,8 @@ jobs:
             const avgBody = prevBodies.reduce((a, b) => a + b, 0) / prevBodies.length;
             const bodyRatio = avgBody > 0 ? lastBody / avgBody : 1;
             const exhaustion = Math.min(15, Math.max(0, bodyRatio - 2) * 5);
-            // 5) history: over the candles, 15-min forward windows after same-direction
+
+            // 5) history: over the 150 candles, 15-min forward windows after same-direction
             //    5-candle trends; share that did NOT reach ARTIFICIAL_SL_PCT against the side
             let histTotal = 0, histNoHit = 0;
             for (let e = UNI_TREND_N - 1; e <= N - 1 - UNI_FWD_N; e++) {
@@ -708,8 +619,10 @@ jobs:
             }
             const histRate = histTotal ? histNoHit / histTotal : null;
             const history = histTotal ? 20 * (histNoHit / histTotal) * Math.min(1, histTotal / UNI_HIST_MIN) : 0;
+
             // 6) liquidity as a score term (not a gate)
             const volume = Math.min(10, Math.max(0, (Math.log10(Math.max(1, tk.quoteVol)) - 6) * 5));
+
             const r2 = v => +v.toFixed(2);
             const components = {
               trend: r2(trend), priorRange: r2(priorRange), priorOpp: r2(priorOpp),
@@ -725,36 +638,26 @@ jobs:
               components, score: r2(score)
             };
           }
-          // Round to the venue tick. mode: 'nearest' | 'up' | 'down'.
-          function roundToTick(v, tick, mode) {
-            const q = v / tick;
-            const n = mode === 'up' ? Math.ceil(q - 1e-9)
-              : mode === 'down' ? Math.floor(q + 1e-9)
-              : Math.round(q);
-            const dec = Math.min(12, Math.max(0, Math.ceil(-Math.log10(tick))));
-            return +(n * tick).toFixed(dec);
-          }
           function buildUniverseIdea(c) {
             const side = c.side;
             const u = c.u;
-            const tick = c.tick || 0;
-            const entry = tick > 0 ? roundToTick(c.last, tick, 'nearest') : +c.last.toPrecision(7);
-            const tpRaw = side === 'long' ? entry * (1 + tp_bps / 10000) : entry * (1 - tp_bps / 10000);
-            const slRaw = side === 'long' ? entry * (1 - sl_bps / 10000) : entry * (1 + sl_bps / 10000);
-            // TP rounds toward profit; SL rounds away from entry (never tighter than specified)
-            const tpMode = side === 'long' ? 'up' : 'down';
-            const slMode = side === 'long' ? 'down' : 'up';
-            const tp_abs = tick > 0 ? roundToTick(tpRaw, tick, tpMode) : +tpRaw.toPrecision(7);
-            const sl_abs = tick > 0 ? roundToTick(slRaw, tick, slMode) : +slRaw.toPrecision(7);
+            const entry = +c.last.toPrecision(7);
+            let tp_abs, sl_abs;
+            if (side === 'long') {
+              tp_abs = +(entry * (1 + tp_bps / 10000)).toPrecision(7);
+              sl_abs = +(entry * (1 - sl_bps / 10000)).toPrecision(7);
+            } else {
+              tp_abs = +(entry * (1 - tp_bps / 10000)).toPrecision(7);
+              sl_abs = +(entry * (1 + sl_bps / 10000)).toPrecision(7);
+            }
             const rrr = +(tp_bps / sl_bps).toFixed(2);
-            const survived = `Survived ${UNIVERSE_WATCH_MIN}min watch: Binance WS verified (${c.wsMsgs} msgs), Bybit REST cross-check (artificial SL ${ARTIFICIAL_SL_PCT}%, max adverse ${c.maxAdversePct.toFixed(3)}%)`;
+            const survived = `Survived ${UNIVERSE_WATCH_MIN}min watch (artificial SL ${ARTIFICIAL_SL_PCT}%, max adverse ${c.maxAdversePct.toFixed(3)}%)`;
             return {
               symbol: c.symbol,
               base: c.symbol.replace('USDT', ''),
               quote: 'USDT',
               side,
               entry, tp_abs, sl_abs, tp_bps, sl_bps, rrr,
-              tick_size: tick || null,
               ref_entry: c.refEntry,
               score_bps: +c.score.toFixed(2),
               fallback: false,
@@ -769,16 +672,10 @@ jobs:
               funding_rate: 0,
               volume_24h: u.quoteVol,
               universe_scan: true,
-              universe_source: UNIVERSE_SOURCE,
-              watch_feed: UNIVERSE_WATCH_FEED,
-              cross_check: UNIVERSE_CROSS_CHECK,
-              ws_verified: c.wsVerified === true,
-              ws_msgs: c.wsMsgs,
-              gap_max_abs_bps: c.gapPolls ? +c.gapMaxAbsBps.toFixed(1) : null,
               universe_components: u.components,
               universe_hist: { samples: u.histTotal, rate: u.histRate },
               reasons: [
-                `Universe scan (Bybit): ${side} trend, last ${UNI_TREND_N}x5m net ${u.netBps}bps, efficiency ${u.eff}, same-direction candles ${u.sameDir}/${UNI_TREND_N}`,
+                `Universe scan: ${side} trend, last ${UNI_TREND_N}x5m net ${u.netBps}bps, efficiency ${u.eff}, same-direction candles ${u.sameDir}/${UNI_TREND_N}`,
                 `Universe score ${c.score.toFixed(2)} = trend ${u.components.trend} + prior range ${u.components.priorRange} + prior opposite ${u.components.priorOpp} + history ${u.components.history} + volume ${u.components.volume} - exhaustion ${u.components.exhaustion}`,
                 survived
               ],
@@ -792,27 +689,26 @@ jobs:
           log(`  Simple Entry/Exit Analyzer v${VERSION}  (full visibility)`);
           log('==================================================');
           step('STEP 0: Configuration');
-          const st = on => (IS_UNIVERSE_SCAN ? 'BYPASSED' : (on ? 'ON' : 'OFF'));
-          log(`  UNIVERSE_SCAN      = ${IS_UNIVERSE_SCAN ? 'ON' : 'OFF'}   (raw="${process.env.UNIVERSE_SCAN || ''}")${IS_UNIVERSE_SCAN ? ` shared-only source=${UNIVERSE_SOURCE} watch=${UNIVERSE_WATCH_FEED} crossCheck=${UNIVERSE_CROSS_CHECK} topN=${UNIVERSE_TOP_N} watchMin=${UNIVERSE_WATCH_MIN} pool=${UNIVERSE_POOL} scanBudget=${Math.round(UNI_SCAN_BUDGET_MS / 60000)}min` : ''}`);
+          log(`  UNIVERSE_SCAN      = ${IS_UNIVERSE_SCAN ? 'ON' : 'OFF'}   (raw="${process.env.UNIVERSE_SCAN || ''}") topN=${UNIVERSE_TOP_N} watchMin=${UNIVERSE_WATCH_MIN} pool=${UNIVERSE_POOL}`);
           if (IS_UNIVERSE_SCAN) {
-            log(`  BYPASSED in universe mode: workers (/pnl, /json, worker 2), live positions, pair gate, hedge, reverse (manual + adaptive), max-adverse guard, position recheck, open-position skip. Binance is used only for exchangeInfo (shared set) and the bookTicker WebSocket.`);
+            log(`  BYPASSED in universe mode: workers (/pnl, /json, worker 2), live positions, pair gate, hedge, reverse (manual + adaptive), max-adverse guard, position recheck, open-position skip`);
           }
-          log(`  WORKER_MODE        = ${IS_UNIVERSE_SCAN ? 'BYPASSED' : WORKER_MODE}   (raw="${process.env.WORKER_MODE || ''}") useW1=${USE_W1} useW2=${USE_W2}`);
-          log(`  LIVE_SOURCE        = ${st(LIVE_MODE)}   (raw="${process.env.LIVE_SOURCE || ''}", default on)`);
-          log(`  PAIR_GATE          = ${st(IS_PAIR_GATE)}   (raw="${process.env.PAIR_GATE || ''}") ${LIVE_MODE ? '' : '[ignored: LIVE_SOURCE off]'}`);
-          log(`  HEDGE              = ${st(IS_HEDGE)}   (raw="${process.env.HEDGE || ''}")`);
-          log(`  REVERSE (MANUAL)   = ${st(IS_REVERSE_MANUAL)}   (raw="${process.env.REVERSE || ''}") marginPct=${REVERSE_MARGIN_PCT}`);
-          log(`  ADAPTIVE_REVERSE   = ${st(IS_ADAPTIVE_REVERSE)}   (raw="${process.env.ADAPTIVE_REVERSE || ''}") threshold=${ADAPTIVE_REVERSE_THRESHOLD}%`);
-          log(`  MAX_ADVERSE_GUARD  = ${st(IS_MAX_ADVERSE_GUARD)}   (raw="${process.env.MAX_ADVERSE_GUARD || ''}")`);
-          log(`  RECHECK_POSITIONS  = ${st(IS_RECHECK_POSITIONS)}   (raw="${process.env.RECHECK_POSITIONS || ''}")`);
+          log(`  WORKER_MODE        = ${WORKER_MODE}   (raw="${process.env.WORKER_MODE || ''}") useW1=${USE_W1} useW2=${USE_W2}`);
+          log(`  LIVE_SOURCE        = ${LIVE_MODE ? 'ON' : 'OFF'}   (raw="${process.env.LIVE_SOURCE || ''}", default on)`);
+          log(`  PAIR_GATE          = ${IS_PAIR_GATE ? 'ON' : 'OFF'}   (raw="${process.env.PAIR_GATE || ''}") ${LIVE_MODE ? '' : '[ignored: LIVE_SOURCE off]'}`);
+          log(`  HEDGE              = ${IS_HEDGE ? 'ON' : 'OFF'}   (raw="${process.env.HEDGE || ''}")`);
+          log(`  REVERSE (MANUAL)   = ${IS_REVERSE_MANUAL ? 'ON' : 'OFF'}   (raw="${process.env.REVERSE || ''}") marginPct=${REVERSE_MARGIN_PCT}`);
+          log(`  ADAPTIVE_REVERSE   = ${IS_ADAPTIVE_REVERSE ? 'ON' : 'OFF'}   (raw="${process.env.ADAPTIVE_REVERSE || ''}") threshold=${ADAPTIVE_REVERSE_THRESHOLD}%`);
+          log(`  MAX_ADVERSE_GUARD  = ${IS_MAX_ADVERSE_GUARD ? 'ON' : 'OFF'}   (raw="${process.env.MAX_ADVERSE_GUARD || ''}")`);
+          log(`  RECHECK_POSITIONS  = ${IS_RECHECK_POSITIONS ? 'ON' : 'OFF'}   (raw="${process.env.RECHECK_POSITIONS || ''}")`);
           log(`  ENABLE_COOLDOWN    = ${IS_ENABLE_COOLDOWN ? 'ON' : 'OFF'}   (raw="${process.env.ENABLE_COOLDOWN || ''}")`);
           log(`  RETRY_DISPATCH     = ${RETRY_DISPATCH_EVENT ? `"${RETRY_DISPATCH_EVENT}" on ${GITHUB_REPOSITORY}` : 'not configured'}`);
-          log(`  TOP_N=${IS_UNIVERSE_SCAN ? 'n/a (universe uses UNIVERSE_TOP_N)' : TOP_N} WATCH_POOL=${IS_UNIVERSE_SCAN ? 'n/a (universe uses UNIVERSE_POOL)' : WATCH_POOL} WATCH_MIN=${IS_UNIVERSE_SCAN ? UNIVERSE_WATCH_MIN : WATCH_MIN} ARTIFICIAL_SL_PCT=${ARTIFICIAL_SL_PCT}%`);
+          log(`  TOP_N=${TOP_N} WATCH_POOL=${WATCH_POOL} WATCH_MIN=${WATCH_MIN} ARTIFICIAL_SL_PCT=${ARTIFICIAL_SL_PCT}%`);
           log(`  TP_BPS=${TP_BPS_CFG} SL_BPS=${SL_BPS_CFG} MAX_SL_BPS=${MAX_SL_BPS} MIN_MOVE_BPS=${MIN_MOVE_BPS} NOTIONAL=${NOTIONAL}`);
-          log(`  PNL_LIMIT=${PNL_LIMIT} cooldown=${TTL_SEC}s pollMs=${POLL_MS} wsStaleMs=${WS_STALE_MS} debounceTicks=${DEBOUNCE_TICKS} restFallbackTicks=${REST_FALLBACK_TICKS}`);
-          log(`  Worker2 URL configured: ${WORKER_URL_2 ? 'yes' : 'no'} | Push configured: ${PUSH_URL && PUSH_TOKEN ? 'yes' : 'no'} | Binance REST: ${hostOf(BINANCE_PUBLIC)}${IS_UNIVERSE_SCAN ? ' (exchangeInfo only)' : ''} | Binance WS: ${hostOf(BINANCE_WS_BASE)} | Bybit REST: ${hostOf(BYBIT_BASE)}`);
+          log(`  PNL_LIMIT=${PNL_LIMIT} cooldown=${TTL_SEC}s pollMs=${POLL_MS} wsStaleMs=${WS_STALE_MS} debounceTicks=${DEBOUNCE_TICKS} (1 strike max per ${WS_STRIKE_GAP_MS}ms) restFallbackTicks=${REST_FALLBACK_TICKS}`);
+          log(`  Worker2 URL configured: ${WORKER_URL_2 ? 'yes' : 'no'} | Push configured: ${PUSH_URL && PUSH_TOKEN ? 'yes' : 'no'} | Binance REST: ${BINANCE_PUBLIC} | Binance WS base: ${BINANCE_WS_BASE}`);
           log(`  Flow: ${IS_UNIVERSE_SCAN
-            ? `UNIVERSE SHARED SCAN (Bybit linear ∩ Binance USDT perps) -> 5x5m trend score (Bybit klines) -> ${UNIVERSE_WATCH_MIN}min watch (Binance bookTicker WS + Bybit REST cross-check, pool ${UNIVERSE_POOL}) -> WS-verified survivors -> cooldown -> topN ${UNIVERSE_TOP_N}`
+            ? `UNIVERSE SCAN (all USDT perps) -> 5x5m trend score -> ${UNIVERSE_WATCH_MIN}min watch (pool ${UNIVERSE_POOL}) -> cooldown -> topN ${UNIVERSE_TOP_N}`
             : LIVE_MODE
               ? `LIVE positions of worker 1 ${IS_PAIR_GATE ? '+ PAIR GATE (closed opposite leg & live pnl > 0 & live pnl > closed pnl)' : '(no gate)'} -> score -> watch -> guard -> cooldown -> topN`
               : 'ORIGINAL trend scan (+ fallback to worker 1)'}`);
@@ -928,40 +824,9 @@ jobs:
           log(`Effective TP=${tp_bps}bps SL=${sl_bps}bps (SL capped by MAX_SL_BPS=${MAX_SL_BPS}) RRR=${(tp_bps / sl_bps).toFixed(2)}`);
           const arrow = d => d === 'long' ? '🔼 UP' : d === 'short' ? '🔽 DOWN' : d === 'n/a' ? '— N/A' : '⏸ FLAT';
           // ================================================================
-          //  WATCH FEEDS
-          // ================================================================
-          // Each feed: endpoints(symbols) -> WS URLs; onOpen(socket, symbols) -> subscribe;
-          // pingFrame() -> app-level heartbeat (or null for protocol ping);
-          // parse(text) -> { s, b, a, c } or null; poll() -> { SYMBOL: { last, bid, ask } } (REST, worker flow).
-          const BINANCE_FEED = {
-            name: 'binance-bookTicker',
-            endpoints: (symbols) => {
-              const streams = symbols.map(s => `${s.toLowerCase()}@bookTicker`).join('/');
-              return [
-                `${BINANCE_WS_BASE}/stream?streams=${streams}`,
-                `${BINANCE_WS_BASE}/public/stream?streams=${streams}`
-              ];
-            },
-            onOpen: () => {},
-            pingFrame: null,
-            parse: (text) => {
-              const m = JSON.parse(text);
-              const d = (m && m.data) ? m.data : m;
-              return d && d.s ? { s: d.s, b: d.b, a: d.a, c: d.c } : null;
-            },
-            poll: () => getAllTickersFull()
-          };
-          // ================================================================
           //  WATCH PHASE ENGINE
           // ================================================================
-          // opts.universe : shared-only rules. Each venue measures its own move from its own
-          //                 reference; elimination needs a Binance WS breach (strikes) AND a Bybit REST
-          //                 breach at the same poll. REST alone never eliminates.
-          // opts.restPoll : REST poll used on each tick (universe: Bybit tickers). Defaults to feed.poll.
-          async function runWatchPhase(pool, tag, watchMin = WATCH_MIN, feed = BINANCE_FEED, opts = {}) {
-            const U = !!opts.universe;
-            const restPoll = opts.restPoll || feed.poll;
-            const strikeGapMs = U ? UNI_STRIKE_GAP_MS : WS_STRIKE_GAP_MS;
+          async function runWatchPhase(pool, tag, watchMin = WATCH_MIN) {
             const watch = pool.map(c => {
               const ref = c.currentPrice;
               const line = c.side === 'long'
@@ -983,19 +848,11 @@ jobs:
                 wsLastStrikeAt: 0,
                 wsBreachPending: false,
                 wsMsgs: 0,
-                wsRefPx: null,        // universe: Binance reference = first WS trigger for this symbol
-                wsVerified: false,
-                wsAgeEndS: null,
-                gapPolls: 0,
-                gapFlagPolls: 0,
-                gapMaxAbsBps: 0,
                 restStrikes: 0,
                 tickLog: []
               };
             });
-            log(U
-              ? `${tag}Watching ${watch.length} candidate(s) for ${watchMin} min (feed: ${feed.name}, cross-check: ${UNIVERSE_CROSS_CHECK}). Eliminate only when Binance WS breach (${DEBOUNCE_TICKS} strikes) AND Bybit REST breach at >= ${ARTIFICIAL_SL_PCT}%. REST alone never eliminates.`
-              : `${tag}Watching ${watch.length} candidate(s) for ${watchMin} min (feed: ${feed.name}). Elimination when adverse >= ${ARTIFICIAL_SL_PCT}% (needs WS ${DEBOUNCE_TICKS} strikes + REST confirm, or REST ${REST_FALLBACK_TICKS} strikes if WS stale)`);
+            log(`${tag}Watching ${watch.length} candidate(s) for ${watchMin} min. Elimination when adverse >= ${ARTIFICIAL_SL_PCT}% (needs WS ${DEBOUNCE_TICKS} strikes + REST confirm, or REST ${REST_FALLBACK_TICKS} strikes if WS stale)`);
             for (const w of watch) {
               log(`  ${w.symbol} ${w.side.toUpperCase()} ref=${w.refEntry} elimLine=${w.elimLine} score=${w.score.toFixed(2)}`);
             }
@@ -1008,10 +865,13 @@ jobs:
               w.elimReason = reason;
               log(`  ❌ ${tag}${w.symbol} ${w.side.toUpperCase()} ELIMINATED @ ${price} reason=${reason} maxAdverse=${w.maxAdversePct.toFixed(3)}%`);
             };
-            const symbols = watch.map(w => w.symbol);
-            const wsCandidates = feed.endpoints(symbols);
+            const streams = watch.map(w => `${w.symbol.toLowerCase()}@bookTicker`).join('/');
+            const wsCandidates = [
+              `${BINANCE_WS_BASE}/stream?streams=${streams}`,
+              `${BINANCE_WS_BASE}/public/stream?streams=${streams}`
+            ];
             let ws = null, wsAlive = false, pingTimer = null, wsEverConnected = false;
-            let wsIdx = 0, wsRawTotal = 0, wsDataConn = 0, wsConnClosed = false, wsStartedAt = 0;
+            let wsIdx = 0, wsRawTotal = 0, wsConnRaw = 0, wsConnClosed = false, wsStartedAt = 0;
             let wsReconnects = 0, wsNoDataWarned = false;
             const closeWs = () => {
               if (pingTimer) { clearInterval(pingTimer); pingTimer = null; }
@@ -1020,8 +880,8 @@ jobs:
             };
             const openWs = () => {
               const url = wsCandidates[wsIdx];
-              wsDataConn = 0; wsConnClosed = false; wsAlive = false; wsStartedAt = Date.now();
-              log(`  ${tag}WS connecting (${feed.name} endpoint ${wsIdx + 1}/${wsCandidates.length}, host ${hostOf(url)}, ${watch.length} symbol(s))`);
+              wsConnRaw = 0; wsConnClosed = false; wsAlive = false; wsStartedAt = Date.now();
+              log(`  ${tag}WS connecting (endpoint ${wsIdx + 1}/${wsCandidates.length}): ${url.replace(/\?.*$/, '')}?streams=<${watch.length} bookTicker streams>`);
               let mine;
               try { mine = new WebSocket(url); }
               catch (e) { log(`  ${tag}WS setup failed:`, e?.message); wsConnClosed = true; return; }
@@ -1029,12 +889,8 @@ jobs:
               mine.on('open', () => {
                 if (mine !== ws) return;
                 wsAlive = true; wsEverConnected = true;
-                log(`  ${tag}WS connected (${feed.name}), subscribing to ${watch.length} symbol(s)`);
-                try { feed.onOpen(mine, symbols); }
-                catch (e) { log(`  ${tag}WS subscribe failed:`, e?.message); }
-                pingTimer = setInterval(() => {
-                  try { if (feed.pingFrame) mine.send(feed.pingFrame()); else mine.ping(); } catch {}
-                }, 20000);
+                log(`  ${tag}WS connected (Binance), subscribed to ${watch.length} symbol(s)`);
+                pingTimer = setInterval(() => { try { mine.ping(); } catch {} }, 20000);
               });
               mine.on('unexpected-response', (req, res) => {
                 if (mine !== ws) return;
@@ -1042,13 +898,11 @@ jobs:
               });
               mine.on('message', (raw) => {
                 if (mine !== ws) return;
-                wsRawTotal++;
-                const text = raw.toString();
-                if (wsRawTotal === 1) log(`  ${tag}WS first raw frame: ${text.slice(0, 300)}`);
-                let d;
-                try { d = feed.parse(text); } catch { return; }
+                wsRawTotal++; wsConnRaw++;
+                if (wsRawTotal === 1) log(`  ${tag}WS first raw message: ${raw.toString().slice(0, 300)}`);
+                let msg; try { msg = JSON.parse(raw.toString()); } catch { return; }
+                const d = (msg && msg.data) ? msg.data : msg;
                 if (!d || !d.s) return;
-                wsDataConn++;
                 const w = byId.get(d.s);
                 if (!w || w.eliminated) return;
                 w.wsMsgs++;
@@ -1062,17 +916,14 @@ jobs:
                   ? (w.wsCache.bid || w.wsCache.last)
                   : (w.wsCache.ask || w.wsCache.last);
                 if (!(trigger > 0)) return;
-                // universe: Binance measured from its own first trigger; worker flow: from the shared ref
-                if (U && !(w.wsRefPx > 0)) w.wsRefPx = trigger;
-                const refPx = U ? w.wsRefPx : w.refEntry;
                 const adverse = w.side === 'long'
-                  ? (refPx - trigger) / refPx * 100
-                  : (trigger - refPx) / refPx * 100;
+                  ? (w.refEntry - trigger) / w.refEntry * 100
+                  : (trigger - w.refEntry) / w.refEntry * 100;
                 if (adverse > w.maxAdversePct) w.maxAdversePct = adverse;
                 if (-adverse > w.maxFavorablePct) w.maxFavorablePct = -adverse;
                 if (adverse >= ARTIFICIAL_SL_PCT) {
                   const now = Date.now();
-                  if (now - w.wsLastStrikeAt >= strikeGapMs) {
+                  if (now - w.wsLastStrikeAt >= WS_STRIKE_GAP_MS) {
                     w.wsStrikes++;
                     w.wsLastStrikeAt = now;
                     w.wsBreachPrice = trigger;
@@ -1090,18 +941,18 @@ jobs:
               mine.on('close', (code) => {
                 if (mine !== ws) return;
                 wsAlive = false; wsConnClosed = true;
-                log(`  ${tag}WS closed (code=${code}, data messages on this connection=${wsDataConn})`);
+                log(`  ${tag}WS closed (code=${code}, raw messages on this connection=${wsConnRaw})`);
               });
             };
             const maintainWs = () => {
               const idle = Date.now() - wsStartedAt;
-              if (wsDataConn === 0 && idle > WS_FIRST_MSG_TIMEOUT_MS) {
+              if (wsConnRaw === 0 && idle > WS_FIRST_MSG_TIMEOUT_MS) {
                 if (wsIdx < wsCandidates.length - 1) {
                   log(`  ${tag}WS: no data for ${Math.round(idle / 1000)}s on endpoint ${wsIdx + 1} — switching to endpoint ${wsIdx + 2}`);
                   closeWs(); wsIdx++; openWs();
                 } else if (!wsNoDataWarned) {
                   wsNoDataWarned = true;
-                  log(`  ${tag}WS: NO DATA on any endpoint — continuing REST-only${U ? ' (universe: no candidate can be WS-verified, so nothing will be pushed)' : ' (eliminations use REST fallback)'}`);
+                  log(`  ${tag}WS: NO DATA on any endpoint — continuing REST-only (eliminations use REST fallback)`);
                 }
               } else if (wsConnClosed && wsReconnects < WS_MAX_RECONNECTS && idle > 3000) {
                 wsReconnects++;
@@ -1114,11 +965,11 @@ jobs:
             const endAt = Date.now() + watchMin * 60e3;
             while (true) {
               let full = null;
-              try { full = await restPoll(); } catch (e) { log(`  ${tag}REST poll warn:`, e?.message); }
+              try { full = await getAllTickersFull(); } catch (e) { log(`  ${tag}REST poll warn:`, e?.message); }
               const remainingNow = Math.max(0, Math.round((endAt - Date.now()) / 1000));
               if (full) {
                 polls++;
-                log(`  ${tag}── poll #${polls} | ${remainingNow}s left | WS ${wsAlive ? 'alive' : 'DOWN'} (frames total=${wsRawTotal}) | active ${watch.filter(x => !x.eliminated).length}/${watch.length} ──`);
+                log(`  ${tag}── poll #${polls} | ${remainingNow}s left | WS ${wsAlive ? 'alive' : 'DOWN'} (raw msgs total=${wsRawTotal}) | active ${watch.filter(x => !x.eliminated).length}/${watch.length} ──`);
                 for (const w of watch) {
                   if (w.eliminated) continue;
                   const t = full[w.symbol];
@@ -1134,17 +985,6 @@ jobs:
                   const restBreach = adverseRest >= ARTIFICIAL_SL_PCT;
                   const wsAgeMs = w.wsCache ? Date.now() - w.wsCache.ts : null;
                   const wsStale = !wsAlive || !w.wsCache || (wsAgeMs > WS_STALE_MS);
-                  // universe: Binance vs Bybit mid gap (informational, flagged when large)
-                  let gapTxt = '';
-                  if (U && w.wsCache && wsAgeMs <= WS_STALE_MS && w.wsCache.bid > 0 && w.wsCache.ask > 0 && t.bid > 0 && t.ask > 0) {
-                    const bnMid = (w.wsCache.bid + w.wsCache.ask) / 2;
-                    const byMid = (t.bid + t.ask) / 2;
-                    const gapBps = (bnMid / byMid - 1) * 1e4;
-                    w.gapPolls++;
-                    if (Math.abs(gapBps) > w.gapMaxAbsBps) w.gapMaxAbsBps = Math.abs(gapBps);
-                    if (Math.abs(gapBps) > UNI_GAP_FLAG_BPS) w.gapFlagPolls++;
-                    gapTxt = ` gap(bn-by)=${gapBps.toFixed(1)}bps${Math.abs(gapBps) > UNI_GAP_FLAG_BPS ? ' FLAG' : ''}`;
-                  }
                   w.tickLog.push({
                     t: exchISO(),
                     rest: { bid: t.bid, ask: t.ask, last: t.last, adversePct: +adverseRest.toFixed(4) },
@@ -1153,15 +993,7 @@ jobs:
                   });
                   if (w.tickLog.length > TICKLOG_CAP) w.tickLog.shift();
                   let decision = 'ok';
-                  if (U) {
-                    if (restBreach && w.wsBreachPending) {
-                      decision = 'ELIMINATE (cross_venue_confirmed)';
-                    } else if (restBreach) {
-                      decision = `Bybit REST breach, waiting for Binance WS confirm (wsStrikes ${w.wsStrikes}/${DEBOUNCE_TICKS})`;
-                    } else if (w.wsBreachPending) {
-                      decision = 'Binance WS breach NOT confirmed by Bybit REST (no elimination)';
-                    }
-                  } else if (restBreach && w.wsBreachPending) {
+                  if (restBreach && w.wsBreachPending) {
                     decision = 'ELIMINATE (dual_source_confirmed)';
                   } else if (restBreach && wsStale) {
                     w.restStrikes++;
@@ -1173,12 +1005,9 @@ jobs:
                     if (w.restStrikes) decision = 'REST back inside limit, restStrikes reset';
                     w.restStrikes = 0;
                   }
-                  log(`    ${w.symbol} ${w.side.toUpperCase()} rest[bid=${t.bid} ask=${t.ask} last=${t.last}] trigger=${restTrigger} adverse=${adverseRest.toFixed(3)}% | ws[${w.wsCache ? `bid=${w.wsCache.bid} ask=${w.wsCache.ask} age=${(wsAgeMs / 1000).toFixed(1)}s msgs=${w.wsMsgs}` : 'no data'}] strikes=${w.wsStrikes} pending=${w.wsBreachPending} stale=${wsStale}${gapTxt} | maxAdv=${w.maxAdversePct.toFixed(3)}% maxFav=${w.maxFavorablePct.toFixed(3)}% | ${decision}`);
+                  log(`    ${w.symbol} ${w.side.toUpperCase()} rest[bid=${t.bid} ask=${t.ask} last=${t.last}] trigger=${restTrigger} adverse=${adverseRest.toFixed(3)}% | ws[${w.wsCache ? `bid=${w.wsCache.bid} ask=${w.wsCache.ask} age=${(wsAgeMs / 1000).toFixed(1)}s msgs=${w.wsMsgs}` : 'no data'}] strikes=${w.wsStrikes} pending=${w.wsBreachPending} stale=${wsStale} | maxAdv=${w.maxAdversePct.toFixed(3)}% maxFav=${w.maxFavorablePct.toFixed(3)}% | ${decision}`);
                   if (decision.startsWith('ELIMINATE')) {
-                    const reason = decision.includes('cross_venue') ? 'cross_venue_confirmed'
-                      : decision.includes('dual') ? 'dual_source_confirmed'
-                      : 'rest_only_fallback_ws_unavailable';
-                    eliminate(w, restTrigger, reason);
+                    eliminate(w, restTrigger, decision.includes('dual') ? 'dual_source_confirmed' : 'rest_only_fallback_ws_unavailable');
                   }
                 }
               } else {
@@ -1191,21 +1020,14 @@ jobs:
               await sleep(Math.min(POLL_MS, remaining));
             }
             closeWs();
-            if (U) {
-              for (const w of watch) {
-                const ageS = w.wsCache ? (Date.now() - w.wsCache.ts) / 1000 : null;
-                w.wsAgeEndS = ageS;
-                w.wsVerified = w.wsMsgs >= UNI_WS_MIN_MSGS && ageS !== null && ageS * 1000 <= UNI_WS_FRESH_MS;
-              }
-            }
-            log(`${tag}Watch finished (${polls} REST confirmations, feed=${feed.name}, WS ever connected=${wsEverConnected}, WS frames=${wsRawTotal}, endpoint used=${wsIdx + 1}/${wsCandidates.length})`);
+            log(`${tag}Watch finished (${polls} REST confirmations, WS ever connected=${wsEverConnected}, WS raw messages=${wsRawTotal}, endpoint used=${wsIdx + 1}/${wsCandidates.length})`);
             for (const w of watch) {
-              log(`  ${w.eliminated ? '❌' : '✅'} ${w.symbol} ${w.side.toUpperCase()} ref=${w.refEntry} last=${w.last} maxAdverse=${w.maxAdversePct.toFixed(3)}% maxFavorable=${w.maxFavorablePct.toFixed(3)}% wsMsgs=${w.wsMsgs}${U ? ` wsVerified=${w.wsVerified} gapMax=${w.gapMaxAbsBps.toFixed(1)}bps gapFlagPolls=${w.gapFlagPolls}/${w.gapPolls}` : ''} reason=${w.elimReason || '-'}`);
+              log(`  ${w.eliminated ? '❌' : '✅'} ${w.symbol} ${w.side.toUpperCase()} ref=${w.refEntry} last=${w.last} maxAdverse=${w.maxAdversePct.toFixed(3)}% maxFavorable=${w.maxFavorablePct.toFixed(3)}% wsMsgs=${w.wsMsgs} reason=${w.elimReason || '-'}`);
             }
             return { watch, polls, wsConnected: wsEverConnected, wsRawTotal };
           }
           // ================================================================
-          //  UNIVERSE PASS (shared-only; replaces worker flow when UNIVERSE_SCAN=on)
+          //  UNIVERSE PASS (replaces worker flow when UNIVERSE_SCAN=on)
           // ================================================================
           async function runUniversePass() {
             const res = {
@@ -1216,38 +1038,32 @@ jobs:
               adverseGuardDropped: [],
               live: null, universe: null
             };
-            step(`[UNIVERSE] STEP 2: Shared universe (Bybit linear ∩ Binance USDT perps)`);
-            let uni, binSet;
-            try { uni = await loadBybitUniverse(); }
-            catch (e) { log('FATAL universe: Bybit instruments-info failed:', e?.message); res.status = 'universe_load_failed'; return res; }
-            try { binSet = await loadBinancePerpetuals(); }
-            catch (e) { log('FATAL universe: Binance exchangeInfo failed:', e?.message); res.status = 'universe_load_failed'; return res; }
-            const bybitList = uni.symbols;
-            const bybitSet = new Set(bybitList);
-            const tickSize = uni.tick;
-            const universe = bybitList.filter(s => binSet.has(s));
-            const bybitOnly = bybitList.length - universe.length;
-            const binanceOnly = [...binSet].filter(s => !bybitSet.has(s)).length;
-            log(`Bybit USDT linear perpetuals (TRADING): ${bybitList.length}`);
-            log(`Binance USDT perpetuals (TRADING): ${binSet.size}`);
-            log(`Shared (both venues): ${universe.length} | Bybit-only: ${bybitOnly} | Binance-only: ${binanceOnly}`);
+            step('[UNIVERSE] STEP 2: Load USDT perpetual universe');
+            let info;
+            try { info = await fetchRetry(`${BINANCE_PUBLIC}/fapi/v1/exchangeInfo`, 3, 800); }
+            catch (e) { log('FATAL universe: exchangeInfo failed:', e?.message); res.status = 'universe_load_failed'; return res; }
+            const universe = (Array.isArray(info?.symbols) ? info.symbols : [])
+              .filter(s => s.status === 'TRADING' && s.quoteAsset === 'USDT' && s.contractType === 'PERPETUAL')
+              .map(s => s.symbol);
+            log(`Universe: ${universe.length} TRADING USDT perpetuals`);
             if (!universe.length) { res.status = 'universe_empty'; return res; }
-            step('[UNIVERSE] STEP 3: Bybit tickers (last price + 24h turnover, one call)');
-            let tmap = {};
-            try { tmap = await getBybitTickersMap(); }
-            catch (e) { log('FATAL universe: tickers failed:', e?.message); res.status = 'universe_ticker_failed'; return res; }
-            log(`Tickers loaded: ${Object.keys(tmap).length}`);
-            step(`[UNIVERSE] STEP 4: 5m klines (${UNI_KLINE_LIMIT} candles) + score for ${universe.length} shared symbols (budget ${Math.round(UNI_SCAN_BUDGET_MS / 60000)} min)`);
+
+            step('[UNIVERSE] STEP 3: 24h tickers (price + quote volume)');
+            let t24;
+            try { t24 = await fetchRetry(`${BINANCE_PUBLIC}/fapi/v1/ticker/24hr`, 3, 800); }
+            catch (e) { log('FATAL universe: ticker/24hr failed:', e?.message); res.status = 'universe_ticker_failed'; return res; }
+            const tmap = {};
+            for (const t of Array.isArray(t24) ? t24 : []) {
+              const last = +t.lastPrice, qv = +t.quoteVolume;
+              if (last > 0) tmap[t.symbol] = { last, quoteVol: qv > 0 ? qv : 0 };
+            }
+            log(`24h tickers loaded: ${Object.keys(tmap).length}`);
+
+            step(`[UNIVERSE] STEP 4: 5m klines (${UNI_KLINE_LIMIT} candles) + score for ${universe.length} symbols`);
             const scored = [];
-            const skip = { no_ticker: 0, no_klines: 0, few_candles: 0, flat_5_candles: 0, unscanned_budget: 0 };
+            const skip = { no_ticker: 0, no_klines: 0, few_candles: 0, flat_5_candles: 0 };
             let done = 0, lastLog = 0;
-            const scanStart = Date.now();
             for (let i = 0; i < universe.length; i += UNI_CONC) {
-              if (Date.now() - scanStart > UNI_SCAN_BUDGET_MS) {
-                skip.unscanned_budget = universe.length - done;
-                log(`  scan budget reached after ${done}/${universe.length} symbols — ${skip.unscanned_budget} not scored`);
-                break;
-              }
               const batch = universe.slice(i, i + UNI_CONC);
               await Promise.all(batch.map(async sym => {
                 const tk = tmap[sym];
@@ -1265,9 +1081,9 @@ jobs:
               }
               await sleep(UNI_BATCH_SLEEP_MS);
             }
-            log(`Scan time: ${Math.round((Date.now() - scanStart) / 1000)}s`);
             scored.sort((a, b) => b.score - a.score);
             log(`Scored ${scored.length}/${universe.length} | skipped: ${J(skip, 300)}`);
+
             log('');
             log('Rank | Symbol        | Side  | Score  | Trend  | PRange | POpp  | History (n, rate) | Vol   | Exh   | Net bps   | Eff   | Same');
             log('-----|---------------|-------|--------|--------|--------|-------|-------------------|-------|-------|-----------|-------|-----');
@@ -1276,6 +1092,7 @@ jobs:
               const hist = `n=${s.histTotal} rate=${s.histRate === null ? 'n/a' : (s.histRate * 100).toFixed(0) + '%'}`;
               log(`${String(i + 1).padEnd(4)} | ${s.symbol.padEnd(13)} | ${s.side.padEnd(5)} | ${String(s.score).padEnd(6)} | ${String(c.trend).padEnd(6)} | ${String(c.priorRange).padEnd(6)} | ${String(c.priorOpp).padEnd(5)} | ${hist.padEnd(17)} | ${String(c.volume).padEnd(5)} | ${String(c.exhaustion).padEnd(5)} | ${String(s.netBps).padEnd(9)} | ${String(s.eff).padEnd(5)} | ${s.sameDir}/5`);
             });
+
             step('[UNIVERSE] STEP 4b: Cooldown filter (kept on)');
             const afterCd = [];
             for (const s of scored) {
@@ -1286,20 +1103,20 @@ jobs:
               afterCd.push(s);
             }
             log(`After cooldown: ${afterCd.length} of ${scored.length}`);
-            step(`[UNIVERSE] STEP 5: Watch top ${UNIVERSE_POOL} for ${UNIVERSE_WATCH_MIN} min (Binance WS + Bybit REST cross-check, artificial SL ${ARTIFICIAL_SL_PCT}%)`);
+
+            step(`[UNIVERSE] STEP 5: Watch top ${UNIVERSE_POOL} for ${UNIVERSE_WATCH_MIN} min (artificial SL ${ARTIFICIAL_SL_PCT}%)`);
             const pool = afterCd.slice(0, UNIVERSE_POOL).map(s => ({
               symbol: s.symbol,
               side: s.side,
               primarySide: s.side,
               score: s.score,
               currentPrice: s.currentPrice,
-              tick: tickSize[s.symbol] || 0,
               ticker: null,
               live: null,
               u: s
             }));
             log(`Watch pool: ${pool.length} of ${afterCd.length} eligible`);
-            pool.forEach((p, i) => log(`  #${i + 1} ${p.symbol} ${p.side.toUpperCase()} score=${p.score} tick=${p.tick || 'n/a'} bybitRef=${p.currentPrice}`));
+            pool.forEach((p, i) => log(`  #${i + 1} ${p.symbol} ${p.side.toUpperCase()} score=${p.score}`));
             res.commonSymbols = scored.map(s => s.symbol);
             res.candidates = afterCd;
             res.pool = pool;
@@ -1311,48 +1128,32 @@ jobs:
               quote_vol: s.quoteVol, components: s.components
             }));
             res.universe = {
-              source: UNIVERSE_SOURCE,
-              watch_feed: UNIVERSE_WATCH_FEED,
-              cross_check: UNIVERSE_CROSS_CHECK,
-              bybit_count: bybitList.length,
-              binance_count: binSet.size,
-              shared_count: universe.length,
               size: universe.length,
               scored: scored.length,
               skipped: skip,
               ranking_top50: res.rows.slice(0, 50)
             };
+
             if (!pool.length) {
               log('Nothing to watch (no eligible universe candidates).');
               res.status = 'no_universe_candidates';
               return res;
             }
-            const { watch, polls, wsConnected, wsRawTotal } = await runWatchPhase(
-              pool, '[UNIVERSE] ', UNIVERSE_WATCH_MIN, BINANCE_FEED,
-              { universe: true, restPoll: getBybitTickersMap }
-            );
+            const { watch, polls, wsConnected, wsRawTotal } = await runWatchPhase(pool, '[UNIVERSE] ', UNIVERSE_WATCH_MIN);
             res.watch = watch;
             res.watchMeta = { polls, wsConnected, wsRawTotal: wsRawTotal || 0 };
-            step('[UNIVERSE] STEP 6: WS-verified survivors + cooldown + top N');
+
+            step('[UNIVERSE] STEP 6: Survivors + cooldown + top N');
             log('Bypassed in universe mode: open-position check, position recheck, max-adverse guard, pair gate, reverse, hedge.');
-            for (const w of watch) {
-              let state;
-              if (w.eliminated) state = `ELIMINATED (${w.elimReason})`;
-              else if (!(w.last > 0)) state = 'DROPPED (no valid last price)';
-              else if (!w.wsVerified) state = `DROPPED (not WS-verified: wsMsgs=${w.wsMsgs}, need >= ${UNI_WS_MIN_MSGS}; WS age at end=${w.wsAgeEndS === null ? 'n/a' : w.wsAgeEndS.toFixed(0) + 's'}, need <= ${UNI_WS_FRESH_MS / 1000}s)`;
-              else state = 'SURVIVES (WS-verified)';
-              log(`  ${w.symbol} ${w.side.toUpperCase()}: ${state} maxAdv=${w.maxAdversePct.toFixed(3)}% maxFav=${w.maxFavorablePct.toFixed(3)}% wsMsgs=${w.wsMsgs} gapMax=${w.gapMaxAbsBps.toFixed(1)}bps`);
-            }
             const survivors = watch
-              .filter(w => !w.eliminated && w.last > 0 && w.wsVerified)
+              .filter(w => !w.eliminated && w.last > 0)
               .sort((a, b) => b.score - a.score);
             res.survivors = survivors;
-            log(`WS-verified survivors: ${survivors.length} of ${watch.length}`);
-            if (!survivors.length) {
-              res.status = 'no_ws_verified_survivors';
-              log('No WS-verified survivors: nothing pushed. REST-only survivors are never pushed.');
-              return res;
+            for (const w of watch) {
+              log(`  ${w.symbol} ${w.side.toUpperCase()}: ${w.eliminated ? `ELIMINATED (${w.elimReason})` : 'SURVIVES'} maxAdv=${w.maxAdversePct.toFixed(3)}% maxFav=${w.maxFavorablePct.toFixed(3)}%`);
             }
+            log(`Survivors: ${survivors.length} of ${watch.length}`);
+
             let eligible = survivors;
             if (IS_ENABLE_COOLDOWN) {
               eligible = survivors.filter(c => {
@@ -1366,12 +1167,13 @@ jobs:
             const top = eligible.slice(0, UNIVERSE_TOP_N);
             log(`Eligible: ${eligible.length} | Selected (top ${UNIVERSE_TOP_N}): ${top.length}`);
             eligible.forEach((c, i) => log(`  #${i + 1} ${c.symbol} ${c.side.toUpperCase()} score=${c.score.toFixed(2)} ${i < UNIVERSE_TOP_N ? '-> SELECTED' : '-> cut by topN'}`));
+
             log('Building ideas:');
             const finalIdeas = [];
             for (const c of top) {
               const idea = buildUniverseIdea(c);
               finalIdeas.push(idea);
-              log(`  + ${idea.symbol} ${idea.side.toUpperCase()} entry=${idea.entry} tp=${idea.tp_abs} sl=${idea.sl_abs} rrr=${idea.rrr} tick=${idea.tick_size ?? 'n/a'} score=${idea.score_bps} ws_verified=${idea.ws_verified}`);
+              log(`  + ${idea.symbol} ${idea.side.toUpperCase()} entry=${idea.entry} tp=${idea.tp_abs} sl=${idea.sl_abs} rrr=${idea.rrr} score=${idea.score_bps}`);
             }
             if (!finalIdeas.length) log('  (no ideas built)');
             res.finalIdeas = finalIdeas;
@@ -1532,7 +1334,7 @@ jobs:
             res.pool = pool;
             log(`Watch pool: ${pool.length} candidate(s) of ${candidates.length}`);
             step(`${tag}STEP 6: Watch phase (${WATCH_MIN} min, artificial SL ${ARTIFICIAL_SL_PCT}%, dual-source confirm)`);
-            const { watch, polls, wsConnected, wsRawTotal } = await runWatchPhase(pool, tag, WATCH_MIN, BINANCE_FEED);
+            const { watch, polls, wsConnected, wsRawTotal } = await runWatchPhase(pool, tag);
             res.watch = watch;
             res.watchMeta = { polls, wsConnected, wsRawTotal: wsRawTotal || 0 };
             step(`${tag}STEP 7: Select top N from survivors`);
@@ -1723,7 +1525,7 @@ jobs:
           else if (isReverseActive) log('  Reverse ON: ideas were flipped before watch; no post-watch reverse/margin step.');
           else log(`  Reverse off: ${finalIdeas.length} idea(s) pass through unchanged.`);
           log('');
-          log(`Final ideas to push: ${pushIdeas.length} (before reverse: ${finalIdeas.length})${IS_UNIVERSE_SCAN ? ' [UNIVERSE SHARED · Bybit exec · Binance WS verified]' : ''}${fallbackUsed ? ' (from fallback)' : ''}${LIVE_MODE ? ` [LIVE SOURCE${IS_PAIR_GATE ? ' + PAIR GATE' : ''}]` : ''}${isReverseActive ? ` [REVERSE MODE ON (${IS_ADAPTIVE_REVERSE ? 'ADAPTIVE' : 'MANUAL'}), applied before watch]` : ''}${IS_MAX_ADVERSE_GUARD ? ' [MAX-ADVERSE-GUARD ON]' : ''}`);
+          log(`Final ideas to push: ${pushIdeas.length} (before reverse: ${finalIdeas.length})${IS_UNIVERSE_SCAN ? ' [UNIVERSE SCAN]' : ''}${fallbackUsed ? ' (from fallback)' : ''}${LIVE_MODE ? ` [LIVE SOURCE${IS_PAIR_GATE ? ' + PAIR GATE' : ''}]` : ''}${isReverseActive ? ` [REVERSE MODE ON (${IS_ADAPTIVE_REVERSE ? 'ADAPTIVE' : 'MANUAL'}), applied before watch]` : ''}${IS_MAX_ADVERSE_GUARD ? ' [MAX-ADVERSE-GUARD ON]' : ''}`);
           if (isReverseActive && reverseSkippedSymbols.length) {
             log(`Reverse-skip dropped ${reverseSkippedSymbols.length} symbol(s): ${reverseSkippedSymbols.map(s => s.symbol).join(', ')}`);
           }
@@ -1731,11 +1533,10 @@ jobs:
             log(`  #${n + 1} ${i.symbol} ${i.side.toUpperCase()} entry=${i.entry} tp=${i.tp_abs} sl=${i.sl_abs} score=${i.score_bps} livePnl=${i.live_pnl ?? 'n/a'} closedLegPnl=${i.closed_leg_pnl ?? 'n/a'}${i.hedge_leg ? ' (hedge leg)' : ''}`);
           });
           step('FUNNEL SUMMARY');
-          log(`  Mode                       : ${IS_UNIVERSE_SCAN ? `UNIVERSE SHARED (scoring ${UNIVERSE_SOURCE}, watch ${UNIVERSE_WATCH_FEED})` : 'WORKER FLOW'}`);
+          log(`  Mode                       : ${IS_UNIVERSE_SCAN ? 'UNIVERSE SCAN' : 'WORKER FLOW'}`);
           if (IS_UNIVERSE_SCAN) {
-            log(`  Bybit / Binance perps      : ${result.universe?.bybit_count ?? 0} / ${result.universe?.binance_count ?? 0}`);
-            log(`  Shared universe            : ${result.universe?.shared_count ?? 0}`);
-            log(`  Shared scored              : ${result.universe?.scored ?? 0}`);
+            log(`  Universe size              : ${result.universe?.size ?? 0}`);
+            log(`  Universe scored            : ${result.universe?.scored ?? 0}`);
           } else {
             log(`  Open positions at start    : ${initialOpenCount}`);
             log(`  Open positions after watch : ${positions.length}`);
@@ -1744,11 +1545,10 @@ jobs:
             log(`  Live positions considered  : ${result.live.considered.length}`);
             log(`  Passed ${IS_PAIR_GATE ? 'pair gate' : 'side check'}${' '.repeat(IS_PAIR_GATE ? 11 : 9)}: ${result.live.selected.length}`);
           }
-          log(`  Symbols priced/scored      : ${IS_UNIVERSE_SCAN ? (result.universe?.scored ?? 0) : rows.length}`);
+          log(`  Symbols priced/scored      : ${rows.length}`);
           log(`  Candidates                 : ${candidates.length}`);
           log(`  Watch pool                 : ${pool.length}`);
           log(`  Alive after watch          : ${watch.filter(w => !w.eliminated).length}`);
-          if (IS_UNIVERSE_SCAN) log(`  WS-verified (not elim.)    : ${watch.filter(w => !w.eliminated && w.wsVerified).length}`);
           log(`  Survivors (after checks)   : ${survivors.length}${IS_MAX_ADVERSE_GUARD ? ` (guard dropped ${adverseGuardDropped.length})` : ''}`);
           log(`  Ideas built                : ${finalIdeas.length}`);
           log(`  Ideas after reverse        : ${pushIdeas.length}`);
@@ -1764,8 +1564,6 @@ jobs:
             status: result.status,
             universe_scan: IS_UNIVERSE_SCAN,
             universe: result.universe || null,
-            watch_feed: IS_UNIVERSE_SCAN ? UNIVERSE_WATCH_FEED : BINANCE_FEED.name,
-            cross_check: IS_UNIVERSE_SCAN ? UNIVERSE_CROSS_CHECK : null,
             worker_mode: IS_UNIVERSE_SCAN ? 'bypassed' : WORKER_MODE,
             live_source: LIVE_MODE,
             pair_gate: IS_PAIR_GATE,
@@ -1798,8 +1596,8 @@ jobs:
               ws_connected: watchMeta.wsConnected,
               ws_raw_messages: watchMeta.wsRawTotal,
               debounce_ticks: DEBOUNCE_TICKS,
-              ws_strike_gap_ms: IS_UNIVERSE_SCAN ? UNI_STRIKE_GAP_MS : WS_STRIKE_GAP_MS,
-              rest_fallback_ticks: IS_UNIVERSE_SCAN ? null : REST_FALLBACK_TICKS,
+              ws_strike_gap_ms: WS_STRIKE_GAP_MS,
+              rest_fallback_ticks: REST_FALLBACK_TICKS,
               ws_stale_ms: WS_STALE_MS,
               server_offset_ms: +serverOffsetMs.toFixed(0)
             },
@@ -1815,15 +1613,9 @@ jobs:
               ref_entry: w.refEntry,
               elim_line: w.elimLine,
               last: w.last,
-              tick_size: w.tick || null,
               max_adverse_pct: +w.maxAdversePct.toFixed(3),
               max_favorable_pct: +w.maxFavorablePct.toFixed(3),
               ws_messages: w.wsMsgs,
-              ws_verified: IS_UNIVERSE_SCAN ? w.wsVerified : null,
-              ws_ref_px: IS_UNIVERSE_SCAN ? (w.wsRefPx ?? null) : null,
-              ws_age_end_s: IS_UNIVERSE_SCAN && w.wsAgeEndS !== null ? +w.wsAgeEndS.toFixed(1) : null,
-              gap_max_abs_bps: IS_UNIVERSE_SCAN && w.gapPolls ? +w.gapMaxAbsBps.toFixed(1) : null,
-              gap_flag_polls: IS_UNIVERSE_SCAN && w.gapPolls ? `${w.gapFlagPolls}/${w.gapPolls}` : null,
               eliminated: w.eliminated,
               elim_price: w.elimPrice,
               elim_at: w.elimAt,
@@ -1835,16 +1627,9 @@ jobs:
             pushed: pushedNext,
             config: {
               universe_scan: IS_UNIVERSE_SCAN,
-              universe_source: UNIVERSE_SOURCE,
-              universe_watch_feed: UNIVERSE_WATCH_FEED,
-              universe_cross_check: UNIVERSE_CROSS_CHECK,
               universe_top_n: UNIVERSE_TOP_N,
               universe_watch_min: UNIVERSE_WATCH_MIN,
               universe_pool: UNIVERSE_POOL,
-              universe_scan_budget_min: Math.round(UNI_SCAN_BUDGET_MS / 60000),
-              universe_ws_min_msgs: UNI_WS_MIN_MSGS,
-              universe_ws_fresh_ms: UNI_WS_FRESH_MS,
-              universe_gap_flag_bps: UNI_GAP_FLAG_BPS,
               worker_mode: WORKER_MODE,
               live_source: LIVE_MODE,
               pair_gate: IS_PAIR_GATE,
@@ -1874,9 +1659,6 @@ jobs:
               meta: {
                 origin: 'github_actions_analyzer', version: VERSION,
                 universe_scan: IS_UNIVERSE_SCAN,
-                universe_source: IS_UNIVERSE_SCAN ? UNIVERSE_SOURCE : null,
-                universe_watch_feed: IS_UNIVERSE_SCAN ? UNIVERSE_WATCH_FEED : null,
-                universe_cross_check: IS_UNIVERSE_SCAN ? UNIVERSE_CROSS_CHECK : null,
                 worker_regime: regime, worker_mode: IS_UNIVERSE_SCAN ? 'bypassed' : WORKER_MODE,
                 live_source: LIVE_MODE, pair_gate: IS_PAIR_GATE,
                 hedge: IS_HEDGE, reverse: isReverseActive,
@@ -1912,8 +1694,6 @@ jobs:
                 score_bps: idea.score_bps,
                 watch_max_adverse_pct: idea.watch_max_adverse_pct,
                 watch_max_favorable_pct: idea.watch_max_favorable_pct,
-                ws_verified: idea.ws_verified ?? null,
-                watch_feed: idea.watch_feed ?? null,
                 reasons: idea.reasons.map(r => ({ factor: 'trend', value: r, contribution: 0 })),
                 reasons_text: idea.reasons
               }))
@@ -1991,12 +1771,10 @@ jobs:
             }
           } else if (pushIdeas.length === 0) {
             // ----------------------------------------------------------------
-            //  NO IDEAS — trigger retry workflow dispatch (kept from v4.9)
+            //  NO IDEAS — trigger retry workflow dispatch
             // ----------------------------------------------------------------
             step('STEP 10: Push');
-            log(IS_UNIVERSE_SCAN
-              ? `No WS-verified ideas this run (status=${result.status}). Nothing pushed; Gist records the reason.`
-              : 'No new ideas to push.');
+            log('No new ideas to push.');
             await triggerRetryDispatch();
           } else {
             step('STEP 10: Push');
