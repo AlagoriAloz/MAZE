@@ -29,6 +29,8 @@ jobs:
       MIN_MOVE_BPS: ${{ vars.ANALYZER_MIN_MOVE_BPS }}
       WATCH_MIN: ${{ vars.ANALYZER_WATCH_MIN || vars.WATCH_MIN }}
       ARTIFICIAL_SL_PCT: ${{ vars.ANALYZER_ARTIFICIAL_SL_PCT || vars.ARTIFICIAL_SL_PCT }}
+      WS_SOLO_MULT: ${{ vars.ANALYZER_WS_SOLO_MULT || vars.WS_SOLO_MULT }}
+      WS_STICKY_REST_FRAC: ${{ vars.ANALYZER_WS_STICKY_REST_FRAC || vars.WS_STICKY_REST_FRAC }}
       WATCH_POOL: ${{ vars.ANALYZER_WATCH_POOL || vars.WATCH_POOL }}
       PNL_LIMIT: ${{ vars.ANALYZER_PNL_LIMIT || vars.PNL_LIMIT }}
       WORKER_MODE: ${{ vars.ANALYZER_WORKER_MODE || vars.WORKER_MODE }}
@@ -67,7 +69,7 @@ jobs:
           'use strict';
           const crypto = require('crypto');
           const WebSocket = require('ws');
-          const VERSION = '4.9.0';
+          const VERSION = '4.9.1';
           const UA = `trend-analyzer/${VERSION}`;
           const log = (...a) => console.log('[analyzer]', ...a);
           const J = (o, n = 400) => { let s; try { s = JSON.stringify(o); } catch { s = String(o); } return s && s.length > n ? s.slice(0, n) + '…' : s; };
@@ -94,6 +96,10 @@ jobs:
           const WATCH_MIN = Math.max(0, Math.min(15, Number(process.env.WATCH_MIN || '3')));
           const ARTIFICIAL_SL_PCT = Math.max(0.01, Math.min(5, Number(process.env.ARTIFICIAL_SL_PCT || '0.3')));
           const WATCH_POOL = Math.max(TOP_N, Math.min(30, Number(process.env.WATCH_POOL || '10')));
+          // Rule (b): WS-only elimination when one tick is >= WS_SOLO_MULT x SL. 0 = disabled.
+          const WS_SOLO_MULT = Math.max(0, Math.min(10, Number(process.env.WS_SOLO_MULT || '2')));
+          // Rule (c): after WS debounce has been satisfied once, REST >= frac x SL eliminates. 0 = disabled.
+          const WS_STICKY_REST_FRAC = Math.max(0, Math.min(1, Number(process.env.WS_STICKY_REST_FRAC || '0.75')));
           const POLL_MS = 10000;
           const WS_STALE_MS = 15000;
           const WS_FIRST_MSG_TIMEOUT_MS = 12000;
@@ -549,6 +555,8 @@ jobs:
           log(`  ENABLE_COOLDOWN    = ${IS_ENABLE_COOLDOWN ? 'ON' : 'OFF'}   (raw="${process.env.ENABLE_COOLDOWN || ''}")`);
           log(`  RETRY_DISPATCH     = ${RETRY_DISPATCH_EVENT ? `"${RETRY_DISPATCH_EVENT}" on ${GITHUB_REPOSITORY}` : 'not configured'}`);
           log(`  TOP_N=${TOP_N} WATCH_POOL=${WATCH_POOL} WATCH_MIN=${WATCH_MIN} ARTIFICIAL_SL_PCT=${ARTIFICIAL_SL_PCT}%`);
+          log(`  WS_SOLO_MULT=${WS_SOLO_MULT} -> ${WS_SOLO_MULT > 0 ? `WS-only elimination when one tick >= ${(ARTIFICIAL_SL_PCT * WS_SOLO_MULT).toFixed(3)}%` : 'DISABLED'}`);
+          log(`  WS_STICKY_REST_FRAC=${WS_STICKY_REST_FRAC} -> ${WS_STICKY_REST_FRAC > 0 ? `after WS debounce, REST >= ${(ARTIFICIAL_SL_PCT * WS_STICKY_REST_FRAC).toFixed(3)}% eliminates` : 'DISABLED'}`);
           log(`  TP_BPS=${TP_BPS_CFG} SL_BPS=${SL_BPS_CFG} MAX_SL_BPS=${MAX_SL_BPS} MIN_MOVE_BPS=${MIN_MOVE_BPS} NOTIONAL=${NOTIONAL}`);
           log(`  PNL_LIMIT=${PNL_LIMIT} cooldown=${TTL_SEC}s pollMs=${POLL_MS} wsStaleMs=${WS_STALE_MS} debounceTicks=${DEBOUNCE_TICKS} (1 strike max per ${WS_STRIKE_GAP_MS}ms) restFallbackTicks=${REST_FALLBACK_TICKS}`);
           log(`  Worker2 URL configured: ${WORKER_URL_2 ? 'yes' : 'no'} | Push configured: ${PUSH_URL && PUSH_TOKEN ? 'yes' : 'no'} | Binance REST: ${BINANCE_PUBLIC} | Binance WS base: ${BINANCE_WS_BASE}`);
@@ -680,12 +688,18 @@ jobs:
                 wsStrikes: 0,
                 wsLastStrikeAt: 0,
                 wsBreachPending: false,
+                wsBreachEverConfirmed: false,
                 wsMsgs: 0,
                 restStrikes: 0,
                 tickLog: []
               };
             });
-            log(`${tag}Watching ${watch.length} candidate(s) for ${WATCH_MIN} min. Elimination when adverse >= ${ARTIFICIAL_SL_PCT}% (needs WS ${DEBOUNCE_TICKS} strikes + REST confirm, or REST ${REST_FALLBACK_TICKS} strikes if WS stale)`);
+            log(`${tag}Watching ${watch.length} candidate(s) for ${WATCH_MIN} min.`);
+            log(`${tag}Elimination rules:`);
+            log(`${tag}  (a) WS ${DEBOUNCE_TICKS} strikes + REST breach (>= ${ARTIFICIAL_SL_PCT}%) at the same poll`);
+            log(`${tag}  (b) WS solo: one WS tick >= ${WS_SOLO_MULT > 0 ? (ARTIFICIAL_SL_PCT * WS_SOLO_MULT).toFixed(3) + '%' : 'DISABLED'}`);
+            log(`${tag}  (c) sticky: WS debounce satisfied earlier + REST >= ${WS_STICKY_REST_FRAC > 0 ? (ARTIFICIAL_SL_PCT * WS_STICKY_REST_FRAC).toFixed(3) + '%' : 'DISABLED'}`);
+            log(`${tag}  (d) REST-only: ${REST_FALLBACK_TICKS} strikes if WS stale`);
             for (const w of watch) {
               log(`  ${w.symbol} ${w.side.toUpperCase()} ref=${w.refEntry} elimLine=${w.elimLine} score=${w.score.toFixed(1)}bps`);
             }
@@ -755,6 +769,13 @@ jobs:
                 if (adverse > w.maxAdversePct) w.maxAdversePct = adverse;
                 if (-adverse > w.maxFavorablePct) w.maxFavorablePct = -adverse;
                 if (adverse >= ARTIFICIAL_SL_PCT) {
+                  // Rule (b): solo large breach — a single WS tick far beyond the SL line.
+                  // Checked before the strike gap so the first tick can qualify.
+                  if (WS_SOLO_MULT > 0 && adverse >= ARTIFICIAL_SL_PCT * WS_SOLO_MULT) {
+                    log(`  ${tag}WS SOLO LARGE BREACH ${d.s} ${w.side.toUpperCase()} trigger=${trigger} adverse=${adverse.toFixed(3)}% >= ${(ARTIFICIAL_SL_PCT * WS_SOLO_MULT).toFixed(3)}% (${WS_SOLO_MULT}x SL)`);
+                    eliminate(w, trigger, 'ws_solo_large_breach');
+                    return;
+                  }
                   const now = Date.now();
                   if (now - w.wsLastStrikeAt >= WS_STRIKE_GAP_MS) {
                     w.wsStrikes++;
@@ -762,6 +783,11 @@ jobs:
                     w.wsBreachPrice = trigger;
                     if (w.wsStrikes === 1 || w.wsStrikes === DEBOUNCE_TICKS) {
                       log(`  ${tag}WS breach strike ${w.wsStrikes}/${DEBOUNCE_TICKS} ${d.s} ${w.side.toUpperCase()} trigger=${trigger} adverse=${adverse.toFixed(3)}%`);
+                    }
+                    // Rule (c) arming: WS debounce satisfied at least once; stays armed
+                    if (WS_STICKY_REST_FRAC > 0 && w.wsStrikes >= DEBOUNCE_TICKS && !w.wsBreachEverConfirmed) {
+                      w.wsBreachEverConfirmed = true;
+                      log(`  ${tag}WS breach CONFIRMED (sticky armed) ${d.s} ${w.side.toUpperCase()} trigger=${trigger} adverse=${adverse.toFixed(3)}%`);
                     }
                   }
                 } else {
@@ -826,22 +852,31 @@ jobs:
                   });
                   if (w.tickLog.length > TICKLOG_CAP) w.tickLog.shift();
                   let decision = 'ok';
+                  let elimReason = null;
                   if (restBreach && w.wsBreachPending) {
-                    decision = 'ELIMINATE (dual_source_confirmed)';
+                    // Rule (a)
+                    elimReason = 'dual_source_confirmed';
+                    decision = 'ELIMINATE (dual_source_confirmed: WS debounce + REST breach)';
+                  } else if (restBreach && WS_STICKY_REST_FRAC > 0 && w.wsBreachEverConfirmed && adverseRest >= ARTIFICIAL_SL_PCT * WS_STICKY_REST_FRAC) {
+                    // Rule (c)
+                    elimReason = 'dual_source_sticky';
+                    decision = `ELIMINATE (dual_source_sticky: WS confirmed earlier, REST ${adverseRest.toFixed(3)}% >= ${(ARTIFICIAL_SL_PCT * WS_STICKY_REST_FRAC).toFixed(3)}%)`;
                   } else if (restBreach && wsStale) {
+                    // Rule (d)
                     w.restStrikes++;
                     decision = `REST breach, WS stale -> restStrike ${w.restStrikes}/${REST_FALLBACK_TICKS}`;
-                    if (w.restStrikes >= REST_FALLBACK_TICKS) decision = 'ELIMINATE (rest_only_fallback_ws_unavailable)';
+                    if (w.restStrikes >= REST_FALLBACK_TICKS) {
+                      elimReason = 'rest_only_fallback_ws_unavailable';
+                      decision = 'ELIMINATE (rest_only_fallback_ws_unavailable)';
+                    }
                   } else if (restBreach) {
                     decision = `REST breach, waiting for WS confirm (wsStrikes ${w.wsStrikes}/${DEBOUNCE_TICKS})`;
                   } else {
                     if (w.restStrikes) decision = 'REST back inside limit, restStrikes reset';
                     w.restStrikes = 0;
                   }
-                  log(`    ${w.symbol} ${w.side.toUpperCase()} rest[bid=${t.bid} ask=${t.ask} last=${t.last}] trigger=${restTrigger} adverse=${adverseRest.toFixed(3)}% | ws[${w.wsCache ? `bid=${w.wsCache.bid} ask=${w.wsCache.ask} age=${(wsAgeMs / 1000).toFixed(1)}s msgs=${w.wsMsgs}` : 'no data'}] strikes=${w.wsStrikes} pending=${w.wsBreachPending} stale=${wsStale} | maxAdv=${w.maxAdversePct.toFixed(3)}% maxFav=${w.maxFavorablePct.toFixed(3)}% | ${decision}`);
-                  if (decision.startsWith('ELIMINATE')) {
-                    eliminate(w, restTrigger, decision.includes('dual') ? 'dual_source_confirmed' : 'rest_only_fallback_ws_unavailable');
-                  }
+                  log(`    ${w.symbol} ${w.side.toUpperCase()} rest[bid=${t.bid} ask=${t.ask} last=${t.last}] trigger=${restTrigger} adverse=${adverseRest.toFixed(3)}% | ws[${w.wsCache ? `bid=${w.wsCache.bid} ask=${w.wsCache.ask} age=${(wsAgeMs / 1000).toFixed(1)}s msgs=${w.wsMsgs}` : 'no data'}] strikes=${w.wsStrikes} pending=${w.wsBreachPending} sticky=${w.wsBreachEverConfirmed} stale=${wsStale} | maxAdv=${w.maxAdversePct.toFixed(3)}% maxFav=${w.maxFavorablePct.toFixed(3)}% | ${decision}`);
+                  if (elimReason) eliminate(w, restTrigger, elimReason);
                 }
               } else {
                 log(`  ${tag}poll skipped (REST failed) | ${remainingNow}s left`);
@@ -855,7 +890,7 @@ jobs:
             closeWs();
             log(`${tag}Watch finished (${polls} REST confirmations, WS ever connected=${wsEverConnected}, WS raw messages=${wsRawTotal}, endpoint used=${wsIdx + 1}/${wsCandidates.length})`);
             for (const w of watch) {
-              log(`  ${w.eliminated ? '❌' : '✅'} ${w.symbol} ${w.side.toUpperCase()} ref=${w.refEntry} last=${w.last} maxAdverse=${w.maxAdversePct.toFixed(3)}% maxFavorable=${w.maxFavorablePct.toFixed(3)}% wsMsgs=${w.wsMsgs} reason=${w.elimReason || '-'}`);
+              log(`  ${w.eliminated ? '❌' : '✅'} ${w.symbol} ${w.side.toUpperCase()} ref=${w.refEntry} last=${w.last} maxAdverse=${w.maxAdversePct.toFixed(3)}% maxFavorable=${w.maxFavorablePct.toFixed(3)}% wsMsgs=${w.wsMsgs} sticky=${w.wsBreachEverConfirmed} reason=${w.elimReason || '-'}`);
             }
             return { watch, polls, wsConnected: wsEverConnected, wsRawTotal };
           }
@@ -1012,7 +1047,7 @@ jobs:
             const pool = candidates.slice(0, WATCH_POOL);
             res.pool = pool;
             log(`Watch pool: ${pool.length} candidate(s) of ${candidates.length}`);
-            step(`${tag}STEP 6: Watch phase (${WATCH_MIN} min, artificial SL ${ARTIFICIAL_SL_PCT}%, dual-source confirm)`);
+            step(`${tag}STEP 6: Watch phase (${WATCH_MIN} min, artificial SL ${ARTIFICIAL_SL_PCT}%, dual-source + solo + sticky rules)`);
             const { watch, polls, wsConnected, wsRawTotal } = await runWatchPhase(pool, tag);
             res.watch = watch;
             res.watchMeta = { polls, wsConnected, wsRawTotal: wsRawTotal || 0 };
@@ -1258,6 +1293,8 @@ jobs:
               ws_strike_gap_ms: WS_STRIKE_GAP_MS,
               rest_fallback_ticks: REST_FALLBACK_TICKS,
               ws_stale_ms: WS_STALE_MS,
+              ws_solo_mult: WS_SOLO_MULT,
+              ws_sticky_rest_frac: WS_STICKY_REST_FRAC,
               server_offset_ms: +serverOffsetMs.toFixed(0)
             },
             trend_table: rows,
@@ -1274,6 +1311,7 @@ jobs:
               max_adverse_pct: +w.maxAdversePct.toFixed(3),
               max_favorable_pct: +w.maxFavorablePct.toFixed(3),
               ws_messages: w.wsMsgs,
+              ws_sticky_armed: w.wsBreachEverConfirmed,
               eliminated: w.eliminated,
               elim_price: w.elimPrice,
               elim_at: w.elimAt,
@@ -1298,6 +1336,7 @@ jobs:
               enable_cooldown: IS_ENABLE_COOLDOWN,
               top_n: TOP_N, tp_bps, sl_bps, min_move_bps: MIN_MOVE_BPS, notional_usd: NOTIONAL,
               watch_min: WATCH_MIN, artificial_sl_pct: ARTIFICIAL_SL_PCT,
+              ws_solo_mult: WS_SOLO_MULT, ws_sticky_rest_frac: WS_STICKY_REST_FRAC,
               watch_pool: WATCH_POOL, cooldown_sec: TTL_SEC, pnl_limit: PNL_LIMIT,
               retry_dispatch_event: RETRY_DISPATCH_EVENT || null
             }
