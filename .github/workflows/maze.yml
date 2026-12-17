@@ -100,7 +100,7 @@ jobs:
           const ARTIFICIAL_TP_PCT = Math.max(0, Math.min(5, Number(process.env.ARTIFICIAL_TP_PCT || '0') || 0));
           const WATCH_POOL = Math.max(TOP_N, Math.min(30, Number(process.env.WATCH_POOL || '10')));
           // Rule (b): WS-only elimination when one tick is >= WS_SOLO_MULT x SL. 0 = disabled.
-          const WS_SOLO_MULT = Math.max(0, Math.min(10, Number(process.env.WS_SOLO_MULT || '2')));
+          const WS_SOLO_MULT = Math.max(0, Math.min(10, Number(process.env.WS_SOLO_MULT || '1')));
           // Rule (c): after WS debounce has been satisfied once, REST >= frac x SL eliminates. 0 = disabled.
           const WS_STICKY_REST_FRAC = Math.max(0, Math.min(1, Number(process.env.WS_STICKY_REST_FRAC || '0.75')));
           const POLL_MS = 10000;
