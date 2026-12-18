@@ -2,7 +2,7 @@ name: Ideas Pusher (Bybit Ultimate 1.0.0)
 
 on:
   repository_dispatch:
-    types: [run_B]
+    types: [run_X]
   workflow_dispatch: {}
 
 permissions:
