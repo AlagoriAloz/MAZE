@@ -1,4 +1,4 @@
-name: Ideas Pusher (BYBIT Ultimate 7.7.7)
+name: Ideas Pusher (Bybit Ultimate 1.0.0)
 on:
   repository_dispatch:
     types: [run_X]
@@ -6,34 +6,47 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: ideas-mexc-ultimate
+  group: ideas-bybit-ultimate
   cancel-in-progress: true
 jobs:
   push:
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: 20
     env:
+      # Required secrets
       WORKER_PUSH_URL: ${{ secrets.WORKER_PUSH_URL }}
       PUSH_TOKEN: ${{ secrets.PUSH_TOKEN }}
       WORKER_PUSH_URL_V2: ${{ secrets.WORKER_PUSH_URL_V2 }}
-      MEXC_API_KEY: ${{ secrets.MEXC_API_KEY }}
-      MEXC_SECRET_KEY: ${{ secrets.MEXC_SECRET_KEY }}
+      # Required for trade reconciliation (Now for Bybit)
+      BYBIT_API_KEY: ${{ secrets.BYBIT_API_KEY }}
+      BYBIT_SECRET_KEY: ${{ secrets.BYBIT_SECRET_KEY }}
+      # Optional (safe defaults inside the script)
       GIST_TOKEN: ${{ secrets.GIST_TOKEN }}
       GIST_ID: ${{ secrets.GIST_ID }}
-      EXCHANGE: mexc
+      # Exchange + tuning knobs (via Repo/Org Variables)
+      EXCHANGE: bybit
       MIN_QV_USD: ${{ vars.MIN_QV_USD }}
       TOP_N: ${{ vars.TOP_N }}
       MAX_SPREAD_BPS: ${{ vars.MAX_SPREAD_BPS }}
       EXP_LCB_MIN_BPS: ${{ vars.EXP_LCB_MIN_BPS }}
       FEES_BPS: ${{ vars.FEES_BPS }}
       NOTIONAL_USD: ${{ vars.NOTIONAL_USD }}
-      MEXC_DEPTH_LIMIT: ${{ vars.MEXC_DEPTH_LIMIT }}
+      BYBIT_DEPTH_LIMIT: ${{ vars.BYBIT_DEPTH_LIMIT }}
       OBI_TOPN: ${{ vars.OBI_TOPN }}
       ACTIVE_UTC_START: ${{ vars.ACTIVE_UTC_START }}
       ACTIVE_UTC_END: ${{ vars.ACTIVE_UTC_END }}
-      MEXC_BASE: ${{ vars.MEXC_BASE }}
+      BYBIT_BASE: ${{ vars.BYBIT_BASE }}
+      BINANCE_TESTNET_BASE: https://lonely-manya-mazetofutures-c11b521d.koyeb.app
       FORCE_SIZE_BPS: ${{ vars.FORCE_SIZE_BPS }}
+      # New Step-by-Step Guide Variables
+      LEVERAGE: ${{ vars.LEVERAGE }}
+      PREDICTION_ERROR_THRESHOLD_BPS: ${{ vars.PREDICTION_ERROR_THRESHOLD_BPS }}
+      MIN_2X_PROBABILITY: ${{ vars.MIN_2X_PROBABILITY }}
+      MAX_LIQ_PROBABILITY: ${{ vars.MAX_LIQ_PROBABILITY }}
+      VALIDATION_WAIT_SEC: ${{ vars.VALIDATION_WAIT_SEC }}
+      # New Confidence Model Knobs
       DIRECTION: ${{ vars.DIRECTION }}
+      HEDGE: ${{ vars.HEDGE }}
       MR_SLOPE_MAX_ATR50: ${{ vars.MR_SLOPE_MAX_ATR50 }}
       MR_BREAKOUT_DC_N: ${{ vars.MR_BREAKOUT_DC_N }}
       MR_BREAKOUT_RET15_ATR: ${{ vars.MR_BREAKOUT_RET15_ATR }}
@@ -48,14 +61,13 @@ jobs:
       LONG_BOUNCE_SL_ATR: ${{ vars.LONG_BOUNCE_SL_ATR }}
       LONG_BOUNCE_TP_ATR: ${{ vars.LONG_BOUNCE_TP_ATR }}
       LONG_SIMILARITY_RHO: ${{ vars.LONG_SIMILARITY_RHO }}
+      # New (MTF + Provenance + Align)
       MIN_TF_ALIGN: ${{ vars.MIN_TF_ALIGN }}
       TF_WEIGHTS: ${{ vars.TF_WEIGHTS }}
       STRATEGY_NAME: ${{ vars.STRATEGY_NAME }}
       MODEL_VERSION: ${{ vars.MODEL_VERSION }}
       SCHEMA_VERSION: ${{ vars.SCHEMA_VERSION }}
       GIT_SHA: ${{ github.sha }}
-      OSCILLATION_MIN_PCT: ${{ vars.OSCILLATION_MIN_PCT }}
-      OSCILLATION_SPREAD_MAX_BPS: ${{ vars.OSCILLATION_SPREAD_MAX_BPS }}
     steps:
       - name: Setup Node 20
         uses: actions/setup-node@v4
@@ -65,6 +77,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # Hard fail only on true misconfig (so setup problems aren't hidden)
           if [[ -z "${WORKER_PUSH_URL:-}" || -z "${PUSH_TOKEN:-}" ]]; then
             echo "[gha] Missing WORKER_PUSH_URL or PUSH_TOKEN"
             exit 1
@@ -74,8 +87,8 @@ jobs:
           (async ()=>{
           'use strict';
           const crypto = require('crypto');
-          const MODEL_VERSION=(process.env.MODEL_VERSION||"7.0.0");
-          const UA = `gh-actions-ideas-hedge/${MODEL_VERSION} (+https://github.com/)`;
+          const MODEL_VERSION=(process.env.MODEL_VERSION||"1.0.0");
+          const UA = `gh-actions-bybit-hedge/${MODEL_VERSION} (+https://github.com/)`;
           // ---------------- Utils ----------------
           const clamp=(x,a,b)=>Math.max(a,Math.min(b,x));
           const tanh=(x)=>Math.tanh(x);
@@ -101,7 +114,7 @@ jobs:
           const pathEVHeavy=({entry,tp_bps,sl_bps,side,retSeries,mu,sigma,steps,N=192,cost_bps=10,t_df=5,boot_block=3})=>{ const up=(side==="long"), tpF=tp_bps/10000, slF=sl_bps/10000; let ev=0, wins=0; const rets=retSeries||[]; const boot1=()=>{ if(rets.length<8) return Array(steps).fill(0).map(()=> sigma*Math.sqrt(1/steps)*randn()); const out=[]; while(out.length<steps){ const start=Math.floor(Math.random()*(rets.length-boot_block)); for(let k=0;k<boot_block && out.length<steps;k++) out.push(rets[start+k]||0); } return out.slice(0,steps); }; for(let n=0;n<N;n++){ const mode=(n%2===0)?"t":"boot"; let S=entry, tp=up? entry*(1+tpF):entry*(1-tpF), sl=up? entry*(1-slF):entry*(1+slF); let pnl_bps=0,win=0; const rs=(mode==="t")? Array(steps).fill(0).map(()=> mu + sigma*randt(t_df)/Math.sqrt(steps)) : boot1(); for(let t=0;t<steps;t++){ S*=(1+rs[t]); if(up){ if(S>=tp){ pnl_bps=tp_bps-cost_bps; win=1; break;} if(S<=sl){ pnl_bps=-sl_bps-cost_bps; win=0; break;} } else { if(S<=tp){ pnl_bps=tp_bps-cost_bps; win=1; break;} if(S>=sl){ pnl_bps=-sl_bps-cost_bps; win=0; break;} } if(t===steps-1){ const ret=up? (S/entry-1):(entry/S-1); pnl_bps=Math.round(ret*10000)-cost_bps; win=pnl_bps>0?1:0; } } ev+=pnl_bps; wins+=win; } const p=wins/N, ev_mean=ev/N; return { p, ev_bps:Math.round(ev_mean) }; };
           // ---------- New Helpers ----------
           const uuidv4=()=>{ try{ return crypto.randomUUID(); }catch{ const b=crypto.randomBytes(16); b[6]=(b[6]&0x0f)|0x40; b[8]=(b[8]&0x3f)|0x80; const h=b.toString("hex"); return [h.slice(0,8),h.slice(8,12),h.slice(12,16),h.slice(16,20),h.slice(20)].join("-"); } };
-          const mkClientOrderId = (prefix="mxu") => {
+          const mkClientOrderId = (prefix="byu") => {
             const raw = (crypto.randomUUID ? crypto.randomUUID() : uuidv4()).replace(/-/g, "");
             const base = (prefix + "_" + raw).replace(/[^A-Za-z0-9_-]/g, "").slice(0, 30);
             return base.padEnd(Math.max(24, base.length), "0");
@@ -188,34 +201,7 @@ jobs:
           const microprice=(bid,ask,qb,qa)=>{ const d=(qb||1)+(qa||1); return (ask*qb + bid*qa)/d; };
           const ofiProxy=(d0,d1)=>{ const lev=(side,d)=>d?.[side]?.slice(0,3).map(x=>+x[1]||0)||[]; const sum=a=>a.reduce((x,y)=>x+y,0); if(!d0||!d1) return 0; return (sum(lev("bids",d1))-sum(lev("bids",d0))) - (sum(lev("asks",d1))-sum(lev("asks",d0))); };
           const bookSlope=(depth, mid)=>{ const toPts=(levels)=>{ let cum=0; const pts=[]; for(const [ps,qs] of (levels||[])){ const p=+ps,q=+qs; if(!(p>0&&q>0)) continue; cum+=p*q; const x=Math.log(Math.abs(p-mid)/mid + 1e-6), y=Math.log(cum+1); pts.push([x,y]); if(pts.length>=10) break; } return pts; }; if(!depth?.asks?.length||!depth?.bids?.length||!(mid>0)) return { slope:0, r2:0 }; const pts=toPts(depth.asks).concat(toPts(depth.bids)); if(pts.length<6) return { slope:0, r2:0 }; const xs=pts.map(p=>p[0]), ys=pts.map(p=>p[1]), mx=mean(xs), my=mean(ys); let num=0,den=0,vy=0; for(let i=0;i<xs.length;i++){ const dx=xs[i]-mx, dy=ys[i]-my; num+=dx*dy; den+=dx*dx; vy+=dy*dy; } return { slope: den>1e-9? num/den : 0, r2: den>1e-9 && vy>1e-9? (num*num)/(den*vy):0 }; };
-
-          // ═══════════════════════════════════════════════════════════════
-          //  OSCILLATION REASON BUILDER
-          // ═══════════════════════════════════════════════════════════════
-          const reasonBuilder=(ctx)=>{
-            const out=[];
-            if (ctx.oscillation_detected) {
-              out.push({
-                factor: "Oscillation_5m",
-                value: `prev=${ctx.prev_signed_pct>=0?"+":""}${(ctx.prev_signed_pct||0).toFixed(2)}%→last=${ctx.last_signed_pct>=0?"+":""}${(ctx.last_signed_pct||0).toFixed(2)}%`,
-                contribution: +Math.min(60, ctx.oscillation_strength * 15).toFixed(1)
-              });
-            } else {
-              // Nearest-match label when below threshold
-              out.push({
-                factor: "Proximity_5m",
-                value: `prev=${ctx.prev_signed_pct>=0?"+":""}${(ctx.prev_signed_pct||0).toFixed(2)}%→last=${ctx.last_signed_pct>=0?"+":""}${(ctx.last_signed_pct||0).toFixed(2)}%`,
-                contribution: +Math.min(40, Math.min(Math.abs(ctx.prev_signed_pct||0), Math.abs(ctx.last_signed_pct||0)) * 8).toFixed(1)
-              });
-            }
-            if((ctx.spread_bps||999)<=15) out.push({ factor:"Spread", value:(ctx.spread_bps||0)+"bps", contribution:+Math.min(20, Math.max(0, 15-ctx.spread_bps)*2).toFixed(1) });
-            if((ctx.funding_rate||0)>=0.0003) out.push({ factor:"Funding", value:+(ctx.funding_rate*100||0).toFixed(3)+"%", contribution:+Math.min(10, ctx.funding_rate*10000).toFixed(1) });
-            if((ctx.oi_delta_pct||0)>=5) out.push({ factor:"OI_delta", value:+(ctx.oi_delta_pct||0).toFixed(1)+"%", contribution:+Math.min(8,(ctx.oi_delta_pct)*0.5).toFixed(1) });
-            if((ctx.volume_5m_usd||0)>=2000000) out.push({ factor:"Volume_5m", value:Math.round((ctx.volume_5m_usd||0)/1000000)+"M", contribution:+Math.min(7, (ctx.volume_5m_usd||0)/2000000).toFixed(1) });
-            if((ctx.basis_bps||0)>5) out.push({ factor:"Basis", value:+(ctx.basis_bps||0).toFixed(1)+"bps", contribution:+Math.min(5, ctx.basis_bps*0.3).toFixed(1) });
-            return out.sort((a,b)=>Math.abs(b.contribution)-Math.abs(a.contribution)).slice(0,5);
-          };
-
+          const reasonBuilder=(ctx)=>{ const out=[]; const price_24h_pct = ctx.price_24h_pct || 0; const turnover_24h = ctx.turnover_24h || 0; if(Math.abs(price_24h_pct) >= 5) out.push({ factor:"Price_24h_pct", value:+(price_24h_pct).toFixed(2), contribution:+Math.min(40,Math.abs(price_24h_pct)*3).toFixed(1) }); if(turnover_24h >= 50000000) out.push({ factor:"Volume_24h", value:Math.round(turnover_24h/1000000)+"M", contribution:+Math.min(30, turnover_24h/20000000).toFixed(1) }); return out.sort((a,b)=>Math.abs(b.contribution)-Math.abs(a.contribution)).slice(0,5); };
           const cholesky=(A)=>{ const n=A.length; const L=Array.from({length:n},()=>Array(n).fill(0)); for(let i=0;i<n;i++){ for(let j=0;j<=i;j++){ let s=0; for(let k=0;k<j;k++) s+=L[i][k]*L[j][k]; const v=A[i][j]-s; if(i===j){ if(v<=1e-12) return null; L[i][j]=Math.sqrt(Math.max(v,1e-12)); } else L[i][j]=v/(L[j][j]||1e-12); } } return L; };
           const choleskySafe=(S)=>{ const L=cholesky(S); if(L) return L; const n=S.length; const Sc=S.map((r,i)=> r.map((v,j)=> v + (i===j?1e-6:0))); return cholesky(Sc); };
           const sampleMultiT=(muVec,Sigma,df=6,M=1000)=>{ const n=muVec.length; const L=choleskySafe(Sigma); if(!L) return []; const out=[]; for(let m=0;m<M;m++){ const z=Array(n).fill(0).map(()=>randn()); const y=Array(n).fill(0); for(let i=0;i<n;i++){ let s=0; for(let k=0;k<i;k++) s+=L[i][k]*z[k]; y[i]=s; } let chi=0; for(let i=0;i<df;i++){ const zc=randn(); chi+=zc*zc; } const scale=Math.sqrt(df/Math.max(1e-9,chi)); out.push(y.map((yi,i)=> (muVec[i]||0) + yi*scale)); } return out; };
@@ -227,26 +213,30 @@ jobs:
           const TTL={ k: 60_000, depth: 8_000, bt: 5_000, conv: 60_000, bybit: 30_000 };
           const getCached=(map,key,ttl)=>{ const e=map.get(key); return e && (Date.now()-e.ts<ttl)? e.v : null; };
           const setCached=(map,key,v)=>map.set(key,{ v, ts: Date.now() });
-
-          // ═══════════════════════════════════════════════════════════════
-          //  CONFIG / ENV
-          // ═══════════════════════════════════════════════════════════════
+          // ---------- Config / ENV ----------
           const TARGET_EXCHANGE = "bybit_linear";
-          const MARKET_TYPE     = "futures";
+          const MARKET_TYPE     = "linear";
           const MARGIN_MODE     = "isolated";
-          const LEVERAGE        = 1;
+          const LEVERAGE = Number(process.env.LEVERAGE || "5");
+          
           const EXCHANGE=(process.env.EXCHANGE||"bybit").toLowerCase();
-          const MEXC_API_KEY = process.env.MEXC_API_KEY || "";
-          const MEXC_SECRET_KEY = process.env.MEXC_SECRET_KEY || "";
-          const MEXC_BASES=[process.env.MEXC_BASE,"https://api.mexc.com","https://www.mexc.com"].filter(Boolean);
-          const BYBIT_BASE = "https://6uavkdheat.apps.bot-hosting.cloud";
-
+          const BYBIT_API_KEY = process.env.BYBIT_API_KEY || "";
+          const BYBIT_SECRET_KEY = process.env.BYBIT_SECRET_KEY || "";
+          
+          // Bybit endpoints
+          const BYBIT_API = process.env.BYBIT_BASE || "https://lonely-manya-mazetofutures-c11b521d.koyeb.app";
+          const BYBIT_SPOT = process.env.BYBIT_BASE || "https://lonely-manya-mazetofutures-c11b521d.koyeb.app";
+          
+          const BINANCE_TESTNET_BASE = process.env.BINANCE_TESTNET_BASE || "https://lonely-manya-mazetofutures-c11b521d.koyeb.app";
+          log(`🔗 Bybit proxy   : ${BYBIT_API}`);
+          log(`🔗 Binance testnet: ${BINANCE_TESTNET_BASE}`);
+          
           const MIN_TF_ALIGN=(Number(process.env.MIN_TF_ALIGN||"0.60"));
           let TF_WEIGHTS={}; try{ TF_WEIGHTS=JSON.parse(process.env.TF_WEIGHTS||"{}"); }catch{ TF_WEIGHTS={}; }
-          const STRATEGY_NAME=(process.env.STRATEGY_NAME||"bybit-oscillation-hedge");
+          const STRATEGY_NAME=(process.env.STRATEGY_NAME||"bybit-hedge-ultimate");
           const SCHEMA_VERSION=(process.env.SCHEMA_VERSION||"1");
           const GIT_SHA=(process.env.GIT_SHA||"unknown");
-
+          
           const CALIB_VERSION = "v1.0";
           const ADAPTIVE_LEARNING = true;
           const MIN_LEARNING_RATE = 0.002;
@@ -261,27 +251,28 @@ jobs:
           const CALIB_MIN_RESET_N = 40;
           const MAX_SYMBOL_CONTRIBUTION = 0.3;
           const OUTLIER_ZSCORE = 3.5;
-
           const PUSHER_MODE=(process.env.PUSHER_MODE||"plan_only").toLowerCase();
           const MIN_QV_ENV = Number(process.env.MIN_QV_USD||"0") || 0;
-          const TOP_N=Number(process.env.TOP_N||"3"), MAX_SPREAD_BPS=Number(process.env.MAX_SPREAD_BPS||"20");
+          const TOP_N=Number(process.env.TOP_N||"3"), MAX_SPREAD_BPS=Number(process.env.MAX_SPREAD_BPS||"12");
           const EXP_LCB_MIN_BPS_BASE=Number(process.env.EXP_LCB_MIN_BPS||"12");
-          const EMA_FAST=21, EMA_SLOW=50, ADX_P=14, ATR_P=14;
-          const COST_BPS=Number(process.env.FEES_BPS||"10"), NOTIONAL=Number(process.env.NOTIONAL_USD||"300");
-          const DEPTH_LIMIT=Number(process.env.BYBIT_DEPTH_LIMIT||"50");
+          const EMA_FAST=21, EMA_SLOW=50, ADX_P=14, ATR_P=14, K1M=240, K5M=300, K15M=300, K1H=300, K4H=300;
+          const VWAP_5M_WIN=36, COST_BPS=Number(process.env.FEES_BPS||"10"), NOTIONAL=Number(process.env.NOTIONAL_USD||"300");
+          const DEPTH_LIMIT=Number(process.env.BYBIT_DEPTH_LIMIT||"25");
           const OBI_TOPN=Number(process.env.OBI_TOPN||"12");
           const COOLDOWN_MS=3*60*60*1000, FLIP_GUARD_MS=30*60*1000;
           const DD_24H_LIMIT_BPS=-150, DD_PEAK_LIMIT_BPS=-300;
           const WILSON_Z=1.34, TARGET_PORT_RISK_BPS=52;
-          const TTL_MIN=240, TTL_MAX=600;
-
+          
+          const TTL_MIN=540, TTL_MAX=7200;
+          
           const S_H=process.env.ACTIVE_UTC_START?Number(process.env.ACTIVE_UTC_START):null;
           const E_H=process.env.ACTIVE_UTC_END?Number(process.env.ACTIVE_UTC_END):null;
           const nowH=new Date().getUTCHours();
           const todOK=(S_H==null||E_H==null)?true:(S_H<=E_H?(nowH>=S_H&&nowH<=E_H):(nowH>=S_H||nowH<=E_H));
           const STABLES=new Set(["USDT","USDC","USD","USDE","USDD","BUSD","FDUSD","TUSD","DRKUSD","DAI","USDP","PAX","USTC"]);
           const DIRECTION=(process.env.DIRECTION||"both").trim().toLowerCase();
-          const MR_BREAKOUT_DC_N=Number(process.env.MR_BREAKOUT_DC_N||"120");
+          const HEDGE=(process.env.HEDGE||"off").trim().toLowerCase()==="on";
+          const MR_ADX_MAX_DEFAULT=20, MR_BREAKOUT_DC_N=Number(process.env.MR_BREAKOUT_DC_N||"120");
           const MR_BREAKOUT_RET15_ATR=Number(process.env.MR_BREAKOUT_RET15_ATR||"1.5"), MR_LOCKOUT_SEC=Number(process.env.MR_LOCKOUT_SEC||"1800");
           const MAX_COST_BPS_HARD=Number(process.env.MAX_COST_BPS_HARD||"15");
           const MIN_VOL_1H_USD=Number(process.env.MIN_VOL_1H_USD||"5000000"), DEPTH_1P_MIN_USD=Number(process.env.DEPTH_1P_MIN_USD||"200000");
@@ -291,14 +282,16 @@ jobs:
           const LONG_EDGE_MULT_MIN=Number(process.env.LONG_EDGE_MULT_MIN||"4");
           const LONG_BOUNCE_SL_ATR=Number(process.env.LONG_BOUNCE_SL_ATR||"0.50"), LONG_BOUNCE_TP_ATR=Number(process.env.LONG_BOUNCE_TP_ATR||"0.90");
           const LONG_SIMILARITY_RHO=Number(process.env.LONG_SIMILARITY_RHO||"0.84");
-
-          // ═══════════════════════════════════════════════════════════════
-          //  OSCILLATION FILTER CONSTANTS
-          // ═══════════════════════════════════════════════════════════════
-          const OSCILLATION_MIN_PCT        = Number(process.env.OSCILLATION_MIN_PCT        || "3.0");
-          const OSCILLATION_SPREAD_MAX_BPS = Number(process.env.OSCILLATION_SPREAD_MAX_BPS || "20");
-          const OSCILLATION_BONUS_SCALE    = 15;
-
+          const IDEAL_VOL_1H_PCT = 2.0;
+          const IDEAL_FUNDING_RATE = 0.0004;
+          const IDEAL_OI_DELTA_PCT = 10.0;
+          const IDEAL_VOLUME_1H_USD = 60_000_000;
+          const IDEAL_SPREAD_BPS = 3;
+          const WEIGHT_VOL_1H = 0.35;
+          const WEIGHT_FUNDING = 0.20;
+          const WEIGHT_OI_DELTA = 0.15;
+          const WEIGHT_VOLUME = 0.15;
+          const WEIGHT_SPREAD = 0.15;
           const CONFIG_HASH=(()=>{ try{
             const knobs={
               DIRECTION, MR_BREAKOUT_DC_N, MR_BREAKOUT_RET15_ATR, MR_LOCKOUT_SEC,
@@ -306,28 +299,28 @@ jobs:
               LONG_DOWN_RSI_CUTOFF, LONG_MR_DIVERGENCE_REQ, LONG_EDGE_MULT_MIN,
               LONG_BOUNCE_SL_ATR, LONG_BOUNCE_TP_ATR, LONG_SIMILARITY_RHO, TOP_N, MAX_SPREAD_BPS,
               EXP_LCB_MIN_BPS_BASE, COST_BPS, NOTIONAL, DEPTH_LIMIT, OBI_TOPN, MIN_TF_ALIGN, TF_WEIGHTS,
-              OSCILLATION_MIN_PCT, OSCILLATION_SPREAD_MAX_BPS
+              IDEAL_VOL_1H_PCT, IDEAL_FUNDING_RATE, IDEAL_OI_DELTA_PCT, IDEAL_VOLUME_1H_USD, IDEAL_SPREAD_BPS,
+              WEIGHT_VOL_1H, WEIGHT_FUNDING, WEIGHT_OI_DELTA, WEIGHT_VOLUME, WEIGHT_SPREAD
             };
             return hashObj(knobs);
           }catch{ return "cfg-unknown"; } })();
-
           // ---------- Worker endpoints ----------
           const PUSH_URL=process.env.WORKER_PUSH_URL||"", PUSH_TOKEN=process.env.PUSH_TOKEN||"";
           const PUSH_URL_V2 = process.env.WORKER_PUSH_URL_V2 || "";
           const HEALTH_URL=(()=>{ try{ const u=new URL(PUSH_URL); return `${u.origin}${u.pathname.replace(/\/signals\/push(\?.*)?$/,"/health")}`;}catch{return PUSH_URL.replace(/\/signals\/push(\?.*)?$/,"/health");}})();
           log("health GET", HEALTH_URL);
           try{ const r=await fetchWithTimeout(HEALTH_URL,{ headers:{ "Authorization":`Bearer ${PUSH_TOKEN}`,"User-Agent":UA }},5000); let t=""; try{ t=await r.text(); }catch{} log("health status", r?.status||"ERR", (t||"").slice(0,160)); }catch(e){ log("health error", e?.message||e); }
+          // Pre-warm Bybit API
           log("🔥 Pre-warming Bybit API...");
-          try {
-            const warmResp = await fetchWithTimeout(`${BYBIT_BASE}/v5/market/time`, {}, 30000);
+          try { 
+            const warmResp = await fetchWithTimeout(`${BYBIT_API}/v5/market/tickers?category=linear&symbol=BTCUSDT`, {}, 45000); 
             let warmText = "";
             try { warmText = await warmResp.text(); } catch {}
-            log("✅ Bybit pre-warm status:", warmResp?.status || "timeout", warmText.slice(0, 100));
-          } catch (e) {
-            log("⚠️ Bybit pre-warm timeout:", e?.message || e);
+            log("✅ Pre-warm status:", warmResp?.status || "timeout", warmText.slice(0, 100));
+          } catch (e) { 
+            log("⚠️  Pre-warm timeout (may indicate cold start):", e?.message || e); 
           }
           await sleep(2000);
-
           // ========== FAKE FLUSH START ==========
           log("🚀 FAKE FLUSH: Sending 2 fake ideas immediately...");
           try {
@@ -358,9 +351,9 @@ jobs:
                 p_raw: 0.70,
                 calib_key: "side:long|regime:fake",
                 regime: "fake",
-                ttl_sec: 300,
+                ttl_sec: 600,
                 size_bps: 50,
-                predicted: { ts_ms: Date.now(), p_cal: 0.65, ev_bps: 20, confidence_score: 50, flipped: false, oscillation_detected: false },
+                predicted: { ts_ms: Date.now(), p_cal: 0.65, ev_bps: 20, confidence_score: 50, flipped: false, fluctuation_90m_bps: 0 },
                 confidence: 50,
                 reasons: [],
                 reasons_text: ["FAKE_FLUSH"]
@@ -391,9 +384,9 @@ jobs:
                 p_raw: 0.70,
                 calib_key: "side:short|regime:fake",
                 regime: "fake",
-                ttl_sec: 300,
+                ttl_sec: 600,
                 size_bps: 50,
-                predicted: { ts_ms: Date.now(), p_cal: 0.65, ev_bps: 20, confidence_score: 50, flipped: false, oscillation_detected: false },
+                predicted: { ts_ms: Date.now(), p_cal: 0.65, ev_bps: 20, confidence_score: 50, flipped: false, fluctuation_90m_bps: 0 },
                 confidence: 50,
                 reasons: [],
                 reasons_text: ["FAKE_FLUSH"]
@@ -419,23 +412,22 @@ jobs:
             log("📤 Pushing FAKE ideas to", PUSH_URL);
             const fakeResp = await fetchWithTimeout(PUSH_URL, {
               method: "POST",
-              headers: { "Content-Type": "application/json", "Authorization": "Bearer " + PUSH_TOKEN },
+              headers: {
+                "Content-Type": "application/json",
+                "Authorization": "Bearer " + PUSH_TOKEN
+              },
               body: JSON.stringify(fakePayload)
             }, 10000);
             let fakeText = "";
             try { fakeText = await fakeResp.text(); } catch {}
             log("✅ FAKE FLUSH push status:", fakeResp?.status || "ERR", (fakeText || "").slice(0, 200));
+            log("🎯 FAKE ideas sent: nabodgarekhashayar (long), khashayarnabodgar (short)");
           } catch (e) {
             log("⚠️ FAKE FLUSH failed:", e?.message || e);
           }
           log("🏁 FAKE FLUSH complete. Starting REAL processing...");
           // ========== FAKE FLUSH END ==========
-
-          // ---------- MEXC Stubs (unused) ----------
-          async function pickMexcBase(){ return "https://api.mexc.com"; }
-          const BASE=await pickMexcBase();
-          const api=(path,params={})=>{ const u=new URL(path,BASE); for(const [k,v] of Object.entries(params)){ if(v!==undefined&&v!==null) u.searchParams.set(k,String(v)); } return u.toString(); };
-          async function mexcSignedRequest() { return null; }
+          // ---------- Legacy Adapter (stubs) ----------
           async function fetchMyTrades() { return null; }
           async function fetchOpenOrders() { return null; }
           async function fetchK() { return null; }
@@ -448,337 +440,425 @@ jobs:
           async function getKMultiTF() { return {}; }
           const tfInd=()=>null;
           async function getConversionRate() { return 1; }
-
-          // ═══════════════════════════════════════════════════════════════
-          //  BYBIT API FUNCTIONS
-          // ═══════════════════════════════════════════════════════════════
-          async function fetchBybitFuturesSymbols() {
-            const cacheKey = "bybit_futures_symbols";
-            const cached = getCached(cache.bybit, cacheKey, 300_000);
+          // ---------- Bybit Linear API Functions (Public, No Auth) ----------
+          
+          async function checkBybitResponse(data, context = "") {
+            if (!data) {
+              log(`[${context}] No response data`);
+              return false;
+            }
+            if (data.retCode !== 0) {
+              log(`[${context}] Bybit error ${data.retCode}: ${data.retMsg}`);
+              if(data.retCode === 10006) {
+                  log("Rate limited by Bybit, backing off...");
+                  await sleep(2000);
+              }
+              return false;
+            }
+            return true;
+          }
+          async function fetchBybitAllTickers() {
+            const cacheKey = "bybit_all_tickers";
+            const cached = getCached(cache.bybit, cacheKey, 30_000); // 30 sec TTL
             if (cached) return cached;
-            const url = `${BYBIT_BASE}/v5/market/instruments-info?category=linear`;
-            for (let attempt = 0; attempt < 3; attempt++) {
-              try {
-                log(`📡 Fetching Bybit instruments (attempt ${attempt + 1}/3)`);
-                const response = await fetchWithTimeout(url, {}, 60000);
-                if (!response.ok) { if (attempt < 2) { await sleep(2000 + attempt * 1000); continue; } return []; }
-                const data = await response.json();
-                if (data?.retCode !== 0 || !Array.isArray(data?.result?.list)) return [];
-                const symbols = data.result.list
-                  .filter(s => s.quoteCoin === "USDT" && s.status === "Trading" && s.contractType === "LinearPerpetual")
-                  .map(s => ({ symbol: s.symbol, base: s.baseCoin, quote: s.quoteCoin, pricePrecision: s.priceScale, quantityPrecision: s.qtyStep }));
-                setCached(cache.bybit, cacheKey, symbols);
-                log(`✅ Bybit: ${symbols.length} USDT perpetuals found`);
-                return symbols;
-              } catch (e) {
-                log(`❌ Attempt ${attempt + 1}/3 failed:`, e?.message || e);
-                if (attempt < 2) await sleep(3000 + attempt * 2000);
+            
+            const url = `${BYBIT_API}/v5/market/tickers?category=linear`;
+            try {
+              const timeout = 60000;
+              log(`📡 Fetching all Bybit tickers from: ${url}`);
+              const data = await getJSON(url, timeout);
+              if (!await checkBybitResponse(data, "fetchBybitAllTickers")) return [];
+              
+              const tickers = data.result.list;
+              setCached(cache.bybit, cacheKey, tickers);
+              log(`✅ Bybit: ${tickers.length} total linear tickers found`);
+              return tickers;
+            } catch (e) {
+              log(`❌ Tickers fetch failed:`, e?.message || e);
+              return [];
+            }
+          }
+          
+          async function fetchBybitKlines(symbol, interval, limit) {
+            const cacheKey = `bybit_klines_${symbol}_${interval}_${limit}`;
+            const cached = getCached(cache.bybit, cacheKey, 30000);
+            if (cached) return cached;
+            
+            try {
+              const url = `${BYBIT_API}/v5/market/kline?category=linear&symbol=${symbol}&interval=${interval}&limit=${limit}`;
+              log(`📊 Fetching ${limit}x ${interval} candles for ${symbol}`);
+              const data = await getJSON(url, 12000, 2);
+              
+              if (!await checkBybitResponse(data, "fetchBybitKlines")) return null;
+              
+              const candles = data.result.list.reverse(); // Bybit returns newest first
+              setCached(cache.bybit, cacheKey, candles);
+              return candles; // [[timestamp, open, high, low, close, volume, turnover], ...]
+            } catch (e) {
+              log(`❌ Klines fetch failed for ${symbol}:`, e?.message || e);
+              return null;
+            }
+          }
+          
+          async function fetchMultiTimeframeData(symbol, hasBinance = false) {
+            log(`🔍 [PHASE 1] Fetching MTF data for ${symbol} (bybit + ${hasBinance ? 'binance-testnet' : 'bybit-only'})...`);
+
+            // Always fetch from Bybit
+            const [k4h, k1h, k15m, k5m] = await Promise.all([
+              fetchBybitKlines(symbol, '240', 10),
+              fetchBybitKlines(symbol, '60',  40),
+              fetchBybitKlines(symbol, '15',  160),
+              fetchBybitKlines(symbol, '5',   480)
+            ]);
+
+            if (!k4h || !k1h || !k15m || !k5m) {
+              log(`   ❌ Incomplete Bybit data for ${symbol}`);
+              return null;
+            }
+            log(`   ✅ Bybit: 4h(${k4h.length}) 1h(${k1h.length}) 15m(${k15m.length}) 5m(${k5m.length})`);
+
+            // Optionally fetch from Binance testnet and use as confirmation layer
+            let bnMtf = null;
+            if (hasBinance) {
+              bnMtf = await fetchMultiTimeframeDataBinance(symbol);
+            }
+
+            return { k4h, k1h, k15m, k5m, bnMtf };
+          }
+          
+          function calculateLiquidationProbability(mtfData, currentPrice, side, leverage) {
+            const lev = leverage || LEVERAGE || 5;
+            
+            // Liquidation price calculation
+            const liqPrice = side === 'long' 
+              ? currentPrice * (1 - 0.9 / lev)  // Long liquidation
+              : currentPrice * (1 + 0.9 / lev); // Short liquidation
+            
+            const liqDistance = Math.abs((liqPrice - currentPrice) / currentPrice);
+            
+            // Calculate multi-timeframe volatility
+            const getReturns = (candles) => {
+              const closes = candles.map(c => parseFloat(c[4]));
+              const rets = [];
+              for (let i = 1; i < closes.length; i++) {
+                rets.push(Math.log(closes[i] / closes[i-1]));
+              }
+              return rets;
+            };
+            
+            const ret4h = getReturns(mtfData.k4h);
+            const ret1h = getReturns(mtfData.k1h);
+            const ret15m = getReturns(mtfData.k15m);
+            const ret5m = getReturns(mtfData.k5m);
+            
+            // Weighted volatility (recent timeframes = higher weight)
+            const vol4h = std(ret4h) * Math.sqrt(1);    // 4h → normalized to 1 period
+            const vol1h = std(ret1h) * Math.sqrt(4);    // 1h → 4x to match 4h
+            const vol15m = std(ret15m) * Math.sqrt(16); // 15m → 16x to match 4h
+            const vol5m = std(ret5m) * Math.sqrt(48);   // 5m → 48x to match 4h
+            
+            const volWeighted = (0.15 * vol4h + 0.25 * vol1h + 0.30 * vol15m + 0.30 * vol5m);
+            
+            // Monte Carlo simulation (500 paths, 5-min steps for next 4h)
+            const numSims = 500;
+            const stepsPerSim = 48; // 48 x 5min = 4 hours
+            const dt = 1 / stepsPerSim;
+            
+            let liqCount = 0;
+            
+            for (let sim = 0; sim < numSims; sim++) {
+              let price = currentPrice;
+              
+              for (let step = 0; step < stepsPerSim; step++) {
+                const shock = volWeighted * Math.sqrt(dt) * randt(5); // t-distribution df=5
+                price *= (1 + shock);
+                
+                // Check liquidation
+                if (side === 'long' && price <= liqPrice) {
+                  liqCount++;
+                  break;
+                }
+                if (side === 'short' && price >= liqPrice) {
+                  liqCount++;
+                  break;
+                }
               }
             }
-            return [];
+            
+            const pLiq = liqCount / numSims;
+            
+            return {
+              p_liquidation: +pLiq.toFixed(4),
+              liq_price: +liqPrice.toFixed(2),
+              liq_distance_pct: +(liqDistance * 100).toFixed(2),
+              vol_weighted: +volWeighted.toFixed(6)
+            };
           }
-
-          // ═══════════════════════════════════════════════════════════════
-          //  BYBIT 5-MIN KLINE — always returns prev/last signed pct
-          //  and expected_next_direction regardless of threshold
-          // ═══════════════════════════════════════════════════════════════
-          async function fetchBybit5mKline(symbol) {
-            const cacheKey = `bybit_5m_${symbol}`;
-            const cached = getCached(cache.bybit, cacheKey, TTL.bybit);
-            if (cached) return cached;
-            try {
-              const url = `${BYBIT_BASE}/v5/market/kline?category=linear&symbol=${symbol}&interval=5&limit=4`;
-              const response = await fetchWithTimeout(url, {}, 10000);
-              if (!response.ok) return null;
-              const data = await response.json();
-              if (data?.retCode !== 0 || !Array.isArray(data?.result?.list) || data.result.list.length < 4) return null;
-
-              // Bybit returns newest first → reverse to oldest-first
-              const candles = data.result.list.reverse();
-              // candles[2] = last fully-closed  (N)
-              // candles[1] = previous fully-closed (N-1)
-              const prevOpen  = +candles[1][1];
-              const prevClose = +candles[1][4];
-              const prevVol   = +candles[1][6];
-
-              const lastOpen  = +candles[2][1];
-              const lastClose = +candles[2][4];
-              const lastHigh  = +candles[2][2];
-              const lastLow   = +candles[2][3];
-              const lastVol   = +candles[2][6];
-
-              // Signed candle-change percentages (always computed)
-              const prevSignedPct = prevOpen > 0 ? ((prevClose - prevOpen) / prevOpen) * 100 : 0;
-              const lastSignedPct = lastOpen > 0 ? ((lastClose - lastOpen) / lastOpen) * 100 : 0;
-
-              const prevAbs = Math.abs(prevSignedPct);
-              const lastAbs = Math.abs(lastSignedPct);
-
-              // Perfect oscillation: both above threshold AND opposite direction
-              const oscillationDetected =
-                prevAbs  >= OSCILLATION_MIN_PCT &&
-                lastAbs  >= OSCILLATION_MIN_PCT &&
-                Math.sign(prevSignedPct) !== Math.sign(lastSignedPct);
-
-              // Extra % above minimum (for perfect matches only)
-              const oscillationStrength = oscillationDetected
-                ? Math.min(prevAbs, lastAbs) - OSCILLATION_MIN_PCT
-                : 0;
-
-              // Direction is always set — drives side selection for all candidates
-              const expectedNextDirection = lastSignedPct < 0 ? "long" : "short";
-
-              const result = {
-                symbol,
-                prev_signed_pct: +prevSignedPct.toFixed(4),
-                last_signed_pct: +lastSignedPct.toFixed(4),
-                oscillation_detected: oscillationDetected,
-                oscillation_strength: +oscillationStrength.toFixed(4),
-                expected_next_direction: expectedNextDirection,
-                prevOpen, prevClose,
-                lastOpen, lastClose, lastHigh, lastLow,
-                volume5mUSD: lastVol,
-                prevVolume5mUSD: prevVol,
-                prevCandleChangePct: prevAbs,
-                lastCandleChangePct: lastAbs,
-                momentum5m: lastAbs - prevAbs,
-                vol5mPct: lastAbs,
-                ts: Date.now()
-              };
-              setCached(cache.bybit, cacheKey, result);
-              return result;
-            } catch (e) {
-              return null;
+          
+          function calculate2xProfitProbability(mtfData, currentPrice, side, leverage, liqAnalysis) {
+            const lev = leverage || LEVERAGE || 5;
+            
+            // If liquidation distance is X%, target profit is 2X%
+            const liqDistPct = liqAnalysis.liq_distance_pct;
+            const targetProfitPct = liqDistPct * 2;
+            
+            const targetPrice = side === 'long'
+              ? currentPrice * (1 + targetProfitPct / 100)
+              : currentPrice * (1 - targetProfitPct / 100);
+            
+            // Recent momentum calculation
+            const closes5m = mtfData.k5m.slice(-20).map(c => parseFloat(c[4]));
+            const momentum5m = (closes5m[closes5m.length - 1] / closes5m[0] - 1) * 100;
+            
+            const closes15m = mtfData.k15m.slice(-20).map(c => parseFloat(c[4]));
+            const momentum15m = (closes15m[closes15m.length - 1] / closes15m[0] - 1) * 100;
+            
+            // Direction alignment
+            const momentumAligned = (side === 'long' && momentum5m > 0 && momentum15m > 0) ||
+                                    (side === 'short' && momentum5m < 0 && momentum15m < 0);
+            
+            // Base probability from path simulation
+            const retSeries = [];
+            for (let i = 1; i < mtfData.k5m.length; i++) {
+              const c0 = parseFloat(mtfData.k5m[i-1][4]);
+              const c1 = parseFloat(mtfData.k5m[i][4]);
+              retSeries.push(Math.log(c1 / c0));
             }
+            
+            const mu = mean(retSeries);
+            const sigma = std(retSeries) || 0.001;
+            
+            // Simulate paths
+            const { p, ev_bps } = pathEVHeavy({
+              entry: currentPrice,
+              tp_bps: Math.round(targetProfitPct * 100),
+              sl_bps: Math.round(liqDistPct * 100),
+              side: side,
+              retSeries: retSeries.slice(-100),
+              mu: mu,
+              sigma: sigma,
+              steps: 48, // 4 hours in 5-min steps
+              N: 300,
+              cost_bps: COST_BPS,
+              t_df: 5
+            });
+            
+            // Adjust for momentum alignment
+            let p2x = p;
+            if (momentumAligned) p2x *= 1.15;
+            if (!momentumAligned) p2x *= 0.85;
+            
+            p2x = clamp(p2x, 0.01, 0.95);
+            
+            return {
+              p_2x_profit: +p2x.toFixed(4),
+              target_price: +targetPrice.toFixed(2),
+              target_profit_pct: +targetProfitPct.toFixed(2),
+              momentum_5m: +momentum5m.toFixed(2),
+              momentum_15m: +momentum15m.toFixed(2),
+              momentum_aligned: momentumAligned,
+              ev_bps: Math.round(ev_bps)
+            };
           }
-
-          async function fetchBybitFundingRate(symbol) {
-            const cacheKey = `bybit_funding_${symbol}`;
-            const cached = getCached(cache.bybit, cacheKey, TTL.bybit);
-            if (cached) return cached;
-            try {
-              const url = `${BYBIT_BASE}/v5/market/tickers?category=linear&symbol=${symbol}`;
-              const response = await fetchWithTimeout(url, {}, 10000);
-              if (!response.ok) return null;
-              const data = await response.json();
-              if (data?.retCode !== 0 || !data?.result?.list?.[0]) return null;
-              const ticker = data.result.list[0];
-              const result = {
-                symbol,
-                markPrice: +ticker.markPrice || 0,
-                indexPrice: +ticker.indexPrice || 0,
-                lastFundingRate: +ticker.fundingRate || 0,
-                nextFundingTime: +ticker.nextFundingTime || 0,
-                bid: +ticker.bid1Price || 0,
-                ask: +ticker.ask1Price || 0,
-                bidQty: +ticker.bid1Size || 0,
-                askQty: +ticker.ask1Size || 0,
-                ts: Date.now()
-              };
-              setCached(cache.bybit, cacheKey, result);
-              return result;
-            } catch (e) {
-              return null;
-            }
+          
+          function predictPrice5Min(mtfData, currentPrice) {
+            // Multi-timeframe linear regression
+            const makePrediction = (candles, weight) => {
+              const closes = candles.slice(-20).map(c => parseFloat(c[4]));
+              const n = closes.length;
+              const mx = (n - 1) / 2;
+              
+              let num = 0, den = 0;
+              for (let i = 0; i < n; i++) {
+                const x = i - mx;
+                const y = closes[i];
+                num += x * y;
+                den += x * x;
+              }
+              
+              const slope = den > 0 ? num / den : 0;
+              const prediction = closes[n - 1] + slope * 1; // 1 step ahead
+              return { prediction, weight };
+            };
+            
+            const pred5m = makePrediction(mtfData.k5m, 0.50);
+            const pred15m = makePrediction(mtfData.k15m, 0.30);
+            const pred1h = makePrediction(mtfData.k1h, 0.20);
+            
+            const weightedPrediction = 
+              (pred5m.prediction * pred5m.weight +
+               pred15m.prediction * pred15m.weight +
+               pred1h.prediction * pred1h.weight);
+            
+            return {
+              predicted_price: +weightedPrediction.toFixed(2),
+              change_pct: +((weightedPrediction - currentPrice) / currentPrice * 100).toFixed(3),
+              components: {
+                tf_5m: +pred5m.prediction.toFixed(2),
+                tf_15m: +pred15m.prediction.toFixed(2),
+                tf_1h: +pred1h.prediction.toFixed(2)
+              }
+            };
           }
-
-          async function fetchBybitOIHist(symbol) {
-            const cacheKey = `bybit_oi_hist_${symbol}`;
-            const cached = getCached(cache.bybit, cacheKey, TTL.bybit);
-            if (cached) return cached;
-            try {
-              const url = `${BYBIT_BASE}/v5/market/open-interest?category=linear&symbol=${symbol}&intervalTime=1h&limit=3`;
-              const response = await fetchWithTimeout(url, {}, 10000);
-              if (!response.ok) return null;
-              const data = await response.json();
-              if (data?.retCode !== 0 || !Array.isArray(data?.result?.list) || data.result.list.length < 2) return null;
-              const list = data.result.list;
-              const current = +list[0]?.openInterest || 0;
-              const prev1h  = +list[1]?.openInterest || 0;
-              const prev2h  = list[2] ? +list[2]?.openInterest : prev1h;
-              const fundingData = await fetchBybitFundingRate(symbol);
-              const markPrice = fundingData?.markPrice || 1;
-              const currentUSD = current * markPrice;
-              const prev1hUSD  = prev1h  * markPrice;
-              const prev2hUSD  = prev2h  * markPrice;
-              const oiDelta1h = prev1hUSD > 0 ? ((currentUSD - prev1hUSD) / prev1hUSD) : 0;
-              const oiDelta2h = prev2hUSD > 0 ? ((currentUSD - prev2hUSD) / prev2hUSD) : 0;
-              const result = {
-                symbol,
-                currentOI_USD: currentUSD,
-                prev1hOI_USD: prev1hUSD,
-                prev2hOI_USD: prev2hUSD,
-                oiDelta1hPct: Math.abs(oiDelta1h) * 100,
-                oiDelta2hPct: Math.abs(oiDelta2h) * 100,
-                oiDelta1hRaw: oiDelta1h,
-                ts: Date.now()
-              };
-              setCached(cache.bybit, cacheKey, result);
-              return result;
-            } catch (e) {
-              return null;
-            }
-          }
-
-          async function fetchBybitSpotPrice(symbol) {
-            const cacheKey = `bybit_spot_${symbol}`;
-            const cached = getCached(cache.bybit, cacheKey, TTL.bybit);
-            if (cached) return cached;
-            try {
-              const url = `${BYBIT_BASE}/v5/market/tickers?category=spot&symbol=${symbol}`;
-              const response = await fetchWithTimeout(url, {}, 8000);
-              if (!response.ok) return null;
-              const data = await response.json();
-              if (data?.retCode !== 0 || !data?.result?.list?.[0]) return null;
-              const result = { symbol, spotPrice: +data.result.list[0].lastPrice, ts: Date.now() };
-              setCached(cache.bybit, cacheKey, result);
-              return result;
-            } catch (e) {
-              return null;
-            }
-          }
-
-          async function fetchBybitFuturesDepth(symbol) {
+          
+          async function fetchBybitOrderbook(symbol) {
             const cacheKey = `bybit_depth_${symbol}`;
             const cached = getCached(cache.bybit, cacheKey, 5000);
             if (cached) return cached;
+            
             try {
-              const url = `${BYBIT_BASE}/v5/market/orderbook?category=linear&symbol=${symbol}&limit=${DEPTH_LIMIT}`;
-              const response = await fetchWithTimeout(url, {}, 8000);
-              if (!response.ok) return null;
-              const data = await response.json();
-              if (data?.retCode !== 0 || !data?.result) return null;
-              const result = {
-                bids: (data.result.b || []).map(x => [x[0], x[1]]),
-                asks: (data.result.a || []).map(x => [x[0], x[1]])
-              };
-              setCached(cache.bybit, cacheKey, result);
-              return result;
-            } catch (e) {
-              return null;
-            }
+              const validLimit = [1, 25, 50, 100, 200].find(l => l >= DEPTH_LIMIT) || 25;
+              const url = `${BYBIT_API}/v5/market/orderbook?category=linear&symbol=${symbol}&limit=${validLimit}`;
+              const data = await getJSON(url, 8000, 2);
+              
+              if (!await checkBybitResponse(data, "fetchBybitOrderbook")) return null;
+              const result = data.result;
+              if (!result?.b || !result?.a) return null;
+              const normalized = { bids: result.b, asks: result.a, ts: result.ts };
+              setCached(cache.bybit, cacheKey, normalized);
+              return normalized;
+            } catch (e) { return null; }
           }
+          
+          // =====================================================================
+          // BINANCE TESTNET — Fetch & Symbol Intersection
+          // =====================================================================
 
-          function calculateBasis(futuresPrice, spotPrice) {
-            if (!futuresPrice || !spotPrice || spotPrice <= 0) return { basis: 0, basis_bps: 0 };
-            const basis = (futuresPrice - spotPrice) / spotPrice;
-            return { basis, basis_bps: Math.round(basis * 10000) };
-          }
+          async function fetchBinanceTestnetTickers() {
+            const cacheKey = "binance_testnet_tickers";
+            const cached = getCached(cache.bybit, cacheKey, 60_000); // 60s TTL
+            if (cached) return cached;
 
-          // ═══════════════════════════════════════════════════════════════
-          //  GOLDEN METRICS — always populated for every symbol
-          // ═══════════════════════════════════════════════════════════════
-          async function fetchGoldenMetricsWithSpread(symbol) {
+            // Binance testnet /fapi/v1/ticker/24hr returns array of futures tickers
+            const url = `${BINANCE_TESTNET_BASE}/fapi/v1/ticker/24hr`;
             try {
-              const [kline, funding, oiHist, spot] = await Promise.all([
-                fetchBybit5mKline(symbol),
-                fetchBybitFundingRate(symbol),
-                fetchBybitOIHist(symbol),
-                fetchBybitSpotPrice(symbol)
-              ]);
-              if (!kline) return null;
+              log(`📡 Fetching Binance testnet tickers from: ${url}`);
+              const data = await getJSON(url, 20000, 2);
 
-              const basisInfo = calculateBasis(funding?.markPrice, spot?.spotPrice);
-              let spread_bps = 999;
-              let mid = funding?.markPrice || kline.lastClose || 0;
-              if (funding?.bid && funding?.ask && funding.bid > 0) {
-                mid = (funding.bid + funding.ask) / 2;
-                spread_bps = Math.round(((funding.ask - funding.bid) / mid) * 10000);
+              if (!Array.isArray(data)) {
+                log(`[fetchBinanceTestnetTickers] Unexpected response:`, JSON.stringify(data)?.slice(0, 120));
+                return [];
               }
 
-              return {
-                symbol,
-                oscillation_detected:    kline.oscillation_detected,
-                oscillation_strength:    kline.oscillation_strength,
-                expected_next_direction: kline.expected_next_direction,
-                prev_signed_pct:         kline.prev_signed_pct,
-                last_signed_pct:         kline.last_signed_pct,
-                vol_5m_pct:              kline.vol5mPct || 0,
-                prev_candle_change_pct:  kline.prevCandleChangePct || 0,
-                last_candle_change_pct:  kline.lastCandleChangePct || 0,
-                momentum_5m:             kline.momentum5m || 0,
-                funding_rate:            Math.abs(funding?.lastFundingRate || 0),
-                funding_rate_raw:        funding?.lastFundingRate || 0,
-                oi_delta_pct:            Math.max(oiHist?.oiDelta1hPct || 0, oiHist?.oiDelta2hPct || 0),
-                oi_delta_1h_pct:         oiHist?.oiDelta1hPct || 0,
-                oi_delta_2h_pct:         oiHist?.oiDelta2hPct || 0,
-                current_oi_usd:          oiHist?.currentOI_USD || 0,
-                volume_5m_usd:           kline.volume5mUSD || 0,
-                mark_price:              mid,
-                spot_price:              spot?.spotPrice || 0,
-                basis_bps:               basisInfo.basis_bps,
-                spread_bps,
-                bid: funding?.bid || 0,
-                ask: funding?.ask || 0,
-                ts: Date.now()
-              };
+              // Normalize to same shape we use for Bybit tickers
+              const normalized = data
+                .filter(t => t.symbol && t.symbol.endsWith("USDT"))
+                .map(t => ({
+                  symbol:        t.symbol,                        // e.g. BTCUSDT
+                  lastPrice:     t.lastPrice || t.closePrice || "0",
+                  price24hPcnt:  t.priceChangePercent
+                                   ? String(parseFloat(t.priceChangePercent) / 100)
+                                   : "0",
+                  turnover24h:   t.quoteVolume || t.volume || "0",
+                  bid1Price:     t.bidPrice  || "0",
+                  ask1Price:     t.askPrice  || "0",
+                  fundingRate:   "0",                             // testnet may not expose this
+                  source:        "binance_testnet"
+                }));
+
+              setCached(cache.bybit, cacheKey, normalized);
+              log(`✅ Binance testnet: ${normalized.length} USDT-margined symbols found`);
+              return normalized;
             } catch (e) {
+              log(`❌ Binance testnet tickers failed:`, e?.message || e);
+              return [];
+            }
+          }
+
+          async function fetchBinanceTestnetKlines(symbol, interval, limit) {
+            // Binance interval mapping from Bybit intervals
+            const intervalMap = { "1": "1m", "3": "3m", "5": "5m", "15": "15m",
+                                  "30": "30m", "60": "1h", "120": "2h", "240": "4h",
+                                  "360": "6h", "720": "12h", "D": "1d" };
+            const bnInterval = intervalMap[String(interval)] || interval;
+
+            const cacheKey = `bn_testnet_klines_${symbol}_${bnInterval}_${limit}`;
+            const cached = getCached(cache.bybit, cacheKey, 30000);
+            if (cached) return cached;
+
+            try {
+              const url = `${BINANCE_TESTNET_BASE}/fapi/v1/klines?symbol=${symbol}&interval=${bnInterval}&limit=${limit}`;
+              log(`📊 [BN-testnet] Fetching ${limit}x ${bnInterval} candles for ${symbol}`);
+              const data = await getJSON(url, 12000, 2);
+
+              if (!Array.isArray(data) || data.length === 0) return null;
+
+              // Binance kline format: [openTime, open, high, low, close, volume, closeTime, quoteAssetVolume, ...]
+              // Convert to Bybit format:  [timestamp, open, high, low, close, volume, turnover]
+              const candles = data.map(k => [
+                String(k[0]),  // openTime ms
+                String(k[1]),  // open
+                String(k[2]),  // high
+                String(k[3]),  // low
+                String(k[4]),  // close
+                String(k[5]),  // base volume
+                String(k[7])   // quote volume (turnover)
+              ]);
+              // Binance returns oldest-first (same as we need after Bybit's .reverse())
+              setCached(cache.bybit, cacheKey, candles);
+              return candles;
+            } catch (e) {
+              log(`❌ [BN-testnet] Klines failed for ${symbol}:`, e?.message || e);
               return null;
             }
           }
 
-          // ═══════════════════════════════════════════════════════════════
-          //  CONFIDENCE SCORE — SOFT / PROXIMITY-BASED
-          //  No hard gate on oscillation_detected.
-          //  Every coin gets a score proportional to how close it is
-          //  to the ±OSCILLATION_MIN_PCT threshold.
-          //  Perfect patterns score highest; nearest-match coins fill
-          //  the remaining TOP_N slots automatically.
-          // ═══════════════════════════════════════════════════════════════
-          function calculateHedgeConfidence(metrics) {
-            if (!metrics) return 0;
-            // Spread hard gate — too wide means unreliable fill
-            if (metrics.spread_bps > OSCILLATION_SPREAD_MAX_BPS) return 0;
+          async function fetchMultiTimeframeDataBinance(symbol) {
+            log(`🔍 [BN-testnet PHASE 1] Fetching MTF data for ${symbol}...`);
 
-            const prevAbs  = Math.abs(metrics.prev_signed_pct || 0);
-            const lastAbs  = Math.abs(metrics.last_signed_pct || 0);
-            const minMove  = Math.min(prevAbs, lastAbs);
-            const hasFlip  = metrics.prev_signed_pct !== 0
-                          && metrics.last_signed_pct  !== 0
-                          && Math.sign(metrics.prev_signed_pct) !== Math.sign(metrics.last_signed_pct);
+            const [k4h, k1h, k15m, k5m] = await Promise.all([
+              fetchBinanceTestnetKlines(symbol, "240", 10),
+              fetchBinanceTestnetKlines(symbol, "60",  40),
+              fetchBinanceTestnetKlines(symbol, "15",  160),
+              fetchBinanceTestnetKlines(symbol, "5",   480)
+            ]);
 
-            // Primary score: 0→50 as minMove scales toward OSCILLATION_MIN_PCT
-            // Coins below threshold still get partial credit
-            const proximityScore = Math.min(50,
-              (minMove / Math.max(0.01, OSCILLATION_MIN_PCT)) * 50
-            );
+            if (!k4h || !k1h || !k15m || !k5m) {
+              log(`   ❌ Incomplete BN-testnet data for ${symbol}`);
+              return null;
+            }
 
-            // Direction flip bonus (both candles must move in opposite directions)
-            const flipBonus    = hasFlip ? 20 : 0;
-
-            // Perfect pattern bonus (both candles exceed threshold AND flip)
-            const perfectBonus = metrics.oscillation_detected ? 15 : 0;
-
-            // Tight spread bonus (max 10)
-            const spreadBonus  = Math.max(0, Math.min(10,
-              (OSCILLATION_SPREAD_MAX_BPS - metrics.spread_bps) * 0.5
-            ));
-
-            // Secondary signals
-            const fundingBonus = Math.min(3, (metrics.funding_rate  || 0) * 10000 * 0.15);
-            const oiBonus      = Math.min(2, (metrics.oi_delta_pct  || 0) * 0.10);
-
-            return clamp(Math.round(
-              proximityScore + flipBonus + perfectBonus + spreadBonus + fundingBonus + oiBonus
-            ), 0, 100);
+            log(`   ✅ [BN-testnet] 4h(${k4h.length}) 1h(${k1h.length}) 15m(${k15m.length}) 5m(${k5m.length})`);
+            return { k4h, k1h, k15m, k5m };
           }
 
-          // ---------- Secondary store stub ----------
+          /**
+           * Returns the intersection of Bybit and Binance testnet symbols.
+           * Also merges ticker data so downstream code gets both prices.
+           */
+          async function getSharedSymbols(bybitTickers, binanceTickers) {
+            const bnSymbolSet = new Set(binanceTickers.map(t => t.symbol));
+            const bybitSymbolSet = new Set(bybitTickers.map(t => t.symbol));
+
+            const shared = bybitTickers.filter(t => bnSymbolSet.has(t.symbol));
+            log(`🔀 Symbol intersection: Bybit(${bybitSymbolSet.size}) ∩ Binance-testnet(${bnSymbolSet.size}) = ${shared.length} shared`);
+
+            // Build a lookup for Binance tickers by symbol
+            const bnBySymbol = new Map(binanceTickers.map(t => [t.symbol, t]));
+
+            // Enrich each shared Bybit ticker with Binance testnet data
+            return shared.map(bt => ({
+              ...bt,
+              binance_testnet: bnBySymbol.get(bt.symbol) || null
+            }));
+          }
+          // =====================================================================
+          // END BINANCE TESTNET SECTION
+          // =====================================================================
+
+          // ---------- Secondary store stub (no-op) ----------
           async function pushAuditSecondary(path, payload){
-            try{ return { ok:true, path }; }catch(e){ log("secondary store stub error", e?.message||e); return { ok:false, error:String(e) }; }
+            try{ return { ok:true, path }; }
+            catch(e){ log("secondary store stub error", e?.message||e); return { ok:false, error:String(e) }; }
           }
-
-          // ---------- Heartbeat (disabled for Bybit public-API mode) ----------
+          // ---------- Heartbeat & Zombie detection ----------
           async function heartbeatCheck(state){
             return { mismatches:0, zombies:0, details:[] };
           }
-
-          // ═══════════════════════════════════════════════════════════════
-          //  STATE / GIST / CALIBRATION
-          // ═══════════════════════════════════════════════════════════════
+          // ---------- State (Gist) + Calibration + Audit ----------
           async function loadState(){
             const token=process.env.GIST_TOKEN, id=process.env.GIST_ID;
-            const init={ v:"bybit-oscillation-7.0",
+            const init={ v:"bybit-hedge-1.0",
               run_counter: 0,
               cooldown:{}, cooldown_side:{}, pending:[], equity:[], closed:[],
               mr_lockout:{}, sym_stats:{}, sym_stats_real:{}, calibCoeffs:{}, lastReconcileTs:0,
@@ -808,527 +888,350 @@ jobs:
               if(!s.calibCoeffs)s.calibCoeffs={};
               if(!Array.isArray(s.calibration_holdout))s.calibration_holdout=[];
               if(!s.lastReconcileTs)s.lastReconcileTs=0;
-              if(!Array.isArray(s.learned_trade_keys))s.learned_trade_keys=[];
-              if(!s.calib_symbol_counts)s.calib_symbol_counts={};
-              if(s.run_counter==null)s.run_counter=0;
-              if(s.calib_last_version!==CALIB_VERSION){
+              if (!Array.isArray(s.learned_trade_keys)) s.learned_trade_keys = [];
+              if (!s.calib_symbol_counts) s.calib_symbol_counts = {};
+              if (s.run_counter == null) s.run_counter = 0;
+              if (s.calib_last_version !== CALIB_VERSION) {
                 log(`🔄 Calibration version change: ${s.calib_last_version} → ${CALIB_VERSION}`);
-                s.calibCoeffs={};
-                s.calib_last_version=CALIB_VERSION;
+                s.calibCoeffs = {};
+                s.calib_last_version = CALIB_VERSION;
               }
               return { state:s, persist:{ id, token, etag } };
             }catch(e){ log("loadState warn", e?.message||e); return { state:init, persist:null }; }
           }
-
-          function mergeStates(remote, local) {
-            const merged = { ...remote };
-            merged.run_counter = Math.max(local.run_counter || 0, remote.run_counter || 0);
-            const remoteKeys = Array.isArray(remote.learned_trade_keys) ? remote.learned_trade_keys : [];
-            const localKeys  = Array.isArray(local.learned_trade_keys)  ? local.learned_trade_keys  : [];
-            const localSet = new Set(localKeys);
-            const uniqueRemote = remoteKeys.filter(k => !localSet.has(k));
-            merged.learned_trade_keys = [...uniqueRemote, ...localKeys].slice(-2000);
-            const rCounts = remote.calib_symbol_counts || {};
-            const lCounts = local.calib_symbol_counts  || {};
-            const allCountKeys = new Set([...Object.keys(rCounts), ...Object.keys(lCounts)]);
-            const mergedCounts = {};
-            for (const k of allCountKeys) mergedCounts[k] = (rCounts[k]||0) + (lCounts[k]||0);
-            merged.calib_symbol_counts = mergedCounts;
-            const dropSet = new Set((local.__drop_pending_cids||[]).map(x=>String(x).trim()).filter(Boolean));
-            const id = (p) => String(p?.client_order_id||p?.clientOrderId||p?.idea_id||"").trim();
-            const remotePending = (remote.pending||[]).filter(p=>!dropSet.has(id(p)));
-            const remoteIds = new Set(remotePending.map(id));
-            const newLocalPending = (local.pending||[]).filter(p=>{ const k=id(p); return k&&!remoteIds.has(k); });
-            merged.pending = [...remotePending, ...newLocalPending];
-            merged.equity = Array.isArray(remote.equity) ? remote.equity : [];
-            merged.sym_stats_real = remote.sym_stats_real || {};
-            merged.sym_stats = remote.sym_stats || {};
-            merged.lastReconcileTs = remote.lastReconcileTs || 0;
-            if('fees' in remote) merged.fees = remote.fees;
-            merged.cooldown = local.cooldown || {};
-            merged.cooldown_side = local.cooldown_side || {};
-            merged.mr_lockout = local.mr_lockout || {};
-            merged.calibCoeffs = {};
-            const allKeys = new Set([...Object.keys(remote.calibCoeffs||{}), ...Object.keys(local.calibCoeffs||{})]);
-            for (const key of allKeys) {
-              const r = remote.calibCoeffs?.[key];
-              const l = local.calibCoeffs?.[key];
-              if (!r) merged.calibCoeffs[key] = l;
-              else if (!l) merged.calibCoeffs[key] = r;
-              else {
-                const newer = ((r.n||0) >= (l.n||0)) ? r : l;
-                const older = ((r.n||0) >= (l.n||0)) ? l : r;
-                merged.calibCoeffs[key] = {
-                  ...newer,
-                  recent_errors: [...(newer.recent_errors||[]), ...(older.recent_errors||[])].slice(-CALIB_ERROR_WINDOW),
-                  recent_predictions: [...(newer.recent_predictions||[]), ...(older.recent_predictions||[])].slice(-100)
-                };
-              }
-            }
-            const keyClosed = (c) => { const cid=c?.trade_details?.client_order_id||c.client_order_id||c.idea_id||""; const tx=c?.ts_exit_ms||c?.exit_ts_ms||""; return `${cid}|${tx}`; };
-            const localClosedMap = new Map((local.closed||[]).map(c=>[keyClosed(c),c]));
-            merged.closed = (remote.closed||[]).map(rc => {
-              const lc = localClosedMap.get(keyClosed(rc));
-              if (!lc) return rc;
-              const learned = Boolean(rc.learned||lc.learned);
-              const learned_at_ts = learned ? (rc.learned_at_ts||lc.learned_at_ts||Date.now()) : undefined;
-              return { ...rc, learned, learned_at_ts };
-            });
-            merged.version_ts = Date.now();
-            log("[gha] mergeStates: remote_pending_after_drops", remotePending.length, "appended_new_local", newLocalPending.length, "merged_pending", merged.pending.length);
-            return merged;
-          }
-
-          async function saveState(persist, state, auditOut, retries=2, blindFallback=true) {
-            if (!persist) { log("WARN: No persist—skipping Gist save."); return; }
-            const gistUrl = `https://api.github.com/gists/${persist.id}`;
-            const mkFiles = (s) => ({ "state.json": { content: JSON.stringify(s) } });
-            const wipeToEmpty = state && Object.keys(state).length === 1 && state.run_counter === 0;
-            async function patch(files, etag) {
-              const headers = { Authorization: `Bearer ${persist.token}`, "Accept": "application/vnd.github+json", "Content-Type": "application/json", "User-Agent": UA };
-              if (etag) headers["If-Match"] = etag;
-              return await fetchWithTimeout(gistUrl, { method: "PATCH", headers, body: JSON.stringify({ files }) }, 15000);
-            }
-            let toSave = state;
-            let etag = persist.etag || null;
-            for (let attempt = 0; attempt <= retries; attempt++) {
-              log("DEBUG: saveState attempt", attempt, "etag?", !!etag, "pending=", (toSave.pending||[]).length);
-              const r = await patch(mkFiles(toSave), etag);
-              if (r.ok) { const newEtag = r.headers.get("etag"); persist.etag = newEtag||persist.etag; log("SUCCESS: Gist updated! Status=", r.status, "pending now=", (toSave.pending||[]).length); return; }
-              const body = (await r.text().catch(()=>""))?.slice(0,300)||"";
-              log("WARN: saveState failed status=", r.status, "body=", body);
-              if (r.status === 429) { const ra=Number(r.headers.get("retry-after")||2); log("WARN: Rate limited. Backing off", ra, "s"); await sleep(ra*1000); continue; }
-              if (r.status === 412) {
-                if (wipeToEmpty) { log("DEBUG: 412 during wipe - skipping merge"); break; }
-                const r2 = await fetchWithTimeout(gistUrl, { headers: { Authorization:`Bearer ${persist.token}`, "Accept":"application/vnd.github+json", "User-Agent":UA } }, 12000);
-                if (!r2.ok) { log("ERROR: Refetch for merge failed status=", r2.status); break; }
-                const remoteEtag = r2.headers.get("etag");
-                const remoteGist = await r2.json();
-                const remoteContent = remoteGist.files?.["state.json"]?.content;
-                const remoteState = remoteContent ? JSON.parse(remoteContent) : {};
-                toSave = mergeStates(remoteState, state);
-                etag = remoteEtag || null;
-                await sleep(250 + Math.floor(Math.random()*250));
-                continue;
-              }
-              break;
-            }
-            if (blindFallback) {
-              log("WARN: Falling back to blind PATCH (no If-Match).");
-              if (!wipeToEmpty) {
-                try {
-                  const r2 = await fetchWithTimeout(gistUrl, { headers: { Authorization:`Bearer ${persist.token}`, "Accept":"application/vnd.github+json", "User-Agent":UA } }, 12000);
-                  if (r2.ok) { const remoteGist=await r2.json(); const rc=remoteGist.files?.["state.json"]?.content; toSave=mergeStates(rc?JSON.parse(rc):{}, state); log("DEBUG: Pre-blind-patch merge successful."); }
-                  else log("WARN: Pre-blind-patch re-fetch failed status=", r2.status);
-                } catch (e) { log("ERROR: Exception during pre-blind-patch re-fetch:", e?.message||String(e)); }
-              } else { toSave={ run_counter:0 }; log("DEBUG: WipeToEmpty=true → skipping pre-merge"); }
-              const r3 = await patch(mkFiles(toSave), null);
-              if (r3.ok) { const newEtag=r3.headers.get("etag"); persist.etag=newEtag||persist.etag; log("SUCCESS: Blind Gist update ok. pending=", (toSave.pending||[]).length); }
-              else { const body=(await r3.text().catch(()=>""))?.slice(0,300)||""; log("ERROR: Blind save failed status=", r3.status, "body=", body); }
-            }
-          }
-
           const regFromKey = (k) => k?.includes("regime:trend") ? "trend" : k?.includes("regime:meanrevert") ? "meanrevert" : null;
-
-          function cleanExpiredCooldowns(state) {
-            const now = Date.now();
-            if (state.cooldown) { for (const [base,ts] of Object.entries(state.cooldown)) { if (now-ts>=COOLDOWN_MS) delete state.cooldown[base]; } }
-            if (state.cooldown_side) { for (const [base,obj] of Object.entries(state.cooldown_side)) { if (now-(obj.ts_ms||0)>=COOLDOWN_MS) delete state.cooldown_side[base]; } }
-            if (state.mr_lockout) { for (const [sym,expiry] of Object.entries(state.mr_lockout)) { if (now>=expiry) delete state.mr_lockout[sym]; } }
-            log(`🧹 Cleaned cooldowns: ${Object.keys(state.cooldown||{}).length} base, ${Object.keys(state.cooldown_side||{}).length} side`);
-          }
-
-          function cleanExpiredClosedTrades(state) {
-            const MAX_CLOSED_TRADES = 10;
-            if (!Array.isArray(state.closed)) { state.closed=[]; return; }
-            const before = state.closed.length;
-            if (before <= MAX_CLOSED_TRADES) { log(`📦 Closed trades: ${before}/${MAX_CLOSED_TRADES}`); return; }
-            state.closed.sort((a,b)=>{ const aT=a.ts_exit_ms||a.exit_ts_ms||0, bT=b.ts_exit_ms||b.exit_ts_ms||0; return bT-aT; });
-            state.closed = state.closed.slice(0, MAX_CLOSED_TRADES);
-            log(`🗑️  Kept ${MAX_CLOSED_TRADES} most recent closed trades, removed ${before-state.closed.length} old ones`);
-          }
-
-          const getCoeffs = (state, side, regime) => {
-            const key = `${side}_${regime}`;
-            if (!state.calibCoeffs) state.calibCoeffs = {};
-            if (!state.calibCoeffs[key]) return null;
-            const existing = state.calibCoeffs[key];
-            if (existing.version !== CALIB_VERSION) {
-              log(`📦 Resetting ${key} (version ${existing.version} → ${CALIB_VERSION})`);
-              const def = { version:CALIB_VERSION, a:0, b:1, n:0, n_tp:0, n_sl:0, momentum_a:0, momentum_b:0, recent_errors:[], recent_predictions:[], last_reset_n:0, created_at:existing.created_at||Date.now(), last_updated:Date.now() };
-              state.calibCoeffs[key] = def;
-              return def;
-            }
-            return existing;
-          };
-
-          function learnFromGistRealFills(state){
-            if(!Array.isArray(state.learned_trade_keys))state.learned_trade_keys=[];
-            const learnedSet=new Set(state.learned_trade_keys);
-            if(!state.calib_symbol_counts)state.calib_symbol_counts={};
-            const learnable=(state.closed||[]).filter(c=>c.reconciliation==="exchange_trade_history"&&!c.learned&&c.p_raw!=null&&isFinite(c.p_raw)&&c.p_raw>0.01&&c.p_raw<0.99);
-            if(learnable.length===0){ log("📚 No new fills to learn from this cycle."); return; }
-            log(`📚 Learning from ${learnable.length} real fills...`);
-            const pRawValues=learnable.map(c=>c.p_raw).filter(p=>p!=null);
-            const pMean=mean(pRawValues), pStd=std(pRawValues)||0.1;
-            const useOutlierFilter=learnable.length>=20&&pStd>0;
-            let stats={learned:0,skipped_ttl:0,skipped_dup:0,skipped_invalid:0,skipped_poison:0,skipped_outlier:0};
-            for(const c of learnable){
-              const reg=c.regime||regFromKey(c.calib_key);
-              if(!reg||!c.side){stats.skipped_invalid++;continue;}
-              if(useOutlierFilter&&Math.abs((c.p_raw-pMean)/pStd)>OUTLIER_ZSCORE){stats.skipped_outlier++;continue;}
-              const cid=c.client_order_id||c.trade_details?.client_order_id||"";
-              const sym=c.symbolFull||c.symbol||"UNK";
-              const side=c.side||"?"; const exit=c.exit_reason||"";
-              const tEntry=Math.floor((c.ts_entry_ms||c.entry_ts_ms||0)/1000);
-              const tExit=Math.floor((c.ts_exit_ms||c.exit_ts_ms||0)/1000);
-              const learn_key=crypto.createHash('sha256').update(`${cid}|${sym}|${side}|${tEntry}|${tExit}|${exit}`).digest('hex').slice(0,32);
-              if(learnedSet.has(learn_key)){stats.skipped_dup++;continue;}
-              const symCountKey=`${side}_${reg}_${sym}`;
-              const currentTotal=state.calibCoeffs?.[`${side}_${reg}`]?.n||0;
-              const currentSymCount=state.calib_symbol_counts[symCountKey]||0;
-              const futureTotal=currentTotal+1, futureSymCount=currentSymCount+1;
-              if(futureTotal>20&&futureSymCount/futureTotal>MAX_SYMBOL_CONTRIBUTION){stats.skipped_poison++;continue;}
-              const tp_hit=exit==="tp"||c.realized?.tp_hit===true;
-              const sl_hit=exit==="sl"||c.realized?.sl_hit===true;
-              if(!tp_hit&&!sl_hit){stats.skipped_ttl++;c.learned_skip_reason="ttl_exit";continue;}
-              const pnl=c.pnl_bps||0;
-              if((tp_hit&&pnl<-10)||(sl_hit&&pnl>10)){stats.skipped_invalid++;continue;}
-              const outcome=tp_hit?1:0;
-              try{ updateCalibration(state,c.side,reg,c.p_raw,outcome); learnedSet.add(learn_key); state.calib_symbol_counts[symCountKey]=currentSymCount+1; c.learned=true; c.learned_at_ts=Date.now(); stats.learned++; }
-              catch(e){ stats.skipped_invalid++; }
-            }
-            if(Object.keys(state.calib_symbol_counts||{}).length>500){ const keep=Object.entries(state.calib_symbol_counts).sort((a,b)=>b[1]-a[1]).slice(0,300); state.calib_symbol_counts=Object.fromEntries(keep); }
-            state.learned_trade_keys=Array.from(learnedSet).slice(-2000);
-            log(`✅ Learned=${stats.learned} | Skipped: TTL=${stats.skipped_ttl} Dup=${stats.skipped_dup} Invalid=${stats.skipped_invalid} Poison=${stats.skipped_poison} Outlier=${stats.skipped_outlier}`);
-          }
-
-          function validateCalibration(state) {
-            const report={};
-            for(const key of Object.keys(state.calibCoeffs||{})){
-              const coeff=state.calibCoeffs[key];
-              if(coeff.n<CALIB_MIN_SAMPLES){report[key]={status:"insufficient_data",n:coeff.n};continue;}
-              const predictions=coeff.recent_predictions||[];
-              let brier_raw=null,brier_cal=null;
-              if(predictions.length>=10){
-                const clamp01=p=>Math.max(1e-6,Math.min(1-1e-6,p));
-                brier_raw=mean(predictions.map(p=>(p.outcome-clamp01(p.p_raw))**2));
-                brier_cal=mean(predictions.map(p=>(p.outcome-clamp01(p.p_cal))**2));
-              }
-              const avg_error=mean(coeff.recent_errors||[]);
-              const win_rate=coeff.n>0?(coeff.n_tp||0)/coeff.n:null;
-              const is_healthy=avg_error<0.38&&coeff.b>0.1&&Math.abs(coeff.a)<COEFF_BOUND_A*0.8&&Math.abs(coeff.b)<COEFF_BOUND_B*0.8&&(brier_cal==null||brier_cal<0.23);
-              report[key]={n:coeff.n,n_tp:coeff.n_tp||0,n_sl:coeff.n_sl||0,win_rate:win_rate?.toFixed(3)||"N/A",a:coeff.a.toFixed(4),b:coeff.b.toFixed(4),avg_error:avg_error.toFixed(3),brier_raw:brier_raw?.toFixed(4)||"N/A",brier_cal:brier_cal?.toFixed(4)||"N/A",improvement:(brier_raw&&brier_cal)?((brier_raw-brier_cal)/brier_raw*100).toFixed(1)+"%":"N/A",status:is_healthy?"healthy":"degraded"};
-            }
-            if(Object.keys(report).length>0){ log("📊 Calibration Health:"); for(const [k,v] of Object.entries(report)) log(`   ${k}: ${v.status} | n=${v.n} wr=${v.win_rate} brier=${v.brier_cal} a=${v.a} b=${v.b}`); }
-            return report;
-          }
-
-          function updateCalibration(state, side, regime, pRaw, outcome) {
-            if(pRaw==null||!isFinite(pRaw)||pRaw<=0||pRaw>=1) return;
-            const coeff=getCoeffs(state,side,regime);
-            if(!coeff){ log(`⏭️  Skip learning [${side}_${regime}]: no existing calibration`); return; }
-            if(!coeff.recent_predictions)coeff.recent_predictions=[];
-            coeff.recent_predictions.push({p_raw:pRaw,p_cal:calibrateP(state,side,regime,pRaw),outcome,ts:Date.now()});
-            if(coeff.recent_predictions.length>100)coeff.recent_predictions.shift();
-            const before_a=coeff.a, before_b=coeff.b;
-            const warmup_n=20, warmup_factor=Math.min(1,(coeff.n+1)/warmup_n);
-            const base_lr=MIN_LEARNING_RATE+(MAX_LEARNING_RATE-MIN_LEARNING_RATE)/Math.sqrt(1+coeff.n/10);
-            const lr=base_lr*warmup_factor;
-            const eps=1e-7;
-            const pSafe=Math.max(eps,Math.min(1-eps,pRaw));
-            const x=Math.max(-6,Math.min(6,Math.log(pSafe/(1-pSafe))));
-            const z=Math.max(-10,Math.min(10,coeff.a+coeff.b*x));
-            const pHat=1/(1+Math.exp(-z));
-            const error=outcome-pHat;
-            const grad_a=-error, grad_b=-error*x;
-            const beta1=MOMENTUM_RATE;
-            coeff.momentum_a=beta1*coeff.momentum_a-lr*grad_a;
-            coeff.momentum_b=beta1*coeff.momentum_b-lr*grad_b;
-            const lambda=LEARNING_DECAY;
-            const a_next=(1-lambda*lr)*coeff.a+coeff.momentum_a;
-            const b_next=(1-lambda*lr)*coeff.b+coeff.momentum_b;
-            const hit_a=(a_next<-COEFF_BOUND_A||a_next>COEFF_BOUND_A);
-            const hit_b=(b_next<-COEFF_BOUND_B||b_next>COEFF_BOUND_B);
-            if(b_next<0.05){ coeff.b=1.0; coeff.momentum_b=0; coeff.a=clamp(coeff.a,-1.0,1.0); }
-            else { coeff.a=clamp(a_next,-COEFF_BOUND_A,COEFF_BOUND_A); coeff.b=clamp(b_next,-COEFF_BOUND_B,COEFF_BOUND_B); if(hit_a)coeff.momentum_a*=0.5; if(hit_b)coeff.momentum_b*=0.5; }
-            if(!coeff.recent_errors)coeff.recent_errors=[];
-            coeff.recent_errors.push(Math.abs(error));
-            if(coeff.recent_errors.length>CALIB_ERROR_WINDOW)coeff.recent_errors.shift();
-            const alpha=0.1;
-            const weights=coeff.recent_errors.map((_,i)=>Math.exp(alpha*i));
-            const weight_sum=weights.reduce((a,b)=>a+b,0)||1;
-            const weighted_error=coeff.recent_errors.reduce((acc,e,i)=>acc+e*weights[i],0)/weight_sum;
-            const should_reset=weighted_error>CALIBRATION_RESET_THRESHOLD&&coeff.n>CALIB_MIN_RESET_N&&(coeff.n-(coeff.last_reset_n||0))>20;
-            if(should_reset){ log(`🔄 RESET [${side}_${regime}] n=${coeff.n}`); coeff.a=0; coeff.b=1; coeff.momentum_a=0; coeff.momentum_b=0; coeff.recent_errors=[]; coeff.last_reset_n=coeff.n; }
-            coeff.n++;
-            if(outcome===1)coeff.n_tp=(coeff.n_tp||0)+1;
-            else coeff.n_sl=(coeff.n_sl||0)+1;
-            coeff.last_updated=Date.now();
-            const mag=Math.sqrt(grad_a*grad_a+grad_b*grad_b);
-            log(`📚 [${side}_${regime}] n=${coeff.n} lr=${lr.toFixed(5)} |∇|=${mag.toFixed(4)} err=${error.toFixed(4)}`);
-            state.calibCoeffs[`${side}_${regime}`]=coeff;
-          }
-
-          const calibrateP=(state,side,regime,pRaw)=>{
-            const coeff=getCoeffs(state,side,regime);
-            if(!coeff||pRaw==null||!isFinite(pRaw))return 0.5;
-            const x=Math.max(-5,Math.min(5,logit(pRaw)));
-            return sigmoid(coeff.a+coeff.b*x);
-          };
-          const calibratorInfo=(state,side,regime)=>{ const coeff=getCoeffs(state,side,regime); if(!coeff)return{type:"logistic",n:0,a:0,b:1}; return{type:"logistic",n:coeff.n,a:coeff.a,b:coeff.b}; };
-
-          function getSymbolAdj(state, base) {
-            const real=state.sym_stats_real?.[base];
-            const s=real||state.sym_stats?.[base];
-            if(!s||s.n<6)return 1.0;
-            const winRate=s.wins/s.n, avgPnL=s.pnl_sum/s.n;
-            let m=1.0;
-            if(winRate<0.4)m*=0.7;
-            if(avgPnL<0)m*=0.8;
-            return clamp(m,0.5,1.2);
-          }
-
+          
+          
           const TRADE_CSV_KEYS=["ts_close_iso","idea_id","client_order_id","symbol","side","pnl_bps","entry_ts_ms","exit_ts_ms","entry_price","exit_price","qty","commission_bps","commission_quote_usdt","commission_asset_entry","commission_asset_exit","maker_taker_entry","maker_taker_exit","slip_realized_bps","reconciliation","fingerprint_entry","fingerprint_exit","calib_key","p_raw","p_pred","regime","source"];
-          function buildAuditOutputs(state){
-            const lastNClosed=(state.closed||[]).slice(-5000);
-            const closedAudit=lastNClosed.map(x=>JSON.stringify(x)).join("\n");
-            const lastHoldout=(state.calibration_holdout||[]).slice(-500);
-            const disagreements=lastHoldout.map(x=>JSON.stringify(x)).join("\n");
-            const rows=[];
-            for(const c of lastNClosed){
-              const td=c.trade_details||{};
-              const row={ts_close_iso:new Date(c.ts_exit_ms||Date.now()).toISOString(),idea_id:td.idea_id||"",client_order_id:td.client_order_id||"",symbol:c.symbolFull||"",side:c.side||"",pnl_bps:c.pnl_bps,entry_ts_ms:c.ts_entry_ms||"",exit_ts_ms:c.ts_exit_ms||"",entry_price:c.price_entry||"",exit_price:c.price_exit||"",qty:c.qty||"",commission_bps:td.commission_bps!=null?td.commission_bps:"",commission_quote_usdt:td.commission_quote_usdt!=null?td.commission_quote_usdt:"",commission_asset_entry:td.commission_asset_entry||"",commission_asset_exit:td.commission_asset_exit||"",maker_taker_entry:td.maker_taker_entry||"",maker_taker_exit:td.maker_taker_exit||"",slip_realized_bps:td.slip_realized_bps!=null?td.slip_realized_bps:"",reconciliation:c.reconciliation||"",fingerprint_entry:td.fingerprint_entry||"",fingerprint_exit:td.fingerprint_exit||"",calib_key:c.calib_key||"",p_raw:c.p_raw!=null?c.p_raw:"",p_pred:c.p_pred!=null?c.p_pred:"",regime:c.regime||"",source:c.reconciliation||""};
-              rows.push(toCSVLine(row,TRADE_CSV_KEYS));
-            }
-            return { closedAudit, disagreements, tradesCsv:[TRADE_CSV_KEYS.join(","),...rows].join("\n") };
-          }
-
+          
+          
+          // Re-implementing the unchanged stubs for clarity
+          function mergeStates(remote, local) { const merged = { ...remote }; merged.run_counter = Math.max(local.run_counter || 0, remote.run_counter || 0); const remoteKeys = Array.isArray(remote.learned_trade_keys) ? remote.learned_trade_keys : []; const localKeys = Array.isArray(local.learned_trade_keys) ? local.learned_trade_keys : []; const localSet = new Set(localKeys); const uniqueRemote = remoteKeys.filter(k => !localSet.has(k)); merged.learned_trade_keys = [...uniqueRemote, ...localKeys].slice(-2000); const rCounts = remote.calib_symbol_counts || {}; const lCounts = local.calib_symbol_counts || {}; const allCountKeys = new Set([...Object.keys(rCounts), ...Object.keys(lCounts)]); const mergedCounts = {}; for (const k of allCountKeys) { mergedCounts[k] = (rCounts[k] || 0) + (lCounts[k] || 0); } merged.calib_symbol_counts = mergedCounts; const dropSet = new Set((local.__drop_pending_cids || []).map(x => String(x).trim()).filter(Boolean)); const id = (p) => String(p?.client_order_id || p?.clientOrderId || p?.idea_id || "").trim(); const remotePending = (remote.pending || []).filter(p => !dropSet.has(id(p))); const remoteIds = new Set(remotePending.map(id)); const newLocalPending = (local.pending || []).filter(p => { const k = id(p); return k && !remoteIds.has(k); }); merged.pending = [...remotePending, ...newLocalPending]; merged.equity = Array.isArray(remote.equity) ? remote.equity : []; merged.sym_stats_real = remote.sym_stats_real || {}; merged.sym_stats = remote.sym_stats || {}; merged.lastReconcileTs = remote.lastReconcileTs || 0; if ('fees' in remote) merged.fees = remote.fees; merged.cooldown = local.cooldown || {}; merged.cooldown_side = local.cooldown_side || {}; merged.mr_lockout = local.mr_lockout || {}; merged.calibCoeffs = {}; const allKeys = new Set([ ...Object.keys(remote.calibCoeffs || {}), ...Object.keys(local.calibCoeffs || {}) ]); for (const key of allKeys) { const r = remote.calibCoeffs?.[key]; const l = local.calibCoeffs?.[key]; if (!r) merged.calibCoeffs[key] = l; else if (!l) merged.calibCoeffs[key] = r; else { const newer = ((r.n||0) >= (l.n||0)) ? r : l; const older = ((r.n||0) >= (l.n||0)) ? l : r; merged.calibCoeffs[key] = { ...newer, recent_errors: [...(newer.recent_errors || []), ...(older.recent_errors || [])].slice(-CALIB_ERROR_WINDOW), recent_predictions: [...(newer.recent_predictions || []), ...(older.recent_predictions || [])].slice(-100) }; } } const keyClosed = (c) => { const cid = c?.trade_details?.client_order_id || c.client_order_id || c.idea_id || ""; const tx  = c?.ts_exit_ms || c?.exit_ts_ms || ""; return `${cid}|${tx}`; }; const localClosedMap = new Map((local.closed||[]).map(c => [keyClosed(c), c])); merged.closed = (remote.closed || []).map(rc => { const lc = localClosedMap.get(keyClosed(rc)); if (!lc) return rc; const learned = Boolean(rc.learned || lc.learned); const learned_at_ts = learned ? (rc.learned_at_ts || lc.learned_at_ts || Date.now()) : undefined; return { ...rc, learned, learned_at_ts }; }); merged.version_ts = Date.now(); log("[gha] mergeStates: remote_pending_after_drops", remotePending.length, "appended_new_local", newLocalPending.length, "merged_pending", merged.pending.length); return merged; }
+          async function saveState(persist, state, auditOut, retries=2, blindFallback=true) { if (!persist) { log("WARN: No persist—skipping Gist save."); return; } const gistUrl = `https://api.github.com/gists/${persist.id}`; const mkFiles = (s) => ({ "state.json": { content: JSON.stringify(s) } }); const wipeToEmpty = state && Object.keys(state).length === 1 && state.run_counter === 0; async function patch(files, etag) { const headers = { Authorization: `Bearer ${persist.token}`, "Accept": "application/vnd.github+json", "Content-Type": "application/json", "User-Agent": UA }; if (etag) headers["If-Match"] = etag; return await fetchWithTimeout(gistUrl, { method: "PATCH", headers, body: JSON.stringify({ files }) }, 15000); } let toSave = state; let etag = persist.etag || null; for (let attempt = 0; attempt <= retries; attempt++) { log("DEBUG: saveState attempt", attempt, "etag?", !!etag, "pending=", (toSave.pending||[]).length); const r = await patch(mkFiles(toSave), etag); if (r.ok) { const newEtag = r.headers.get("etag"); persist.etag = newEtag || persist.etag; log("SUCCESS: Gist updated! Status=", r.status, "pending now=", (toSave.pending||[]).length); return; } const body = (await r.text().catch(()=> ""))?.slice(0, 300) || ""; log("WARN: saveState failed status=", r.status, "body=", body); if (r.status === 429) { const ra = Number(r.headers.get("retry-after") || 2); log("WARN: Rate limited. Backing off", ra, "s"); await sleep(ra * 1000); continue; } if (r.status === 412) { if (wipeToEmpty) { log("DEBUG: 412 during wipe - skipping merge"); break; } const r2 = await fetchWithTimeout(gistUrl, { headers: { Authorization: `Bearer ${persist.token}`, "Accept": "application/vnd.github+json", "User-Agent": UA } }, 12000); if (!r2.ok) { log("ERROR: Refetch for merge failed status=", r2.status); break; } const remoteEtag = r2.headers.get("etag"); const remoteGist = await r2.json(); const remoteContent = remoteGist.files?.["state.json"]?.content; const remoteState = remoteContent ? JSON.parse(remoteContent) : {}; toSave = mergeStates(remoteState, state); etag = remoteEtag || null; await sleep(250 + Math.floor(Math.random()*250)); continue; } break; } if (blindFallback) { log("WARN: Falling back to blind PATCH (no If-Match)."); if (!wipeToEmpty) { try { const r2 = await fetchWithTimeout(gistUrl, { headers: { Authorization: `Bearer ${persist.token}`, "Accept": "application/vnd.github+json", "User-Agent": UA } }, 12000); if (r2.ok) { const remoteGist = await r2.json(); const remoteContent = remoteGist.files?.["state.json"]?.content; const remoteState = remoteContent ? JSON.parse(remoteContent) : {}; toSave = mergeStates(remoteState, state); log("DEBUG: Pre-blind-patch merge successful."); } else { log("WARN: Pre-blind-patch re-fetch failed status=", r2.status, ". Will save local state."); } } catch (e) { log("ERROR: Exception during pre-blind-patch re-fetch:", e?.message || String(e)); } } else { toSave = { run_counter: 0 }; log("DEBUG: WipeToEmpty=true → skipping pre-merge, forcing {run_counter:0}"); } const r3 = await patch(mkFiles(toSave), null); if (r3.ok) { const newEtag = r3.headers.get("etag"); persist.etag = newEtag || persist.etag; log("SUCCESS: Blind Gist update ok. pending=", (toSave.pending||[]).length); } else { const body = (await r3.text().catch(()=> ""))?.slice(0, 300) || ""; log("ERROR: Blind save failed status=", r3.status, "body=", body); } } }
+          function cleanExpiredCooldowns(state) { const now = Date.now(); if (state.cooldown) { for (const [base, ts] of Object.entries(state.cooldown)) { if (now - ts >= COOLDOWN_MS) { delete state.cooldown[base]; } } } if (state.cooldown_side) { for (const [base, obj] of Object.entries(state.cooldown_side)) { if (now - (obj.ts_ms || 0) >= COOLDOWN_MS) { delete state.cooldown_side[base]; } } } if (state.mr_lockout) { for (const [sym, expiry] of Object.entries(state.mr_lockout)) { if (now >= expiry) { delete state.mr_lockout[sym]; } } } log(`🧹 Cleaned cooldowns: ${Object.keys(state.cooldown || {}).length} base, ${Object.keys(state.cooldown_side || {}).length} side, ${Object.keys(state.mr_lockout || {}).length} mr_lockout`); }
+          function cleanExpiredClosedTrades(state) { const MAX_CLOSED_TRADES = 10; if (!Array.isArray(state.closed)) { state.closed = []; return; } const before = state.closed.length; if (before <= MAX_CLOSED_TRADES) { log(`📦 Closed trades: ${before}/${MAX_CLOSED_TRADES} (no cleanup needed)`); return; } state.closed.sort((a, b) => { const aTime = a.ts_exit_ms || a.exit_ts_ms || 0; const bTime = b.ts_exit_ms || b.exit_ts_ms || 0; return bTime - aTime; }); state.closed = state.closed.slice(0, MAX_CLOSED_TRADES); const removed = before - state.closed.length; log(`🗑️  Kept ${MAX_CLOSED_TRADES} most recent closed trades, removed ${removed} old ones`); }
+          const getCoeffs = (state, side, regime) => { const key = `${side}_${regime}`; if (!state.calibCoeffs) state.calibCoeffs = {}; if (!state.calibCoeffs[key]) { return null; } const existing = state.calibCoeffs[key]; if (existing.version !== CALIB_VERSION) { log(`📦 Resetting ${key} (version ${existing.version} → ${CALIB_VERSION})`); const def = { version: CALIB_VERSION, a: 0, b: 1, n: 0, n_tp: 0, n_sl: 0, momentum_a: 0, momentum_b: 0, recent_errors: [], recent_predictions: [], last_reset_n: 0, created_at: existing.created_at || Date.now(), last_updated: Date.now() }; state.calibCoeffs[key] = def; return def; } return existing; };
+          function learnFromGistRealFills(state){ if (!Array.isArray(state.learned_trade_keys)) state.learned_trade_keys = []; const learnedSet = new Set(state.learned_trade_keys); if (!state.calib_symbol_counts) state.calib_symbol_counts = {}; const learnable = (state.closed || []).filter(c => c.reconciliation === "exchange_trade_history" && !c.learned && c.p_raw != null && isFinite(c.p_raw) && c.p_raw > 0.01 && c.p_raw < 0.99 ); if (learnable.length === 0) { log("📚 No new fills to learn from this cycle."); return; } log(`📚 Learning from ${learnable.length} real fills...`); const pRawValues = learnable.map(c => c.p_raw).filter(p => p != null); const pMean = mean(pRawValues); const pStd = std(pRawValues) || 0.1; const useOutlierFilter = learnable.length >= 20 && pStd > 0; let stats = { learned: 0, skipped_ttl: 0, skipped_dup: 0, skipped_invalid: 0, skipped_poison: 0, skipped_outlier: 0 }; for (const c of learnable) { const reg = c.regime || regFromKey(c.calib_key); if (!reg || !c.side) { stats.skipped_invalid++; continue; } if (useOutlierFilter && Math.abs((c.p_raw - pMean) / pStd) > OUTLIER_ZSCORE) { log(`⚠️  Outlier p_raw=${c.p_raw.toFixed(4)} z=${((c.p_raw - pMean) / pStd).toFixed(2)}`); stats.skipped_outlier++; continue; } const cid = c.client_order_id || c.trade_details?.client_order_id || ""; const sym = c.symbolFull || c.symbol || "UNK"; const side = c.side || "?"; const exit = c.exit_reason || ""; const tEntry = Math.floor((c.ts_entry_ms || c.entry_ts_ms || 0) / 1000); const tExit = Math.floor((c.ts_exit_ms || c.exit_ts_ms || 0) / 1000); const learn_key = crypto.createHash('sha256').update(`${cid}|${sym}|${side}|${tEntry}|${tExit}|${exit}`).digest('hex').slice(0, 32); if (learnedSet.has(learn_key)) { stats.skipped_dup++; continue; } const symCountKey = `${side}_${reg}_${sym}`; const currentTotal = state.calibCoeffs?.[`${side}_${reg}`]?.n || 0; const currentSymCount = state.calib_symbol_counts[symCountKey] || 0; const futureTotal = currentTotal + 1; const futureSymCount = currentSymCount + 1; if (futureTotal > 20 && futureSymCount / futureTotal > MAX_SYMBOL_CONTRIBUTION) { log(`⚠️  ${sym} would be ${(futureSymCount / futureTotal * 100).toFixed(1)}% of ${side}_${reg} (limit ${(MAX_SYMBOL_CONTRIBUTION * 100).toFixed(0)}%)`); stats.skipped_poison++; continue; } const tp_hit = exit === "tp" || c.realized?.tp_hit === true; const sl_hit = exit === "sl" || c.realized?.sl_hit === true; if (!tp_hit && !sl_hit) { stats.skipped_ttl++; c.learned_skip_reason = "ttl_exit"; continue; } const pnl = c.pnl_bps || 0; if ((tp_hit && pnl < -10) || (sl_hit && pnl > 10)) { log(`⚠️  Anomaly: ${sym} ${side} exit=${exit} pnl=${pnl}bps - skipping`); stats.skipped_invalid++; continue; } const outcome = tp_hit ? 1 : 0; try { updateCalibration(state, c.side, reg, c.p_raw, outcome); learnedSet.add(learn_key); state.calib_symbol_counts[symCountKey] = currentSymCount + 1; c.learned = true; c.learned_at_ts = Date.now(); stats.learned++; log(`  ✓ ${sym} ${side} ${exit.toUpperCase()} pnl=${pnl}bps p=${c.p_raw.toFixed(3)} reg=${reg}`); } catch(e) { log(`  ✗ Learn error: ${e?.message || e}`); stats.skipped_invalid++; } } if (Object.keys(state.calib_symbol_counts || {}).length > 500) { const keep = Object.entries(state.calib_symbol_counts).sort((a, b) => b[1] - a[1]).slice(0, 300); state.calib_symbol_counts = Object.fromEntries(keep); } state.learned_trade_keys = Array.from(learnedSet).slice(-2000); log(`✅ Learned=${stats.learned} | Skipped: TTL=${stats.skipped_ttl} Dup=${stats.skipped_dup} Invalid=${stats.skipped_invalid} Poison=${stats.skipped_poison} Outlier=${stats.skipped_outlier}`); }
+          function validateCalibration(state) { const report = {}; for (const key of Object.keys(state.calibCoeffs || {})) { const coeff = state.calibCoeffs[key]; if (coeff.n < CALIB_MIN_SAMPLES) { report[key] = { status: "insufficient_data", n: coeff.n }; continue; } const predictions = coeff.recent_predictions || []; let brier_raw = null, brier_cal = null; if (predictions.length >= 10) { const clamp01 = p => Math.max(1e-6, Math.min(1 - 1e-6, p)); brier_raw = mean(predictions.map(p => { const pSafe = clamp01(p.p_raw); return (p.outcome - pSafe) ** 2; })); brier_cal = mean(predictions.map(p => { const pSafe = clamp01(p.p_cal); return (p.outcome - pSafe) ** 2; })); } const avg_error = mean(coeff.recent_errors || []); const win_rate = coeff.n > 0 ? (coeff.n_tp || 0) / coeff.n : null; const samples_since_reset = coeff.n - (coeff.last_reset_n || 0); const is_healthy = avg_error < 0.38 && coeff.b > 0.1 && Math.abs(coeff.a) < COEFF_BOUND_A * 0.8 && Math.abs(coeff.b) < COEFF_BOUND_B * 0.8 && (brier_cal == null || brier_cal < 0.23); report[key] = { n: coeff.n, n_tp: coeff.n_tp || 0, n_sl: coeff.n_sl || 0, win_rate: win_rate?.toFixed(3) || "N/A", a: coeff.a.toFixed(4), b: coeff.b.toFixed(4), avg_error: avg_error.toFixed(3), brier_raw: brier_raw?.toFixed(4) || "N/A", brier_cal: brier_cal?.toFixed(4) || "N/A", improvement: (brier_raw && brier_cal) ? ((brier_raw - brier_cal) / brier_raw * 100).toFixed(1) + "%" : "N/A", samples_since_reset, status: is_healthy ? "healthy" : "degraded" }; } if (Object.keys(report).length > 0) { log("📊 Calibration Health:"); for (const [k, v] of Object.entries(report)) { log(`   ${k}: ${v.status} | n=${v.n} wr=${v.win_rate} brier=${v.brier_cal} (${v.improvement} better) a=${v.a} b=${v.b}`); } } return report; }
+          function updateCalibration(state, side, regime, pRaw, outcome) { if (pRaw == null || !isFinite(pRaw) || pRaw <= 0 || pRaw >= 1) return; const coeff = getCoeffs(state, side, regime); if (!coeff) { log(`⏭️  Skip learning [${side}_${regime}]: no existing calibration`); return; } if (!coeff.recent_predictions) coeff.recent_predictions = []; coeff.recent_predictions.push({ p_raw: pRaw, p_cal: calibrateP(state, side, regime, pRaw), outcome, ts: Date.now() }); if (coeff.recent_predictions.length > 100) coeff.recent_predictions.shift(); const before_a = coeff.a; const before_b = coeff.b; const warmup_n = 20; const warmup_factor = Math.min(1, (coeff.n + 1) / warmup_n); const base_lr = MIN_LEARNING_RATE + (MAX_LEARNING_RATE - MIN_LEARNING_RATE) / Math.sqrt(1 + coeff.n / 10); const lr = base_lr * warmup_factor; const eps = 1e-7; const pSafe = Math.max(eps, Math.min(1 - eps, pRaw)); const x = Math.log(pSafe / (1 - pSafe)); const x_clamped = Math.max(-6, Math.min(6, x)); const z = coeff.a + coeff.b * x_clamped; const z_clamped = Math.max(-10, Math.min(10, z)); const pHat = 1 / (1 + Math.exp(-z_clamped)); const error = outcome - pHat; const grad_a = -error; const grad_b = -error * x_clamped; const beta1 = MOMENTUM_RATE; coeff.momentum_a = beta1 * coeff.momentum_a - lr * grad_a; coeff.momentum_b = beta1 * coeff.momentum_b - lr * grad_b; const lambda = LEARNING_DECAY; const a_next = (1 - lambda * lr) * coeff.a + coeff.momentum_a; const b_next = (1 - lambda * lr) * coeff.b + coeff.momentum_b; const hit_a = (a_next < -COEFF_BOUND_A || a_next > COEFF_BOUND_A); const hit_b = (b_next < -COEFF_BOUND_B || b_next > COEFF_BOUND_B); if (b_next < 0.05) { log(`⚠️  Negative slope [${side}_${regime}]: b=${b_next.toFixed(3)} → reset to 1.0`); coeff.b = 1.0; coeff.momentum_b = 0; coeff.a = clamp(coeff.a, -1.0, 1.0); } else { coeff.a = clamp(a_next, -COEFF_BOUND_A, COEFF_BOUND_A); coeff.b = clamp(b_next, -COEFF_BOUND_B, COEFF_BOUND_B); if (hit_a) coeff.momentum_a *= 0.5; if (hit_b) coeff.momentum_b *= 0.5; } if (!coeff.recent_errors) coeff.recent_errors = []; coeff.recent_errors.push(Math.abs(error)); if (coeff.recent_errors.length > CALIB_ERROR_WINDOW) { coeff.recent_errors.shift(); } const alpha = 0.1; const weights = coeff.recent_errors.map((_, i) => Math.exp(alpha * i)); const weight_sum = weights.reduce((a, b) => a + b, 0) || 1; const weighted_error = coeff.recent_errors.reduce((acc, e, i) => acc + e * weights[i], 0) / weight_sum; const should_reset = ( weighted_error > CALIBRATION_RESET_THRESHOLD && coeff.n > CALIB_MIN_RESET_N && (coeff.n - (coeff.last_reset_n || 0)) > 20 ); if (should_reset) { log(`🔄 RESET [${side}_${regime}] n=${coeff.n} weighted_err=${weighted_error.toFixed(3)} > ${CALIBRATION_RESET_THRESHOLD}`); coeff.a = 0; coeff.b = 1; coeff.momentum_a = 0; coeff.momentum_b = 0; coeff.recent_errors = []; coeff.last_reset_n = coeff.n; } coeff.n++; if (outcome === 1) coeff.n_tp = (coeff.n_tp || 0) + 1; else coeff.n_sl = (coeff.n_sl || 0) + 1; coeff.last_updated = Date.now(); const mag = Math.sqrt(grad_a * grad_a + grad_b * grad_b); log(`📚 [${side}_${regime}] n=${coeff.n} (${coeff.n_tp}tp/${coeff.n_sl}sl) lr=${lr.toFixed(5)} |∇|=${mag.toFixed(4)}`); log(`   p_raw=${pRaw.toFixed(4)} → p̂=${pHat.toFixed(4)} vs y=${outcome} (err=${error.toFixed(4)})`); log(`   a: ${before_a.toFixed(4)}→${coeff.a.toFixed(4)} | b: ${before_b.toFixed(4)}→${coeff.b.toFixed(4)}${(hit_a || hit_b) ? ' [CLIP]' : ''}`); log(`   Quality: weighted_err=${weighted_error.toFixed(3)} window=${coeff.recent_errors.length}`); state.calibCoeffs[`${side}_${regime}`] = coeff; }
+          const calibrateP=(state, side, regime, pRaw)=>{ const coeff = getCoeffs(state, side, regime); if (!coeff || pRaw == null || !isFinite(pRaw)) return 0.5; const x = Math.max(-5, Math.min(5, logit(pRaw))); return sigmoid(coeff.a + coeff.b * x); };
+          const calibratorInfo=(state,side,regime)=>{ const coeff=getCoeffs(state,side,regime); if (!coeff) return { type:"logistic", n:0, a:0, b:1 }; return { type:"logistic", n:coeff.n, a:coeff.a, b:coeff.b }; };
+          function getSymbolAdj(state, base) { const real = state.sym_stats_real?.[base]; const s = real || state.sym_stats?.[base]; if (!s || s.n < 6) return 1.0; const winRate = s.wins / s.n; const avgPnL = s.pnl_sum / s.n; let m = 1.0; if (winRate < 0.4) m *= 0.7; if (avgPnL < 0) m *= 0.8; return clamp(m, 0.5, 1.2); }
+          function buildAuditOutputs(state){ const lastNClosed=(state.closed||[]).slice(-5000); const closedAudit=lastNClosed.map(x=>JSON.stringify(x)).join("\n"); const lastHoldout=(state.calibration_holdout||[]).slice(-500); const disagreements=lastHoldout.map(x=>JSON.stringify(x)).join("\n"); const rows=[]; for(const c of lastNClosed){ const td=c.trade_details||{}; const row={ ts_close_iso: new Date(c.ts_exit_ms||c.predicted_snapshot?.ts_ms||Date.now()).toISOString(), idea_id: td.idea_id||"", client_order_id: td.client_order_id||"", symbol: c.symbolFull||"", side: c.side||"", pnl_bps: c.pnl_bps, entry_ts_ms: c.ts_entry_ms||"", exit_ts_ms: c.ts_exit_ms||"", entry_price: c.price_entry||"", exit_price: c.price_exit||"", qty: c.qty||"", commission_bps: td.commission_bps!=null?td.commission_bps:"", commission_quote_usdt: td.commission_quote_usdt!=null?td.commission_quote_usdt:"", commission_asset_entry: td.commission_asset_entry||"", commission_asset_exit: td.commission_asset_exit||"", maker_taker_entry: td.maker_taker_entry||"", maker_taker_exit: td.maker_taker_exit||"", slip_realized_bps: td.slip_realized_bps!=null?td.slip_realized_bps:"", reconciliation: c.reconciliation||"", fingerprint_entry: td.fingerprint_entry||"", fingerprint_exit: td.fingerprint_exit||"", calib_key: c.calib_key||"", p_raw: c.p_raw!=null?c.p_raw:"", p_pred: c.p_pred!=null?c.p_pred:"", regime: c.regime||"", source: c.reconciliation||"" }; rows.push(toCSVLine(row, TRADE_CSV_KEYS)); } const header=TRADE_CSV_KEYS.join(","); const tradesCsv=[header,...rows].join("\n"); return { closedAudit, disagreements, tradesCsv }; }
           async function candleSimForIdea(p){ return { status:"sim_disabled", closed:false }; }
-
-          // ═══════════════════════════════════════════════════════════════
-          //  MAIN
-          // ═══════════════════════════════════════════════════════════════
-          let reason="ok", selectionTier="oscillation";
+          // ---------- Main ----------
+          let reason="ok", selectionTier="confidence";
           try{
             const { state, persist } = await loadState();
             state.run_counter = (state.run_counter || 0) + 1;
-            log(`🔄 Run ${state.run_counter}/3`);
-            const SHOULD_WIPE = (state.run_counter >= 3);
+            log(`🔄 Run ${state.run_counter}/6`);
+            const SHOULD_WIPE = (state.run_counter >= 6);
             if (SHOULD_WIPE) {
-              log("🗑️  RUN 3: WIPE GIST AND RESTART FRESH");
+              log("🗑️  RUN 6: WIPE GIST AND RESTART FRESH");
               await saveState(persist, { run_counter: 0 }, {}, 2, true);
-              state.v="bybit-oscillation-7.0"; state.run_counter=1;
-              state.cooldown={}; state.cooldown_side={}; state.pending=[]; state.equity=[]; state.closed=[];
-              state.mr_lockout={}; state.sym_stats={}; state.sym_stats_real={}; state.calibCoeffs={};
-              state.lastReconcileTs=0; state.calibration_holdout=[]; state.learned_trade_keys=[];
-              state.calib_symbol_counts={}; state.calib_last_version=CALIB_VERSION;
-              log("♻️  State reset to fresh. Continuing...");
+              state.v = "bybit-hedge-1.0";
+              state.run_counter = 1;
+              state.cooldown = {}; state.cooldown_side = {}; state.pending = [];
+              state.equity = []; state.closed = []; state.mr_lockout = {};
+              state.sym_stats = {}; state.sym_stats_real = {}; state.calibCoeffs = {};
+              state.lastReconcileTs = 0; state.calibration_holdout = [];
+              state.learned_trade_keys = []; state.calib_symbol_counts = {};
+              state.calib_last_version = CALIB_VERSION;
+              log("♻️  State reset to fresh. Continuing with idea generation...");
             }
-
             learnFromGistRealFills(state);
             cleanExpiredCooldowns(state);
             cleanExpiredClosedTrades(state);
-
             const preserved = {
-              v: state.v||"bybit-oscillation-7.0", run_counter: state.run_counter||0,
-              cooldown: state.cooldown||{}, cooldown_side: state.cooldown_side||{},
-              mr_lockout: state.mr_lockout||{}, calibCoeffs: state.calibCoeffs||{},
-              learned_trade_keys: state.learned_trade_keys||[], calib_symbol_counts: state.calib_symbol_counts||{},
-              calib_last_version: state.calib_last_version||CALIB_VERSION,
-              pending: [], closed: state.closed||[], equity: state.equity||[], sym_stats_real: state.sym_stats_real||{},
-              sym_stats: {}, calibration_holdout: [], lastReconcileTs: 0
+              v: state.v || "bybit-hedge-1.0", run_counter: state.run_counter || 0,
+              cooldown: state.cooldown || {}, cooldown_side: state.cooldown_side || {},
+              mr_lockout: state.mr_lockout || {}, calibCoeffs: state.calibCoeffs || {},
+              learned_trade_keys: state.learned_trade_keys || [],
+              calib_symbol_counts: state.calib_symbol_counts || {},
+              calib_last_version: state.calib_last_version || CALIB_VERSION,
+              pending: [], closed: state.closed || [], equity: state.equity || [],
+              sym_stats_real: state.sym_stats_real || {}, sym_stats: {},
+              calibration_holdout: [], lastReconcileTs: 0
             };
             Object.assign(state, preserved);
-            log(`♻️  Fresh cycle: ${Object.keys(state.cooldown||{}).length} cooldowns, ${(state.closed||[]).length} closed trades`);
-
+            log(`♻️  Fresh cycle: ${Object.keys(state.cooldown).length} cooldowns, ${(state.closed||[]).length} closed trades, ${Object.keys(state.calibCoeffs || {}).length} calib models`);
+            
             const calibHealth = validateCalibration(state);
             if(!todOK) reason="tod_gate";
-
-            // ── Fetch universe ────────────────────────────────────────
-            log("📡 Fetching Bybit universe...");
-            const bybitSymbols = await fetchBybitFuturesSymbols();
-            if (!bybitSymbols || bybitSymbols.length === 0) {
-              log("❌ No Bybit symbols found");
-              reason = "no_bybit_symbols";
-              throw new Error("No Bybit symbols available");
+            log("HEDGE mode:", HEDGE ? "ON (will double ideas: long+short per symbol, full size each)" : "OFF (normal, one-directional)");
+            // ========== DYNAMIC UNIVERSE: BYBIT ∩ BINANCE TESTNET ==========
+            log("📡 [STEP 1/3] Fetching Bybit Linear tickers...");
+            const allBybitTickers = await fetchBybitAllTickers();
+            if (!allBybitTickers || allBybitTickers.length === 0) {
+              throw new Error("Failed to fetch Bybit tickers.");
             }
-            log(`✅ Bybit universe: ${bybitSymbols.length} USDT perpetuals`);
+            const bybitUniverseCount = allBybitTickers.length;
 
-            const equityStats=(eq)=>{ const day=Date.now()-24*3600*1000; let pnl24=0,cum=0,peak=0,dd=0; for(const e of eq||[]){ if(e.ts_ms>=day)pnl24+=e.pnl_bps; cum+=e.pnl_bps; if(cum>peak)peak=cum; dd=Math.min(dd,cum-peak); } return { pnl24_bps:Math.round(pnl24), peak_dd_bps:Math.round(dd) }; };
+            log("📡 [STEP 2/3] Fetching Binance testnet tickers...");
+            const allBinanceTickers = await fetchBinanceTestnetTickers();
+            // Binance testnet failure is non-fatal — fall back to Bybit-only
+            const useCrossExchange = allBinanceTickers.length > 0;
+
+            log(`📡 [STEP 3/3] Computing symbol intersection (cross-exchange=${useCrossExchange})...`);
+            const sharedTickers = useCrossExchange
+              ? await getSharedSymbols(allBybitTickers, allBinanceTickers)
+              : allBybitTickers.map(t => ({ ...t, binance_testnet: null }));
+
+            log(`📊 Universe: Bybit=${bybitUniverseCount} | Binance-testnet=${allBinanceTickers.length} | Shared=${sharedTickers.length}`);
+
+            const minVol24h = MIN_QV_ENV > 0 ? MIN_QV_ENV : 20000000;
+
+            const filteredTickers = sharedTickers.filter(t =>
+              t.symbol.endsWith("USDT") &&
+              parseFloat(t.turnover24h) > minVol24h &&
+              !STABLES.has(t.symbol.replace("USDT", "")) &&
+              !(state.cooldown?.[t.symbol.replace("USDT", "")] &&
+                (Date.now() - (state.cooldown[t.symbol.replace("USDT", "")] || 0) < COOLDOWN_MS))
+            );
+            log(`📈 After filters: ${filteredTickers.length} liquid, non-stable, non-cooldown SHARED symbols (min vol $${minVol24h / 1e6}M)`);
+
+            if (filteredTickers.length === 0) {
+              throw new Error("No shared symbols passed filters — check Binance testnet connectivity.");
+            }
+
+            const gainers = filteredTickers
+              .filter(t => parseFloat(t.price24hPcnt) > 0)
+              .sort((a, b) => parseFloat(b.price24hPcnt) - parseFloat(a.price24hPcnt));
+            const losers = filteredTickers
+              .filter(t => parseFloat(t.price24hPcnt) < 0)
+              .sort((a, b) => parseFloat(a.price24hPcnt) - parseFloat(b.price24hPcnt));
+
+            const takeEach = 5; // 5 gainers + 5 losers = 10
+            log(`🏆 Selecting top ${takeEach} gainers + ${takeEach} losers from SHARED symbols.`);
+
+            const topCandidates = [
+              ...gainers.slice(0, takeEach),
+              ...losers.slice(0, takeEach)
+            ];
+
+            log(`📋 Top shared candidates: ${topCandidates.map(t =>
+              `${t.symbol}(BY:${(parseFloat(t.price24hPcnt)*100).toFixed(1)}%${t.binance_testnet ? `/BN:${(parseFloat(t.binance_testnet.price24hPcnt)*100).toFixed(1)}%` : ''})`
+            ).join(', ')}`);
+            const equityStats=(eq)=>{ const day=Date.now()-24*3600*1000; let pnl24=0,cum=0,peak=0,dd=0; for(const e of eq||[]){ if(e.ts_ms>=day) pnl24+=e.pnl_bps; cum+=e.pnl_bps; if(cum>peak) peak=cum; dd=Math.min(dd,cum-peak); } return { pnl24_bps:Math.round(pnl24), peak_dd_bps:Math.round(dd) }; };
             const { pnl24_bps, peak_dd_bps } = equityStats(state.equity);
-            const throttle=(pnl24_bps<=DD_24H_LIMIT_BPS)||(peak_dd_bps<=DD_PEAK_LIMIT_BPS);
-
-            // ── Fetch golden metrics for all eligible symbols ─────────
-            log(`📊 Fetching oscillation metrics (target: ±${OSCILLATION_MIN_PCT}% per 5-min candle)...`);
-            const BATCH_SIZE = 15;
-            const BATCH_DELAY = 300;
-            const allMetrics = [];
-
-            const eligibleSymbols = bybitSymbols.filter(sym => {
-              const lastTs = state.cooldown?.[sym.base] || 0;
-              return !lastTs || (Date.now() - lastTs) >= COOLDOWN_MS;
-            });
-            log(`📋 Eligible symbols after cooldown filter: ${eligibleSymbols.length}/${bybitSymbols.length}`);
-
-            for (let i = 0; i < eligibleSymbols.length; i += BATCH_SIZE) {
-              const batch = eligibleSymbols.slice(i, i + BATCH_SIZE);
-              const batchResults = await Promise.all(
-                batch.map(async (sym) => {
-                  try {
-                    const metrics = await fetchGoldenMetricsWithSpread(sym.symbol);
-                    if (!metrics) return null;
-                    return { ...sym, ...metrics, hedge_confidence: calculateHedgeConfidence(metrics) };
-                  } catch (e) { return null; }
-                })
-              );
-              for (const r of batchResults) { if (r && r.mark_price > 0) allMetrics.push(r); }
-              if (i + BATCH_SIZE < eligibleSymbols.length) await sleep(BATCH_DELAY);
-            }
-            log(`📈 Fetched metrics for ${allMetrics.length}/${eligibleSymbols.length} symbols`);
-
-            // ═══════════════════════════════════════════════════════════
-            //  RANKING — soft proximity score, NO hard oscillation gate
-            //  Perfect patterns (both candles ≥ ±3% and flip) rank first.
-            //  All other coins rank by proximity — always fill TOP_N.
-            // ═══════════════════════════════════════════════════════════
-            const rankedCoins = allMetrics
-              .filter(m => m.hedge_confidence > 0 && m.mark_price > 0)
-              .sort((a, b) =>
-                b.hedge_confidence - a.hedge_confidence ||
-                Math.min(Math.abs(b.prev_signed_pct), Math.abs(b.last_signed_pct)) -
-                Math.min(Math.abs(a.prev_signed_pct), Math.abs(a.last_signed_pct))
-              );
-
-            const perfectCount = rankedCoins.filter(m => m.oscillation_detected).length;
-            log(`🎯 Perfect ±${OSCILLATION_MIN_PCT}% oscillation: ${perfectCount}/${allMetrics.length} | Ranked pool: ${rankedCoins.length}`);
-
-            const topCandidates = rankedCoins.slice(0, 10);
-            log("🏆 Top candidates (by proximity score):");
-            for (let i = 0; i < topCandidates.length; i++) {
-              const m = topCandidates[i];
-              const tag = m.oscillation_detected ? "✅PERFECT" : "🔸NEAREST";
-              log(`   ${i+1}. ${m.symbol} [${tag}] conf=${m.hedge_confidence} | prev=${m.prev_signed_pct>=0?"+":""}${m.prev_signed_pct.toFixed(2)}% → last=${m.last_signed_pct>=0?"+":""}${m.last_signed_pct.toFixed(2)}% | spread=${m.spread_bps}bps | side→${m.expected_next_direction}`);
-            }
-
-            if (perfectCount === 0) {
-              log(`⚠️  No perfect oscillation this cycle — selecting ${Math.min(TOP_N, rankedCoins.length)} nearest-match coins.`);
-              selectionTier = "proximity";
-            }
-
-            // ── Build selected ideas from ranked coins ────────────────
-            const TARGET_TOP_N = Math.max(1, TOP_N || 3);
-            let selected = [];
-
-            for (const cand of topCandidates) {
-              if (selected.length >= TARGET_TOP_N) break;
-              if (selected.some(s => s.base === cand.base)) continue; // diversity
-
-              // Side from oscillation pattern — always populated
-              const side = cand.expected_next_direction;
-
-              // TP/SL around the observed last-candle move
-              // For perfect matches use last move; for proximity use threshold as proxy
-              const refMovePct = Math.max(
-                Math.abs(cand.last_signed_pct),
-                OSCILLATION_MIN_PCT * 0.5   // floor so tiny candles still get sensible TP/SL
-              );
-              const lastMoveBps = Math.round(refMovePct * 100);
-              const tp_bps = Math.max(30, Math.round(lastMoveBps * 0.50));
-              const sl_bps = Math.max(15, Math.round(lastMoveBps * 0.30));
-
-              const cost_bps = COST_BPS + Math.round(cand.spread_bps / 2);
-
-              // Win-rate estimate — perfect oscillation gets full 55-70% band
-              // Proximity matches get a conservative 52-60% band
-              const winBase = cand.oscillation_detected ? 0.55 : 0.52;
-              const winBonus = cand.oscillation_detected
-                ? 0.01 * cand.oscillation_strength
-                : 0.005 * Math.min(Math.abs(cand.prev_signed_pct), Math.abs(cand.last_signed_pct));
-              const p_win = clamp(winBase + winBonus, 0.50, 0.70);
-              const ev_bps = Math.round(p_win * tp_bps - (1 - p_win) * sl_bps - cost_bps);
-
-              if (ev_bps < 0) {
-                log(`   ⏭️  Skip ${cand.symbol}: negative EV (${ev_bps}bps)`);
+            const throttle=(pnl24_bps<=DD_24H_LIMIT_BPS) || (peak_dd_bps<=DD_PEAK_LIMIT_BPS);
+            // ========== PHASE 1: SELECT TOP 10 & FETCH DATA ==========
+            log("🎯 [PHASE 1] Selecting top 10 candidates and fetching multi-timeframe data...");
+            const top10 = topCandidates.slice(0, 10);
+            const analysisCandidates = [];
+            for (const cand of top10) {
+              const symbol = cand.symbol;
+              const mtfData = await fetchMultiTimeframeData(symbol, !!cand.binance_testnet);
+              
+              if (!mtfData) {
+                log(`   ⏭️  Skip ${symbol}: Failed to fetch candles`);
                 continue;
               }
-
-              selected.push({
-                symbol: cand.symbol,
-                base: cand.base,
-                quote: cand.quote,
-                side,
-                mark_price: cand.mark_price,
-                spread_bps: cand.spread_bps,
-                tp_bps,
-                sl_bps,
-                cost_bps,
-                rrr: +(tp_bps / sl_bps).toFixed(2),
-                p_win: +p_win.toFixed(3),
-                p_lcb: +p_win.toFixed(3),
-                p_raw: +p_win.toFixed(3),
-                ev_bps,
-                exp_lcb_bps: ev_bps,
-                oscillation_detected:    cand.oscillation_detected,
-                oscillation_strength:    cand.oscillation_strength,
-                prev_signed_pct:         cand.prev_signed_pct,
-                last_signed_pct:         cand.last_signed_pct,
-                expected_next_direction: cand.expected_next_direction,
-                regime: cand.oscillation_detected ? "oscillation" : "proximity",
-                style:  cand.oscillation_detected ? "oscillation" : "proximity",
-                vol_5m_pct:         cand.vol_5m_pct,
-                momentum_5m:        cand.momentum_5m,
-                funding_rate:       cand.funding_rate,
-                funding_rate_raw:   cand.funding_rate_raw,
-                oi_delta_pct:       cand.oi_delta_pct,
-                volume_5m_usd:      cand.volume_5m_usd,
-                basis_bps:          cand.basis_bps,
-                current_oi_usd:     cand.current_oi_usd,
-                spot_price:         cand.spot_price,
-                confidence: cand.hedge_confidence,
-                hedge_confidence: cand.hedge_confidence,
-                hold_sec: 300,
-                reasons: reasonBuilder({
-                  oscillation_detected: cand.oscillation_detected,
-                  oscillation_strength: cand.oscillation_strength,
-                  prev_signed_pct:      cand.prev_signed_pct,
-                  last_signed_pct:      cand.last_signed_pct,
-                  spread_bps:           cand.spread_bps,
-                  funding_rate:         cand.funding_rate,
-                  oi_delta_pct:         cand.oi_delta_pct,
-                  volume_5m_usd:        cand.volume_5m_usd,
-                  basis_bps:            cand.basis_bps
-                }),
-                ret5: []
+              
+              const currentPrice = parseFloat(cand.lastPrice);
+              
+              analysisCandidates.push({
+                symbol,
+                base: symbol.replace("USDT", ""),
+                currentPrice,
+                mtfData,
+                ticker: cand
+              });
+              
+              await sleep(100); // Rate limit protection
+            }
+            log(`✅ [PHASE 1] Prepared ${analysisCandidates.length}/10 symbols for analysis\n`);
+            // ========== PHASE 2: LIQUIDATION & 2X PROFIT ANALYSIS ==========
+            log("📊 [PHASE 2] Calculating liquidation and 2x profit probabilities...");
+            const analyzed = [];
+            for (const cand of analysisCandidates) {
+              log(`\n   🔬 Analyzing ${cand.symbol} @ $${cand.currentPrice}...`);
+              
+              // Try both long and short
+              const longLiq = calculateLiquidationProbability(cand.mtfData, cand.currentPrice, 'long', LEVERAGE);
+              const long2x = calculate2xProfitProbability(cand.mtfData, cand.currentPrice, 'long', LEVERAGE, longLiq);
+              
+              const shortLiq = calculateLiquidationProbability(cand.mtfData, cand.currentPrice, 'short', LEVERAGE);
+              const short2x = calculate2xProfitProbability(cand.mtfData, cand.currentPrice, 'short', LEVERAGE, shortLiq);
+              
+              // Choose best side (lowest liq + highest 2x)
+              const longScore = long2x.p_2x_profit - 2 * longLiq.p_liquidation;
+              const shortScore = short2x.p_2x_profit - 2 * shortLiq.p_liquidation;
+              
+              const bestSide = longScore > shortScore ? 'long' : 'short';
+              const liq = bestSide === 'long' ? longLiq : shortLiq;
+              const profit2x = bestSide === 'long' ? long2x : short2x;
+              const score = Math.max(longScore, shortScore);
+              
+              log(`      LONG:  P(liq)=${longLiq.p_liquidation} P(2x)=${long2x.p_2x_profit} score=${longScore.toFixed(3)}`);
+              log(`      SHORT: P(liq)=${shortLiq.p_liquidation} P(2x)=${short2x.p_2x_profit} score=${shortScore.toFixed(3)}`);
+              log(`      ✅ CHOSEN: ${bestSide.toUpperCase()} (score=${score.toFixed(3)})`);
+              log(`         Liq Price: $${liq.liq_price} (${liq.liq_distance_pct}% away)`);
+              log(`         Target: $${profit2x.target_price} (+${profit2x.target_profit_pct}%)`);
+              log(`         Momentum: 5m=${profit2x.momentum_5m}% 15m=${profit2x.momentum_15m}% aligned=${profit2x.momentum_aligned}`);
+              
+              analyzed.push({
+                ...cand,
+                side: bestSide,
+                liq_analysis: liq,
+                profit_analysis: profit2x,
+                score: score,
+                long_score: longScore,
+                short_score: shortScore
               });
             }
-
-            log(`✅ Selected ${selected.length} ideas (${selected.filter(s=>s.oscillation_detected).length} perfect, ${selected.filter(s=>!s.oscillation_detected).length} proximity)`);
-            for (const s of selected) {
-              const tag = s.oscillation_detected ? "✅" : "🔸";
-              log(`   📌 ${tag} ${s.symbol} ${s.side.toUpperCase()} | prev=${s.prev_signed_pct>=0?"+":""}${s.prev_signed_pct.toFixed(2)}% → last=${s.last_signed_pct>=0?"+":""}${s.last_signed_pct.toFixed(2)}% | TP=${s.tp_bps}bps SL=${s.sl_bps}bps EV=${s.ev_bps}bps conf=${s.confidence}`);
+            log(`\n✅ [PHASE 2] Analyzed ${analyzed.length} symbols\n`);
+            
+            // Early exit if no symbols could be analyzed
+            if (analyzed.length === 0) {
+              throw new Error("No symbols survived analysis phase — aborting before validation wait.");
             }
-
-            // ── Build flipped hedge counterparts ─────────────────────
-            const flipped = selected.map(orig => ({
-              ...orig,
-              side: orig.side === "long" ? "short" : "long",
-              flipped: true,
-              original_idea_id: orig.symbol + "_" + orig.side
-            }));
-            const selectedWithFlipped = [...selected, ...flipped];
-
-            // Risk weights via softmax of EV
+            // ========== PHASE 3: SCORING & RANKING ==========
+            log("🏆 [PHASE 3] Ranking by score (best to worst)...");
+            analyzed.sort((a, b) => b.score - a.score);
+            analyzed.forEach((item, idx) => {
+              log(`   ${idx + 1}. ${item.symbol} ${item.side.toUpperCase()} ` +
+                  `score=${item.score.toFixed(3)} ` +
+                  `P(liq)=${item.liq_analysis.p_liquidation} ` +
+                  `P(2x)=${item.profit_analysis.p_2x_profit}`);
+            });
+            log(`\n✅ [PHASE 3] Top symbol: ${analyzed[0]?.symbol} ${analyzed[0]?.side.toUpperCase()}\n`);
+            // ========== PHASE 4: 5-MINUTE PRICE PREDICTIONS ==========
+            log("🔮 [PHASE 4] Generating 5-minute price predictions...");
+            const predictions = analyzed.map(item => {
+              const pred = predictPrice5Min(item.mtfData, item.currentPrice);
+              
+              log(`   ${item.symbol}: current=$${item.currentPrice} → predicted=$${pred.predicted_price} ` +
+                  `(${pred.change_pct > 0 ? '+' : ''}${pred.change_pct}%)`);
+              
+              return {
+                ...item,
+                prediction: pred,
+                prediction_timestamp: Date.now()
+              };
+            });
+            log(`\n✅ [PHASE 4] Generated ${predictions.length} predictions\n`);
+            // ========== PHASE 5: WAIT & VALIDATE ==========
+            const waitSec = Number(process.env.VALIDATION_WAIT_SEC || "300");
+            log(`⏳ [PHASE 5] Waiting ${waitSec} seconds (${(waitSec/60).toFixed(1)} min) for validation...`);
+            log(`   Prediction time: ${new Date().toISOString()}`);
+            await sleep(waitSec * 1000);
+            log(`\n✅ [PHASE 5] Wait complete. Fetching actual prices...`);
+            const validations = [];
+            for (const pred of predictions) {
+              try {
+                // Refetch all tickers to get the freshest data
+                const freshTickers = await fetchBybitAllTickers();
+                const current = freshTickers.find(t => t.symbol === pred.symbol);
+                
+                if (!current) {
+                  log(`   ❌ ${pred.symbol}: No current price available`);
+                  continue;
+                }
+                
+                const actualPrice = parseFloat(current.lastPrice);
+                const predictedPrice = pred.prediction.predicted_price;
+                const errorBps = Math.abs((actualPrice - predictedPrice) / predictedPrice * 10000);
+                
+                const aligned = errorBps < (Number(process.env.PREDICTION_ERROR_THRESHOLD_BPS) || 50);
+                
+                log(`   ${pred.symbol}: predicted=$${predictedPrice} actual=$${actualPrice} ` +
+                    `error=${errorBps.toFixed(1)}bps ${aligned ? '✅ ALIGNED' : '❌ MISS'}`);
+                
+                validations.push({
+                  ...pred,
+                  actual_price: actualPrice,
+                  prediction_error_bps: errorBps,
+                  aligned: aligned
+                });
+              } catch (e) {
+                log(`   ❌ ${pred.symbol}: Validation error - ${e?.message}`);
+              }
+              
+              await sleep(100);
+            }
+            log(`\n✅ [PHASE 5] Validated ${validations.length} predictions\n`);
+            // ========== PHASE 6: FILTER BY ALIGNMENT & SEND IDEAS ==========
+            log("📤 [PHASE 6] Filtering aligned predictions and preparing ideas...");
+            const aligned = validations
+              .filter(v => v.aligned)
+              .sort((a, b) => a.prediction_error_bps - b.prediction_error_bps);
+            log(`   Aligned predictions: ${aligned.length}/${validations.length}`);
+            if (aligned.length === 0) {
+              log(`   ⚠️  No aligned predictions. Attempting to fall back to top scored symbol...`);
+              if (validations.length > 0) {
+                aligned.push(validations.sort((a, b) => b.score - a.score)[0]);
+                log(`   ✅ Fallback successful: using ${validations[0].symbol}`);
+              } else {
+                log(`   ❌ Fallback failed: no validation data available. No ideas will be sent.`);
+              }
+            }
+            aligned.slice(0, TOP_N || 3).forEach((item, idx) => {
+              log(`   ${idx + 1}. ${item.symbol} ${item.side.toUpperCase()} ` +
+                  `error=${(item.prediction_error_bps || 999).toFixed(1)}bps ` +
+                  `score=${item.score.toFixed(3)}`);
+            });
+            // Build final ideas from aligned predictions
+            let selected = aligned.slice(0, TOP_N || 3).map(item => {
+              const entry = item.actual_price;
+              const tpPct = item.profit_analysis.target_profit_pct / 100;
+              const slPct = item.liq_analysis.liq_distance_pct / 100;
+              
+              return {
+                symbol: item.symbol,
+                base: item.base,
+                quote: "USDT",
+                side: item.side,
+                mark_price: entry,
+                spread_bps: Math.round((parseFloat(item.ticker.ask1Price || 0) - parseFloat(item.ticker.bid1Price || 0)) / entry * 10000),
+                tp_bps: Math.round(tpPct * 10000),
+                sl_bps: Math.round(slPct * 10000),
+                cost_bps: COST_BPS,
+                rrr: +(tpPct / slPct).toFixed(2),
+                p_win: item.profit_analysis.p_2x_profit,
+                p_lcb: item.profit_analysis.p_2x_profit,
+                p_raw: item.profit_analysis.p_2x_profit,
+                ev_bps: item.profit_analysis.ev_bps,
+                exp_lcb_bps: item.profit_analysis.ev_bps,
+                regime: "momentum_2x",
+                style: "leveraged_validation",
+                confidence: clamp(Math.round((1 - (item.prediction_error_bps || 1000) / 1000) * 100), 0, 100),
+                hold_sec: 4 * 3600,
+                reasons: [{
+                  factor: "Prediction_Alignment",
+                  value: `${(item.prediction_error_bps || 999).toFixed(1)}bps`,
+                  contribution: clamp(Math.round((1 - (item.prediction_error_bps || 1000) / 1000) * 50), 0, 50)
+                }, {
+                  factor: "2x_Probability",
+                  value: item.profit_analysis.p_2x_profit.toFixed(3),
+                  contribution: Math.round(item.profit_analysis.p_2x_profit * 30)
+                }, {
+                  factor: "Liq_Safety",
+                  value: item.liq_analysis.p_liquidation.toFixed(3),
+                  contribution: Math.round((1 - item.liq_analysis.p_liquidation) * 20)
+                }],
+                leverage: LEVERAGE || 5,
+                liq_price: item.liq_analysis.liq_price,
+                target_price: item.profit_analysis.target_price,
+                prediction_error_bps: item.prediction_error_bps,
+                score: item.score,
+                ret5: [],
+                price_24h_pct: parseFloat(item.ticker.price24hPcnt) * 100,
+                funding_rate_raw: parseFloat(item.ticker.fundingRate),
+                volume_24h_usd: parseFloat(item.ticker.turnover24h),
+                flipped: false,
+              };
+            });
+            log(`\n✅ [PHASE 6] Prepared ${selected.length} final ideas for submission\n`);
+            const selectedWithFlipped = selected; // No flipping in this strategy
             const wEv = softmax(selectedWithFlipped.map(x => x.exp_lcb_bps), 20);
-
-            // ── Build full v2 ideas ───────────────────────────────────
             let picksV2 = selectedWithFlipped.map((x, i) => {
               const mid = x.mark_price;
               let entry_limit = null, tp_abs = null, sl_abs = null;
               if (mid != null) {
                 const slF = x.sl_bps / 10000, tpF = x.tp_bps / 10000;
                 if (x.side === "long") {
-                  entry_limit = mid * (1 - Math.max(0.0005, slF * 0.5));
+                  entry_limit = mid * (1 - Math.max(0.001, slF * 0.5));
                   tp_abs = entry_limit * (1 + tpF);
                   sl_abs = entry_limit * (1 - slF);
                 } else {
@@ -1338,213 +1241,167 @@ jobs:
                 }
               }
               const idea_id = uuidv4();
-              const client_order_id = mkClientOrderId("osc");
-              const ttl = clamp(Math.round((x.hold_sec || 300) + i * 5), TTL_MIN, TTL_MAX);
-              const size_bps = (Number(process.env.FORCE_SIZE_BPS||"0")>0)
-                ? Math.round(Number(process.env.FORCE_SIZE_BPS))
-                : (x.sl_bps>0 ? Math.min(220, Math.round((wEv[i]*TARGET_PORT_RISK_BPS/x.sl_bps)*100)) : 0);
-
+              const client_order_id = mkClientOrderId("byh");
+              const ttl = clamp(Math.round((x.hold_sec || 3600) + i * 12), TTL_MIN, TTL_MAX);
+              const size_bps = (Number(process.env.FORCE_SIZE_BPS || "0") > 0) ? Math.round(Number(process.env.FORCE_SIZE_BPS)) : (x.sl_bps > 0 ? Math.min(220, Math.round((wEv[i] * TARGET_PORT_RISK_BPS / x.sl_bps) * 100)) : 0);
               return {
-                idea_id, client_order_id,
-                symbol: x.base, symbol_full: x.symbol, symbolFull: x.symbol, quote: x.quote, side: x.side,
-                rank: i+1,
-                target_exchange: TARGET_EXCHANGE, market_type: MARKET_TYPE, margin_mode: MARGIN_MODE, leverage: LEVERAGE,
-                entry_policy: "maker_join", exec: { exec: "post_only" },
-                entry_mid: mid, entry_limit, tp_abs, sl_abs,
-                tp_bps: x.tp_bps, sl_bps: x.sl_bps, rrr: x.rrr,
-                exp_lcb_bps: x.exp_lcb_bps, ev_bps: x.ev_bps, cost_bps: x.cost_bps,
-                p_win: x.p_lcb, p_lcb: x.p_lcb, p_raw: x.p_raw,
-                calib_key: `side:${x.side}|regime:${x.regime}`,
-                regime: x.regime, ttl_sec: ttl, size_bps,
+                idea_id, client_order_id, symbol: x.base, symbol_full: x.symbol, symbolFull: x.symbol, quote: x.quote,
+                side: x.side, rank: i + 1, target_exchange: TARGET_EXCHANGE, market_type: MARKET_TYPE,
+                margin_mode: MARGIN_MODE, leverage: x.leverage || LEVERAGE, entry_policy: "maker_join", exec: { exec: "post_only" },
+                entry_mid: mid, entry_limit, tp_abs, sl_abs, tp_bps: x.tp_bps, sl_bps: x.sl_bps, rrr: x.rrr,
+                exp_lcb_bps: x.exp_lcb_bps, ev_bps: x.ev_bps, cost_bps: x.cost_bps, p_win: x.p_lcb, p_lcb: x.p_lcb,
+                p_raw: x.p_raw, calib_key: `side:${x.side}|regime:${x.regime}`, regime: x.regime, ttl_sec: ttl, size_bps,
                 predicted: {
-                  ts_ms: Date.now(),
-                  p_cal: x.p_lcb,
-                  ev_bps: x.exp_lcb_bps,
-                  confidence_score: x.confidence,
-                  flipped: x.flipped || false,
-                  oscillation_detected:    x.oscillation_detected,
-                  oscillation_strength:    x.oscillation_strength,
-                  prev_signed_pct:         x.prev_signed_pct,
-                  last_signed_pct:         x.last_signed_pct,
-                  expected_next_direction: x.expected_next_direction,
-                  selection_tier:          x.oscillation_detected ? "oscillation" : "proximity",
-                  vol_5m_pct:     x.vol_5m_pct,
-                  momentum_5m:    x.momentum_5m,
-                  funding_rate:   x.funding_rate,
-                  oi_delta_pct:   x.oi_delta_pct,
-                  volume_5m_usd:  x.volume_5m_usd,
-                  basis_bps:      x.basis_bps,
-                  hedge_confidence: x.hedge_confidence,
-                  spread_bps:     x.spread_bps
+                  ts_ms: Date.now(), p_cal: x.p_lcb, ev_bps: x.exp_lcb_bps ?? x.exp_bps, confidence_score: x.confidence,
+                  flipped: x.flipped || false, vol_1h_pct: x.price_24h_pct, funding_rate: Math.abs(x.funding_rate_raw || 0),
+                  oi_delta_pct: 0, volume_1h_usd: x.volume_24h_usd, basis_bps: 0,
+                  hedge_confidence: x.confidence
                 },
-                confidence: x.confidence,
-                reasons: x.reasons,
-                reasons_text: (x.reasons||[]).slice(0,3).map(r=>`${r.factor}:${r.value}(${r.contribution>=0?"+":""}${r.contribution})`),
+                confidence: x.confidence, reasons: x.reasons,
+                reasons_text: (x.reasons || []).slice(0, 3).map(r => `${r.factor}:${r.value}(${r.contribution >= 0 ? "+" : ""}${r.contribution})`),
                 hedge_metrics: {
-                  oscillation_detected:    x.oscillation_detected,
-                  oscillation_strength:    x.oscillation_strength,
-                  prev_signed_pct:         x.prev_signed_pct,
-                  last_signed_pct:         x.last_signed_pct,
-                  expected_next_direction: x.expected_next_direction,
-                  selection_tier:          x.oscillation_detected ? "oscillation" : "proximity",
-                  spread_bps:              x.spread_bps,
-                  funding_rate_raw:        x.funding_rate_raw,
-                  oi_delta_pct:            x.oi_delta_pct,
-                  volume_5m_usd:           x.volume_5m_usd,
-                  basis_bps:               x.basis_bps,
-                  mark_price:              x.mark_price,
-                  spot_price:              x.spot_price,
-                  current_oi_usd:          x.current_oi_usd
+                  price_24h_pct: x.price_24h_pct, funding_rate_raw: x.funding_rate_raw,
+                  volume_24h_usd: x.volume_24h_usd, mark_price: x.mark_price,
+                  liq_price: x.liq_price, target_price: x.target_price,
+                  prediction_error_bps: x.prediction_error_bps, score: x.score
                 }
               };
             });
-
-            // v1 compat wrapper
-            const toV1Compat = (pv2) => ({
-              idea_id: pv2.idea_id, client_order_id: pv2.client_order_id,
-              symbol: pv2.symbol, symbol_full: pv2.symbol_full, quote: pv2.quote, side: pv2.side, rank: pv2.rank,
-              entry_policy: "smart_swing_limit", entry_type: "limit", activation: "on_fill",
-              entry_mid: pv2.entry_mid, entry_limit: pv2.entry_limit, tp_abs: pv2.tp_abs, sl_abs: pv2.sl_abs,
-              tp_bps: pv2.tp_bps, sl_bps: pv2.sl_bps, rrr: pv2.rrr,
-              exp_lcb_bps: pv2.exp_lcb_bps, ev_bps: pv2.ev_bps, cost_bps: pv2.cost_bps,
-              p_win: pv2.p_lcb, p_lcb: pv2.p_lcb, p_raw: pv2.p_raw,
-              calib_key: pv2.calib_key, regime: pv2.regime, ttl_sec: pv2.ttl_sec, size_bps: pv2.size_bps,
-              predicted: {
-                ...pv2.predicted,
-                meta: {
-                  strategy: STRATEGY_NAME, model_version: MODEL_VERSION,
-                  schema_version: SCHEMA_VERSION, git_sha: GIT_SHA, config_hash: CONFIG_HASH,
-                  futures_hint: { target_exchange: pv2.target_exchange, market_type: pv2.market_type, margin_mode: pv2.margin_mode, leverage: pv2.leverage, entry_policy_override: pv2.entry_policy, exec: pv2.exec }
+            if (HEDGE) {
+              const flippedPicks = picksV2.map(orig => {
+                const flippedSide = orig.side === "long" ? "short" : "long";
+                const mid = orig.entry_mid;
+                const slF = orig.sl_bps / 10000, tpF = orig.tp_bps / 10000;
+                let entry_limit = null, tp_abs = null, sl_abs = null;
+                if (mid != null) {
+                  if (flippedSide === "long") {
+                    entry_limit = mid * (1 - Math.max(0.001, slF * 0.5));
+                    tp_abs = entry_limit * (1 + tpF);
+                    sl_abs = entry_limit * (1 - slF);
+                  } else {
+                    entry_limit = mid * (1 + slF);
+                    tp_abs = entry_limit * (1 - tpF);
+                    sl_abs = entry_limit * (1 + slF);
+                  }
                 }
-              },
-              confidence: pv2.confidence, reasons: pv2.reasons, reasons_text: pv2.reasons_text,
-              hedge_metrics: pv2.hedge_metrics
+                return {
+                  ...orig,
+                  idea_id: uuidv4(),
+                  client_order_id: mkClientOrderId("byh"),
+                  side: flippedSide,
+                  entry_limit, tp_abs, sl_abs,
+                  calib_key: `side:${flippedSide}|regime:${orig.regime}`,
+                  hedge_pair_of: orig.idea_id,
+                  is_hedge_flip: true
+                  // size_bps intentionally NOT modified — full size on both legs (2x total exposure)
+                };
+              });
+              picksV2 = [...picksV2, ...flippedPicks];
+              log(`🔁 HEDGE ON: ${picksV2.length} ideas total (${picksV2.length / 2} pairs, long+short each, full size both legs)`);
+            }
+            const toV1Compat = (pv2) => ({
+              idea_id: pv2.idea_id, client_order_id: pv2.client_order_id, symbol: pv2.symbol, symbol_full: pv2.symbol_full,
+              quote: pv2.quote, side: pv2.side, rank: pv2.rank, entry_policy: "smart_swing_limit", entry_type: "limit",
+              activation: "on_fill", entry_mid: pv2.entry_mid, entry_limit: pv2.entry_limit, tp_abs: pv2.tp_abs, sl_abs: pv2.sl_abs,
+              tp_bps: pv2.tp_bps, sl_bps: pv2.sl_bps, rrr: pv2.rrr, exp_lcb_bps: pv2.exp_lcb_bps, ev_bps: pv2.ev_bps,
+              cost_bps: pv2.cost_bps, p_win: pv2.p_lcb, p_lcb: pv2.p_lcb, p_raw: pv2.p_raw, calib_key: pv2.calib_key,
+              regime: pv2.regime, ttl_sec: pv2.ttl_sec, size_bps: pv2.size_bps,
+              predicted: { ...pv2.predicted, meta: {
+                  strategy: STRATEGY_NAME, model_version: MODEL_VERSION, schema_version: SCHEMA_VERSION, git_sha: GIT_SHA,
+                  config_hash: CONFIG_HASH, futures_hint: {
+                    target_exchange: pv2.target_exchange, market_type: pv2.market_type, margin_mode: pv2.margin_mode,
+                    leverage: pv2.leverage, entry_policy_override: pv2.entry_policy, exec: pv2.exec }
+              }},
+              confidence: pv2.confidence, reasons: pv2.reasons, reasons_text: pv2.reasons_text, hedge_metrics: pv2.hedge_metrics
             });
-
             let picks = picksV2.map(toV1Compat);
-
-            // Portfolio vol guard
             try {
-              const maxVolPick = Math.max(...picks.map(p => Math.abs(p.predicted?.last_signed_pct||0)), 1);
-              if (maxVolPick > 15) {
-                const scale = clamp(10/maxVolPick, 0.3, 1);
-                picks = picks.map(p => ({ ...p, size_bps: Math.max(4, Math.round(p.size_bps*scale)) }));
-                log("[gha] Extreme oscillation detected, scaling sizes by", scale.toFixed(2));
+              const maxVolPick = Math.max(...picks.map(p => Math.abs(p.predicted?.vol_1h_pct || 1))); // Using 24h pct as vol proxy
+              if (maxVolPick > 15) { // Adjusted threshold for 24h change
+                const scale = clamp(15 / maxVolPick, 0.4, 1);
+                picks = picks.map(p => ({ ...p, size_bps: Math.max(4, Math.round(p.size_bps * scale)) }));
+                log("[gha] High 24h volatility detected, scaling sizes by", scale.toFixed(2));
               }
-            } catch(e) { log("[gha] Portfolio risk adjustment warn", e?.message||e); }
-
-            // Update state
+            } catch (e) { log("[gha] Portfolio risk adjustment warn", e?.message || e); }
             try {
-              const nowMs=Date.now(), ideasTs=new Date(nowMs).toISOString();
-              for(const p of picks){
-                state.cooldown[p.symbol]=nowMs;
-                state.cooldown_side[p.symbol]={ side:p.side, ts_ms:nowMs };
+              const nowMs = Date.now(); const ideasTs = new Date(nowMs).toISOString();
+              for (const p of picks) {
+                state.cooldown[p.symbol] = nowMs;
+                state.cooldown_side[p.symbol] = { side: p.side, ts_ms: nowMs };
                 state.pending.push({
-                  ts:ideasTs, ts_ms:nowMs, ttl_ts_ms:nowMs+p.ttl_sec*1000,
-                  symbolFull:p.symbol_full, flipped:p.predicted?.flipped||false,
-                  base:p.symbol, quote:p.quote, side:p.side,
-                  entry_limit:p.entry_limit, tp_abs:p.tp_abs, sl_abs:p.sl_abs,
-                  hold_sec:p.ttl_sec, tp_bps:p.tp_bps, sl_bps:p.sl_bps, cost_bps:p.cost_bps,
-                  tier: p.predicted?.selection_tier || "proximity",
-                  p_lcb:p.p_lcb, p_raw:p.p_raw, calib_key:p.calib_key,
-                  predicted:p.predicted, regime:p.regime,
-                  decision_context:{ source:"bybit_linear_oscillation", golden_metrics:p.hedge_metrics },
-                  notional_usd:NOTIONAL, size_bps:p.size_bps,
-                  idea_id:p.idea_id, client_order_id:p.client_order_id,
-                  hedge_metrics:p.hedge_metrics,
-                  status:"planned", entry_ts_ms:null, entry_price:null, qty:null
+                  ts: ideasTs, ts_ms: nowMs, ttl_ts_ms: nowMs + p.ttl_sec * 1000,
+                  symbolFull: p.symbol_full, flipped: p.predicted?.flipped || false, base: p.symbol, quote: p.quote, side: p.side,
+                  entry_limit: p.entry_limit, tp_abs: p.tp_abs, sl_abs: p.sl_abs, hold_sec: p.ttl_sec, tp_bps: p.tp_bps, sl_bps: p.sl_bps,
+                  cost_bps: p.cost_bps, tier: p.tier || "confidence", p_lcb: p.p_lcb, p_raw: p.p_raw, calib_key: p.calib_key,
+                  predicted: p.predicted, regime: p.regime, decision_context: { source: "bybit_linear_gainers_losers", hedge_metrics: p.hedge_metrics },
+                  notional_usd: NOTIONAL, size_bps: p.size_bps, idea_id: p.idea_id, client_order_id: p.client_order_id,
+                  hedge_metrics: p.hedge_metrics, status: "planned", entry_ts_ms: null, entry_price: null, qty: null
                 });
               }
-              if(state.pending.length>550)state.pending=state.pending.slice(-550);
-              log("DEBUG: Appended", picks.length, "plans. New pending length=", (state.pending||[]).length);
-            } catch(e){ log("state update warn", e?.message||e); }
-
+              if (state.pending.length > 550) state.pending = state.pending.slice(-550);
+              log("DEBUG: Appended", picks.length, "plans. New pending length=", (state.pending || []).length);
+            } catch (e) { log("state update warn", e?.message || e); }
             const auditOut = buildAuditOutputs(state);
-            log("DEBUG: Pre-save: pending length=", (state.pending||[]).length);
             await saveState(persist, state, auditOut, 2, true);
-            log("DEBUG: saveState call complete.");
-
-            for(const p of picks){
-              log(`idea ${p.symbol_full} ${p.side} conf=${p.confidence} tier=${p.predicted?.selection_tier||"?"} osc=[prev=${(p.predicted?.prev_signed_pct>=0?"+":"")+p.predicted?.prev_signed_pct?.toFixed(2)||"?"}%→last=${(p.predicted?.last_signed_pct>=0?"+":"")+p.predicted?.last_signed_pct?.toFixed(2)||"?"}%] spread=${p.predicted?.spread_bps||0}bps reasons=${(p.reasons_text||[]).join("; ")}`);
-            }
-
+            for (const p of picks) log(`idea ${p.symbol_full} ${p.side} conf=${p.confidence} 24h_chg=${(p.hedge_metrics?.price_24h_pct || 0).toFixed(2)}% fund=${((p.hedge_metrics?.funding_rate_raw || 0) * 100).toFixed(4)}% reasons=${(p.reasons_text || []).join("; ")}`);
             const ideaLogs = picks.map(p => ({
-              symbol: p.symbol_full, side: p.side, flipped: p.predicted?.flipped||false,
-              confidence: p.confidence, hedge_confidence: p.predicted?.hedge_confidence||0,
-              oscillation_detected: p.predicted?.oscillation_detected||false,
-              selection_tier: p.predicted?.selection_tier||"proximity",
-              oscillation_strength: +(p.predicted?.oscillation_strength||0).toFixed(2),
-              prev_signed_pct: +(p.predicted?.prev_signed_pct||0).toFixed(2),
-              last_signed_pct: +(p.predicted?.last_signed_pct||0).toFixed(2),
-              expected_next_direction: p.predicted?.expected_next_direction||"",
-              spread_bps: p.predicted?.spread_bps||0,
-              reasons: p.reasons_text, p_cal: +p.p_lcb.toFixed(3), ev_bps: p.ev_bps, idea_id: p.idea_id
+              symbol: p.symbol_full, side: p.side, flipped: p.predicted?.flipped || false, confidence: p.confidence,
+              price_24h_pct: +(p.hedge_metrics?.price_24h_pct || 0).toFixed(2),
+              funding_rate: +(p.hedge_metrics?.funding_rate_raw || 0).toFixed(5),
+              volume_24h_usd: Math.round((p.hedge_metrics?.volume_24h_usd || 0) / 1e6) + "M", reasons: p.reasons_text,
+              p_cal: +p.p_lcb.toFixed(3), ev_bps: p.ev_bps, idea_id: p.idea_id
             }));
-
             const meta = {
               origin: "github_actions", reason, exchange: "bybit_linear", execution_exchange: "bybit_linear",
-              strategy: STRATEGY_NAME, model_version: MODEL_VERSION, schema_version: SCHEMA_VERSION,
-              git_sha: GIT_SHA, config_hash: CONFIG_HASH,
-              counts: {
-                bybit_universe: bybitSymbols.length, metrics_fetched: allMetrics.length,
-                perfect_oscillation: perfectCount, proximity_ranked: rankedCoins.length,
-                selected: picks.length
-              },
+              strategy: STRATEGY_NAME, model_version: MODEL_VERSION, schema_version: SCHEMA_VERSION, git_sha: GIT_SHA,
+              config_hash: CONFIG_HASH,
+              counts: { bybit_universe: bybitUniverseCount, metrics_fetched: filteredTickers.length, selected: picks.length, hedge_mode: HEDGE, symbols_analyzed: HEDGE ? picks.length/2 : picks.length },
               dd_gate: { pnl24_bps, peak_dd_bps, throttle },
-              tod: { active: S_H!=null&&E_H!=null, start: S_H, end: E_H },
-              heartbeat: { mismatches:0, zombies:0 },
-              tier: selectionTier, idea_logs: ideaLogs, calibration_health: calibHealth,
-              oscillation_config: {
-                oscillation_min_pct:        OSCILLATION_MIN_PCT,
-                oscillation_spread_max_bps: OSCILLATION_SPREAD_MAX_BPS,
-                selection_mode:             "soft_proximity",
-                description: `Ranks all coins by proximity to ±${OSCILLATION_MIN_PCT}% 5-min oscillation threshold. Perfect matches rank highest; nearest-match coins fill remaining TOP_N slots so ideas are always pushed.`
-              },
-              extras: { v2_ideas: picksV2, features_requested: ["maker_join","post_only","futures","oscillation_trading","bybit_execution"] }
+              tod: { active: S_H != null && E_H != null, start: S_H, end: E_H },
+              heartbeat: { mismatches: 0, zombies: 0 }, tier: selectionTier, idea_logs: ideaLogs,
+              calibration_health: calibHealth,
+              extras: { v2_ideas: picksV2, features_requested: ["maker_join", "post_only", "linear", "hedge_trading", "bybit_execution"] }
             };
-
-            const payload = {
-              ts: new Date().toISOString(), mode: "normal", source: "external_pusher",
-              meta, top_n: picks.length||0, ideas: picks||[]
-            };
-
+            const payload = { ts: new Date().toISOString(), mode: "normal", source: "external_pusher", meta, top_n: picks.length || 0, ideas: picks || [] };
+            
             log(`pushing ${picks.length} ideas (${selectionTier}) to ${PUSH_URL}`);
             try {
-              const r = await fetchWithTimeout(PUSH_URL, { method:"POST", headers:{"Content-Type":"application/json","Authorization":"Bearer "+PUSH_TOKEN}, body: JSON.stringify(payload) }, 15000);
-              let txt=""; try{ txt=await r.text(); }catch{}
-              log("push status", r?.status||"ERR", (txt||"").slice(0,400));
-            } catch(e){ log("push failed", e?.message||e); }
-
-            if(PUSH_URL_V2){
-              const payloadV2 = { ts:new Date().toISOString(), mode:"normal", source:"external_pusher",
-                meta:{ origin:"github_actions_v2_bybit_oscillation", strategy:"bybit-oscillation-hedge", data_source:"bybit_linear", selection_mode:"soft_proximity", execution:"bybit_linear" },
+              const r = await fetchWithTimeout(PUSH_URL, { method: "POST", headers: { "Content-Type": "application/json", "Authorization": "Bearer " + PUSH_TOKEN }, body: JSON.stringify(payload) }, 15000);
+              let txt = ""; try { txt = await r.text(); } catch { }
+              log("push status", r?.status || "ERR", (txt || "").slice(0, 400));
+            } catch (e) { log("push failed", e?.message || e); }
+            if (PUSH_URL_V2) {
+              const payloadV2 = { ts: new Date().toISOString(), mode: "normal", source: "external_pusher",
+                meta: { origin: "github_actions_v2_bybit", strategy: "bybit-hedge-ultimate", data_source: "bybit_linear_gainers_losers", execution: "bybit_linear" },
                 top_n: picksV2.length, ideas: picksV2 };
               log(`pushing ${picksV2.length} v2 ideas to ${PUSH_URL_V2}`);
               try {
-                const r2 = await fetchWithTimeout(PUSH_URL_V2, { method:"POST", headers:{"Content-Type":"application/json","Authorization":"Bearer "+PUSH_TOKEN}, body: JSON.stringify(payloadV2) }, 15000);
-                let txt2=""; try{ txt2=await r2.text(); }catch{}
-                log("push v2 status", r2?.status||"ERR", (txt2||"").slice(0,400));
-              } catch(e){ log("push v2 failed", e?.message||e); }
+                const r2 = await fetchWithTimeout(PUSH_URL_V2, { method: "POST", headers: { "Content-Type": "application/json", "Authorization": "Bearer " + PUSH_TOKEN }, body: JSON.stringify(payloadV2) }, 15000);
+                let txt2 = ""; try { txt2 = await r2.text(); } catch { }
+                log("push v2 status", r2?.status || "ERR", (txt2 || "").slice(0, 400));
+              } catch (e) { log("push v2 failed", e?.message || e); }
             }
-
-          } catch(e){
-            reason=reason!=="ok"?reason:"data_error";
-            const payload={ ts:new Date().toISOString(), mode:"normal", source:"external_pusher",
-              meta:{ origin:"github_actions", reason, error:(e?.message||String(e)).slice(0,220), exchange:"bybit_linear" },
-              top_n:0, ideas:[] };
+            
+          } catch (e) {
+            reason = reason !== "ok" ? reason : "data_error";
+            const payload = {
+              ts: new Date().toISOString(), mode: "normal", source: "external_pusher",
+              meta: { origin: "github_actions", reason, error: (e?.message || String(e)).slice(0, 220), exchange: "bybit_linear" },
+              top_n: 0, ideas: []
+            };
             log("pushing 0 ideas to", PUSH_URL);
-            try{
-              const r=await fetchWithTimeout(PUSH_URL,{method:"POST",headers:{"Content-Type":"application/json","Authorization":"Bearer "+PUSH_TOKEN},body:JSON.stringify(payload)},15000);
-              let txt=""; try{ txt=await r.text(); }catch{}
-              log("push status", r?.status||"ERR", (txt||"").slice(0,200));
-            }catch(e2){ log("push failed", e2?.message||e2); }
+            try {
+              const r = await fetchWithTimeout(PUSH_URL, { method: "POST", headers: { "Content-Type": "application/json", "Authorization": "Bearer " + PUSH_TOKEN }, body: JSON.stringify(payload) }, 15000);
+              let txt = ""; try { txt = await r.text(); } catch { }
+              log("push status", r?.status || "ERR", (txt || "").slice(0, 200));
+            } catch (e2) { log("push failed", e2?.message || e2); }
           }
           })();
           NODE
           EXIT_CODE=$?
           set -e
           if [[ $EXIT_CODE -ne 0 ]]; then
-            echo "[gha] pusher exited with code $EXIT_CODE — sending minimal payload"
+            echo "[gha] pusher exited with code $EXIT_CODE — sending minimal payload so tail shows a [push] line"
             raw_push_url="$(printf '%s' "${WORKER_PUSH_URL}" | tr -d '\r\n')"
             health_url="$(printf '%s' "${raw_push_url}" | sed -E 's#/signals/push(\?.*)?$#/health#')"
             echo "[gha] fallback health GET ${health_url}"
@@ -1553,7 +1410,8 @@ jobs:
             now=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
             payload='{"ts":"'"${now}"'","mode":"normal","source":"external_pusher","meta":{"origin":"github_actions","reason":"fallback_node_error","exchange":"bybit_linear"},"top_n":0,"ideas":[]}'
             echo "[gha] pushing 0 ideas to ${raw_push_url}"
-            mkdir -p /tmp; : > /tmp/push_resp.txt
+            mkdir -p /tmp
+            : > /tmp/push_resp.txt
             http_code=$(curl -g -sS -o /tmp/push_resp.txt -w "%{http_code}" -X POST -H "Content-Type: application/json" -H "Authorization: Bearer ${PUSH_TOKEN}" --data-raw "${payload}" --max-time 12 "${raw_push_url}" || true)
             body="$(head -c 400 /tmp/push_resp.txt || true)"
             echo "[gha] push status ${http_code} ${body}"
