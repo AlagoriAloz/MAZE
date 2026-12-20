@@ -1,22 +1,13 @@
-0
-name: Ideas Pusher V4 (Adaptive Multi-Strategy · Scored Rank · RR 4:1)
-
+name: Ideas Pusher v3 (Auto Long/Short · Scored Reversal Tilt · RR 3:1)
 on:
-  workflow_dispatch:
-    inputs:
-      resume_ack:
-        description: 'Pause token from the log. Fill in only to resume live pushes.'
-        required: false
-        default: ''
-        type: string
-
+  repository_dispatch:
+    types: [run_X]
+  workflow_dispatch: {}
 permissions:
-  contents: read
-
+  contents: write
 concurrency:
-  group: ideas-adaptive-v4
+  group: ideas-reversal-tilt-v3
   cancel-in-progress: false
-
 jobs:
   push:
     runs-on: ubuntu-latest
@@ -27,34 +18,22 @@ jobs:
       WORKER_PUSH_URL_V2: ${{ secrets.WORKER_PUSH_URL_V2 }}
       GIST_TOKEN: ${{ secrets.GIST_TOKEN }}
       GIST_ID: ${{ secrets.GIST_ID }}
-      ACCOUNT_EQUITY_USD: ${{ vars.ACCOUNT_EQUITY_USD }}
-      MAX_NOTIONAL_USD: ${{ vars.MAX_NOTIONAL_USD }}
-      LIVE_RESUME_ACK: ${{ inputs.resume_ack }}
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GITHUB_REPOSITORY: ${{ github.repository }}
+      TOP_N: ${{ vars.TOP_N }}
+      NOTIONAL_USD: ${{ vars.NOTIONAL_USD }}
       BYBIT_PROXY: "https://6uavkdheat.apps.bot-hosting.cloud"
-      UNIVERSE_SIZE: "150"
-      RR_TARGET: "4"
-      COST_PCT_RT: "0.12"
-      ENTRY_TTL_MIN: "5"
-      LIFE_SWEEP_MIN: "60"
-      LIFE_PULLBACK_MIN: "120"
-      LIFE_COMPRESSION_MIN: "60"
-      LIFE_RETEST_MIN: "90"
-      RISK_BASE_PCT: "0.5"
-      LOSS_PAUSE_STREAK: "5"
+      BINANCE_PROXY: "https://lonely-manya-mazetofutures-c11b521d.koyeb.app/testnet"
+      MIN_SCORE_THRESHOLD: "65"
+      RR_TARGET: "3"
+      MIN_TRADES_3M: "25"
       KILL_SWITCH_ENABLED: "true"
-      KILL_MIN_SAMPLE: "30"
-      MIN_SCORE_THRESHOLD: "0"
-      COOLDOWN_MIN: "30"
-      HIST_PRIOR_K: "50"
-      MAX_TAPE_AGE_SEC: "30"
-      BINANCE_CROSSCHECK: "true"
-      SHADOW_MAX_OPEN: "3"
+      NO_SIGNAL_DELAY_MS: "300000"
     steps:
       - name: Setup Node 20
         uses: actions/setup-node@v4
         with:
           node-version: 20
-
       - name: Run pusher
         shell: bash
         run: |
@@ -69,79 +48,71 @@ jobs:
           'use strict';
           const crypto = require('crypto');
 
-          /* ═══════════ ENV / CONFIG ═══════════ */
+          /* ───────────────────────── ENV / CONFIG ───────────────────────── */
           const env  = (k, d) => { const v = (process.env[k] ?? '').trim(); return v === '' ? d : v; };
           const num  = (k, d) => { const v = Number(env(k, String(d))); return Number.isFinite(v) ? v : d; };
-          const flag = (k, d) => ['1', 'true', 'yes', 'on'].includes(env(k, d ? 'true' : 'false').toLowerCase());
+          const flag = (k, d) => ['1','true','yes','on'].includes(env(k, d ? 'true' : 'false').toLowerCase());
 
-          const UA          = 'gh-actions-ideas-v4/4.1.0';
-          const BYBIT_PROXY = env('BYBIT_PROXY', '').replace(/\/+$/, '');
-          const PUSH_URL    = env('WORKER_PUSH_URL', '');
-          const PUSH_TOKEN  = env('PUSH_TOKEN', '');
-          const PUSH_URL_V2 = env('WORKER_PUSH_URL_V2', '');
-          const GIST_TOKEN  = env('GIST_TOKEN', '');
-          const GIST_ID     = env('GIST_ID', '');
-          const RESUME_ACK  = env('LIVE_RESUME_ACK', '').toUpperCase();
-          const GH_HDR      = { Authorization: `Bearer ${GIST_TOKEN}`, Accept: 'application/vnd.github+json' };
-          const STATE_FILE  = 'state_v4.json';
+          const UA            = 'gh-actions-sniper/3.0.0';
+          const BYBIT_PROXY   = env('BYBIT_PROXY', '').replace(/\/+$/, '');
+          const BINANCE_PROXY = env('BINANCE_PROXY', '').replace(/\/+$/, '');
+          const PUSH_URL      = env('WORKER_PUSH_URL', '');
+          const PUSH_TOKEN    = env('PUSH_TOKEN', '');
+          const PUSH_URL_V2   = env('WORKER_PUSH_URL_V2', '');
+          const GIST_TOKEN    = env('GIST_TOKEN', '');
+          const GIST_ID       = env('GIST_ID', '');
+          const GH_TOKEN      = env('GITHUB_TOKEN', '');
+          const GH_REPO       = env('GITHUB_REPOSITORY', '');
+          const TOP_N         = num('TOP_N', 1);
+          const NOTIONAL      = num('NOTIONAL_USD', 300);
 
           const C = {
-            universeSize:    num('UNIVERSE_SIZE', 150),
-            rr:              num('RR_TARGET', 4),
-            costPctRT:       num('COST_PCT_RT', 0.12),   // round-trip fees + slippage, % of notional
-            entryTtlMin:     num('ENTRY_TTL_MIN', 5),
-            life: {
-              sweep:         num('LIFE_SWEEP_MIN', 60),
-              pullback:      num('LIFE_PULLBACK_MIN', 120),
-              compression:   num('LIFE_COMPRESSION_MIN', 60),
-              retest:        num('LIFE_RETEST_MIN', 90),
-            },
-            equityUsd:       num('ACCOUNT_EQUITY_USD', 1000),  // SET THIS to your real equity
-            maxNotionalUsd:  num('MAX_NOTIONAL_USD', 1000),
-            riskBasePct:     num('RISK_BASE_PCT', 0.5),
-            lossPauseStreak: num('LOSS_PAUSE_STREAK', 5),
-            expectancyPause: flag('KILL_SWITCH_ENABLED', true),
-            expectancyMin:   num('KILL_MIN_SAMPLE', 30),
-            minScore:        num('MIN_SCORE_THRESHOLD', 0),
-            cooldownMin:     num('COOLDOWN_MIN', 30),
-            priorK:          num('HIST_PRIOR_K', 50),
-            maxTapeAgeSec:   num('MAX_TAPE_AGE_SEC', 30),
-            binanceCheck:    flag('BINANCE_CROSSCHECK', true),
-            shadowMax:       num('SHADOW_MAX_OPEN', 3),
-            maxLiveOpen:     1,
+            universeSize:       num('UNIVERSE_SIZE', 60),
+            minTurnover:        num('MIN_TURNOVER_24H', 2000000),
+            binanceCheck:       flag('BINANCE_CROSSCHECK', true),
+            // Structure (1-min bars). Only definitional checks are hard.
+            preBars:            num('PRE_BARS', 45),
+            stabBars:           num('STAB_BARS', 5),
+            minImpulseFloorPct: num('MIN_IMPULSE_FLOOR_PCT', 0.3),
+            // Tape data quality (no data = no opinion)
+            minTrades3m:        num('MIN_TRADES_3M', 25),
+            maxTapeAgeSec:      num('MAX_TAPE_AGE_SEC', 30),
+            minTapeSpanSec:     num('MIN_TAPE_SPAN_SEC', 45),
+            tiltWindowSec:      num('TILT_WINDOW_SEC', 180),
+            accelWindowSec:     num('ACCEL_WINDOW_SEC', 60),
+            // Risk feasibility (sizing and costs)
+            rrTarget:           num('RR_TARGET', 3),
+            minRiskPct:         num('MIN_RISK_PCT', 0.30),
+            maxRiskPct:         num('MAX_RISK_PCT', 2.0),
+            costPct:            num('COST_PCT', 0.12),
+            stopAtrBuffer:      num('STOP_ATR_BUFFER', 0.3),
+            ttlMin:             num('SIGNAL_TTL_MIN', 30),
+            // Score
+            minScore:           num('MIN_SCORE_THRESHOLD', 65),
+            tiltRampLo:         num('TILT_RAMP_LO', 48),
+            tiltFullLo:         num('TILT_FULL_LO', 53),
+            tiltFullHi:         num('TILT_FULL_HI', 57),
+            tiltZeroHi:         num('TILT_ZERO_HI', 65),
+            cooldownMin:        num('COOLDOWN_MIN', 25),
+            maxOpen:            num('MAX_OPEN_SIGNALS', 3),
+            killEnabled:        flag('KILL_SWITCH_ENABLED', true),
+            killMinSample:      num('KILL_MIN_SAMPLE', 30),
+            noSignalDelayMs:    num('NO_SIGNAL_DELAY_MS', 300000),
           };
 
-          // Layer 1 technical weights (sum = 100)
-          const W = { htf: 12, structure: 12, liquidity: 10, room: 15, entry: 10, flow: 8, accel: 6,
-                      absorb: 7, volume: 5, vol: 5, market: 5, exec: 5 };
-          const HTF_W = { sweep: 0.35, pullback: 1.0, compression: 0.6, retest: 0.7 };
-          const WIN   = [15, 30, 60, 180, 300];
-          const WIN_W = { 15: 0.10, 30: 0.15, 60: 0.25, 180: 0.30, 300: 0.20 };
-          const ROOM_PTS = [[0.5, 0], [1, 1], [1.5, 3], [2, 5], [2.5, 7], [3, 9], [3.5, 11], [4, 13], [5, 15]];
-          const RISK_SCHEDULE = [1.0, 0.8, 0.6, 0.4, 0.2];   // x RISK_BASE_PCT by trailing live losses
+          // Score weights (sum = 100). Tune these, not gates.
+          const W = { impulse: 10, hold: 10, tight: 10, compression: 8, location: 10, proximity: 10,
+                      tilt: 18, accel: 12, absorption: 5, room: 4, tape: 3 };
 
-          /* ═══════════ HELPERS ═══════════ */
+          /* ───────────────────────── HELPERS ───────────────────────── */
           const log   = (...a) => console.log('[gha]', ...a);
           const sleep = ms => new Promise(r => setTimeout(r, ms));
           const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
-          const ramp  = (x, a, b) => clamp((x - a) / (b - a), 0, 1);   // 0 at a, 1 at b (works descending)
+          // 0 at a, 1 at b. Works for descending ranges too (ramp(x, 4, 1.5) falls from 4 to 1.5).
+          const ramp  = (x, a, b) => clamp((x - a) / (b - a), 0, 1);
           const avg   = a => (a.length ? a.reduce((s, v) => s + v, 0) / a.length : 0);
-          const sum   = a => a.reduce((s, v) => s + v, 0);
-          const decimalsOf = step => {
-            const s = String(step);
-            if (s.includes('e-')) return +s.split('e-')[1];
-            return (s.split('.')[1] || '').length;
-          };
-          function interp(x, pts) {
-            if (x <= pts[0][0]) return pts[0][1];
-            for (let i = 1; i < pts.length; i++) {
-              if (x <= pts[i][0]) {
-                const [x0, y0] = pts[i - 1], [x1, y1] = pts[i];
-                return y0 + (y1 - y0) * (x - x0) / (x1 - x0);
-              }
-            }
-            return pts[pts.length - 1][1];
-          }
+          const bucketLabel = s => s >= 75 ? '75+' : s >= 65 ? '65-75' : s >= 50 ? '50-65' : s >= 40 ? '40-50' : '<40';
+
           async function fetchT(url, opts = {}, ms = 9000) {
             const ac = new AbortController();
             const timer = setTimeout(() => ac.abort(), ms);
@@ -151,7 +122,7 @@ jobs:
             } finally { clearTimeout(timer); }
           }
 
-          /* ═══════════ MARKET DATA ═══════════ */
+          // Bybit v5: returns `result` when retCode === 0; proxy first, then public API
           async function bybit(path) {
             for (const base of [BYBIT_PROXY, 'https://api.bybit.com'].filter(Boolean)) {
               try {
@@ -163,857 +134,518 @@ jobs:
             }
             return null;
           }
-          async function binanceSet() {   // reliability input only, never a gate
-            try {
-              const r = await fetchT('lonely-manya-mazetofutures-c11b521d.koyeb.app/testnet', {}, 9000);
-              if (!r.ok) return null;
-              const j = await r.json();
-              const set = new Set((j.symbols || [])
-                .filter(s => s.quoteAsset === 'USDT' && s.status === 'TRADING').map(s => s.symbol));
-              return set.size ? set : null;
-            } catch { return null; }
+
+          async function binanceSymbols() {
+            for (const base of [BINANCE_PROXY, 'https://fapi.binance.com'].filter(Boolean)) {
+              try {
+                const r = await fetchT(`${base}/fapi/v1/exchangeInfo`);
+                if (!r.ok) continue;
+                const j = await r.json();
+                if (Array.isArray(j?.symbols)) {
+                  const set = new Set(j.symbols
+                    .filter(s => s.quoteAsset === 'USDT' && s.status === 'TRADING')
+                    .map(s => s.symbol));
+                  if (set.size > 0) return set;
+                }
+              } catch {}
+            }
+            return null;
           }
-          // Bybit kline rows: [start, open, high, low, close, volume, turnover], newest first
-          function toBars(list, intervalMin, nowMs) {
+
+          // Bybit kline rows: [startMs, open, high, low, close, volume, turnover], newest first
+          function toBars(list) {
             return list
               .map(k => ({ t: +k[0], o: +k[1], h: +k[2], l: +k[3], c: +k[4], v: +k[5] }))
-              .filter(b => b.h > 0 && b.l > 0 && b.c > 0 && b.t + intervalMin * 60000 <= nowMs) // closed only
-              .reverse();
+              .filter(b => b.h > 0 && b.l > 0)
+              .reverse(); // oldest first
           }
-          async function klines(sym, minutes, limit, nowMs) {
-            const r = await bybit(`/v5/market/kline?category=linear&symbol=${sym}&interval=${minutes}&limit=${limit}`);
-            return Array.isArray(r?.list) && r.list.length ? toBars(r.list, minutes, nowMs) : null;
+          async function klines1m(symbol, limit = 200) {
+            const r = await bybit(`/v5/market/kline?category=linear&symbol=${symbol}&interval=1&limit=${limit}`);
+            return Array.isArray(r?.list) ? toBars(r.list) : null;
           }
-          async function klinesFrom(sym, startMs, nowMs) {
-            const r = await bybit(`/v5/market/kline?category=linear&symbol=${sym}&interval=1&start=${startMs}&limit=1000`);
-            return Array.isArray(r?.list) && r.list.length ? toBars(r.list, 1, nowMs) : null;
+          async function klinesFrom(symbol, startMs) {
+            const r = await bybit(`/v5/market/kline?category=linear&symbol=${symbol}&interval=1&start=${startMs}&limit=1000`);
+            return Array.isArray(r?.list) ? toBars(r.list) : null;
           }
-          async function tapeOf(sym, now) {
-            const r = await bybit(`/v5/market/recent-trade?category=linear&symbol=${sym}&limit=1000`);
-            if (!Array.isArray(r?.list) || !r.list.length) return null;
+          const trueRanges = bars => bars.slice(1).map((b, i) => {
+            const pc = bars[i].c;
+            return Math.max(b.h - b.l, Math.abs(b.h - pc), Math.abs(b.l - pc));
+          });
+
+          /* ───────── PHASE 1: structure (raw metrics only, no scoring here) ───────── */
+          function detectSetup(bars, side) {
+            const S = C.stabBars, P = C.preBars, N = bars.length;
+            if (N < P + S + 5) return null;
+
+            const pre  = bars.slice(N - S - P, N - S);  // impulse region
+            const stab = bars.slice(N - S);             // recent hold region
+            const last = bars[N - 1];
+
+            let hi, lo, hiI, loI;
+            if (side === 'long') {                      // impulse DOWN: swing high, then lower low
+              hi = -Infinity; hiI = -1;
+              pre.forEach((b, i) => { if (b.h > hi) { hi = b.h; hiI = i; } });
+              lo = Infinity; loI = -1;
+              for (let i = hiI; i < pre.length; i++) if (pre[i].l < lo) { lo = pre[i].l; loI = i; }
+              if (loI <= hiI) return null;
+            } else {                                    // impulse UP: swing low, then higher high
+              lo = Infinity; loI = -1;
+              pre.forEach((b, i) => { if (b.l < lo) { lo = b.l; loI = i; } });
+              hi = -Infinity; hiI = -1;
+              for (let i = loI; i < pre.length; i++) if (pre[i].h > hi) { hi = pre[i].h; hiI = i; }
+              if (hiI <= loI) return null;
+            }
+
+            const impulsePct = side === 'long' ? ((hi - lo) / hi) * 100 : ((hi - lo) / lo) * 100;
+            if (!(impulsePct >= C.minImpulseFloorPct)) return null;
+
+            const atrPct = (avg(trueRanges(bars.slice(-30))) / last.c) * 100;
+            if (!(atrPct > 0)) return null;
+
+            const stabHi = Math.max(...stab.map(b => b.h));
+            const stabLo = Math.min(...stab.map(b => b.l));
+            // Definitional: a long needs a higher low than the impulse low; a short needs a lower high
+            if (side === 'long'  && stabLo <= lo) return null;
+            if (side === 'short' && stabHi >= hi) return null;
+
+            const impulseAtr   = impulsePct / atrPct;
+            const stabRangePct = ((stabHi - stabLo) / stabLo) * 100;
+            const stabRangeAtr = stabRangePct / atrPct;
+            const holdPct      = side === 'long' ? ((stabLo - lo) / lo) * 100 : ((hi - stabHi) / hi) * 100;
+            const holdAtr      = holdPct / atrPct;
+            const compression  = avg(trueRanges(stab)) / Math.max(avg(trueRanges(pre)), 1e-12);
+            const span         = hi - lo;
+            const retrace      = side === 'long' ? (last.c - lo) / span : (hi - last.c) / span;
+
+            return { side, hi, lo, stabHi, stabLo, impulsePct, atrPct,
+                     impulseAtr, stabRangeAtr, holdAtr, compression, retrace };
+          }
+
+          /* ───────── PHASE 2: trade tape ───────── */
+          function inclineOf(trades) {
+            let bv = 0, sv = 0, bc = 0, sc = 0;
+            for (const t of trades) {
+              const notional = t.p * t.q;
+              if (t.buy) { bv += notional; bc++; } else { sv += notional; sc++; }
+            }
+            const vr = bv + sv > 0 ? bv / (bv + sv) : 0.5;
+            const cr = bc + sc > 0 ? bc / (bc + sc) : 0.5;
+            return { incl: (vr * 0.6 + cr * 0.4) * 100, n: trades.length };
+          }
+
+          // Returns { reject } for data problems only, otherwise tape metrics
+          async function tapeFlow(symbol, now) {
+            const r = await bybit(`/v5/market/recent-trade?category=linear&symbol=${symbol}&limit=1000`);
+            if (!Array.isArray(r?.list) || r.list.length === 0) return { reject: 'no_tape' };
+
             const trades = r.list
               .map(t => ({ p: +t.price, q: +t.size || 0, buy: String(t.side).toLowerCase() === 'buy', t: +t.time }))
-              .filter(t => t.p > 0 && t.q > 0 && t.t > 0)
-              .map(t => ({ ...t, notional: t.p * t.q }))
-              .sort((a, b) => a.t - b.t);
-            if (trades.length < 20) return null;
-            const newest = trades[trades.length - 1];
-            const cnt = new Map();
-            for (const t of trades) cnt.set(t.p, (cnt.get(t.p) || 0) + 1);
-            const ns = trades.map(t => t.notional).sort((a, b) => a - b);
+              .filter(t => t.p > 0 && t.t > 0);
+            if (trades.length < C.minTrades3m) return { reject: 'few_trades' };
+
+            const newest = trades.reduce((a, b) => (b.t > a.t ? b : a));
+            if (now - newest.t > C.maxTapeAgeSec * 1000) return { reject: 'stale_tape' };
+
+            const oldestT = Math.min(...trades.map(t => t.t));
+            const spanSec = (now - oldestT) / 1000;
+            if (spanSec < C.minTapeSpanSec) return { reject: 'short_tape' };
+
+            const windowSec  = Math.min(C.tiltWindowSec, spanSec);
+            const accelSec   = Math.min(C.accelWindowSec, windowSec / 3);
+            const win        = trades.filter(t => t.t >= now - windowSec * 1000);
+            if (win.length < 10) return { reject: 'few_window_trades' };
+
+            const accelStart = now - accelSec * 1000;
+            const tilt  = inclineOf(win);
+            const accel = inclineOf(win.filter(t => t.t >= accelStart));
+            const prior = inclineOf(win.filter(t => t.t < accelStart));
+
+            const cl = new Map();
+            for (const t of win) cl.set(t.p, (cl.get(t.p) || 0) + 1);
+            let domCount = 0;
+            for (const v of cl.values()) if (v > domCount) domCount = v;
+
             return {
-              trades, lastPrice: newest.p, count: trades.length,
-              ageSec: (now - newest.t) / 1000,
-              spanSec: (now - trades[0].t) / 1000,
-              cluster: Math.max(...cnt.values()) / trades.length,
-              p90: ns[Math.floor(0.9 * (ns.length - 1))],
+              lastPrice:    newest.p,
+              tiltIncl:     tilt.incl,                                  // buy-side incline (%)
+              accelDelta:   accel.n >= 5 && prior.n >= 5 ? accel.incl - prior.incl : 0,
+              clusterRatio: domCount / win.length,
+              tradesWin:    win.length,
+              spanSec:      +spanSec.toFixed(0),
             };
           }
-          async function bookOf(sym) {
-            const r = await bybit(`/v5/market/orderbook?category=linear&symbol=${sym}&limit=50`);
-            if (!Array.isArray(r?.b) || !Array.isArray(r?.a)) return null;
-            const bids = r.b.map(x => ({ p: +x[0], q: +x[1] })).filter(x => x.p > 0 && x.q > 0).sort((a, b) => b.p - a.p);
-            const asks = r.a.map(x => ({ p: +x[0], q: +x[1] })).filter(x => x.p > 0 && x.q > 0).sort((a, b) => a.p - b.p);
-            return bids.length && asks.length ? { bids, asks } : null;
-          }
-          async function instrumentOf(sym) {
-            const r = await bybit(`/v5/market/instruments-info?category=linear&symbol=${sym}`);
-            const it = Array.isArray(r?.list) ? r.list[0] : null;
-            if (!it || (it.status && it.status !== 'Trading')) return null;
-            const tick    = +it.priceFilter?.tickSize;
-            const qtyStep = +it.lotSizeFilter?.qtyStep;
-            const minQty  = +it.lotSizeFilter?.minOrderQty || 0;
-            return tick > 0 && qtyStep > 0 ? { tick, qtyStep, minQty } : null;
-          }
-          async function universe() {
-            const t = await bybit('/v5/market/tickers?category=linear');
-            if (!Array.isArray(t?.list)) return null;
-            const list = t.list
-              .map(x => ({ symbol: x.symbol, last: +x.lastPrice || 0, turnover: +x.turnover24h || 0, chg: +x.price24hPcnt || 0 }))
-              .filter(x => x.symbol.endsWith('USDT') && x.last > 0 && x.turnover > 0)
-              .sort((a, b) => b.turnover - a.turnover)
-              .slice(0, C.universeSize);   // no turnover floor: liquidity is a score, not a gate
-            if (list.length < 20) return null;
-            return { list, breadth: list.filter(x => x.chg > 0).length / list.length };
-          }
-          async function btcContext(nowMs) {
-            const k = await klines('BTCUSDT', 5, 200, nowMs);
-            if (!k || k.length < 10) return null;
-            const N = k.length, c = k[N - 1].c;
-            return {
-              m5:  (c - k[N - 2].c) / k[N - 2].c * 100,
-              m15: (c - k[N - 4].c) / k[N - 4].c * 100,
-              m30: (c - k[N - 7].c) / k[N - 7].c * 100,
-              atr5Pct: atr(k) / c * 100,
+
+          /* ───────── PHASE 3: score (features 0..1, weighted to 100) ───────── */
+          function evaluate(setup, tape) {
+            const L         = setup.side === 'long';
+            const sideIncl  = L ? tape.tiltIncl : 100 - tape.tiltIncl;   // trade-side incline
+            const accelSide = L ? tape.accelDelta : -tape.accelDelta;
+            const entry     = tape.lastPrice;
+
+            // Hard: setup is invalidated
+            if (L ? entry < setup.stabLo : entry > setup.stabHi) return { reject: 'hold_broken' };
+
+            // Hard: risk must be placeable and worth the costs
+            const buffer  = Math.max(0.10, C.stopAtrBuffer * setup.atrPct) / 100;
+            const stop    = L ? setup.stabLo * (1 - buffer) : setup.stabHi * (1 + buffer);
+            if (!(L ? entry > stop : entry < stop)) return { reject: 'invalid_stop' };
+            const riskAbs = Math.abs(entry - stop);
+            const riskPct = (riskAbs / entry) * 100;
+            const minRisk = Math.max(C.minRiskPct, C.costPct * 2.5);
+            if (riskPct < minRisk || riskPct > C.maxRiskPct) return { reject: 'risk_range' };
+
+            const rewardPct = riskPct * C.rrTarget;
+            const tp        = L ? entry * (1 + rewardPct / 100) : entry * (1 - rewardPct / 100);
+            const roomR     = L ? (setup.hi - entry) / riskAbs : (entry - setup.lo) / riskAbs;
+            const offAtr    = ((L ? entry - setup.stabLo : setup.stabHi - entry) / entry) * 100 / setup.atrPct;
+
+            // Soft features, each 0..1
+            const f = {
+              impulse:     ramp(setup.impulseAtr, 2, 6) * ramp(setup.impulseAtr, 20, 12), // over-extension fades
+              hold:        ramp(setup.holdAtr, 0, 1.5),
+              tight:       ramp(setup.stabRangeAtr, 4, 1.5),
+              compression: ramp(setup.compression, 1.0, 0.5),
+              location:    setup.retrace < 0 ? 0 : ramp(setup.retrace, 0.618, 0),  // earlier = better
+              proximity:   ramp(offAtr, 2.5, 0.5),                                 // near the hold = better
+              tilt:        Math.min(ramp(sideIncl, C.tiltRampLo, C.tiltFullLo),    // trapezoid
+                                    ramp(sideIncl, C.tiltZeroHi, C.tiltFullHi)),
+              accel:       ramp(accelSide, -1, 3),
+              absorption:  ramp(tape.clusterRatio, 0, 0.10),
+              room:        ramp(roomR, 1, 4),
+              tape:        0.5 * ramp(tape.spanSec, C.minTapeSpanSec, 180) +
+                           0.5 * ramp(tape.tradesWin, C.minTrades3m, 150),
             };
-          }
-          async function symbolData(sym, turnover, binanceListed) {
-            const nowMs = Date.now();
-            const [b1, b5, b15, b60, tape, book] = await Promise.all([
-              klines(sym, 1, 200, nowMs), klines(sym, 5, 200, nowMs),
-              klines(sym, 15, 200, nowMs), klines(sym, 60, 200, nowMs),
-              tapeOf(sym, nowMs), bookOf(sym),
-            ]);
-            if (!b1 || !b5 || !b15 || !b60 || !tape || !book) return { reason: 'missing_data' };
-            if (b1.length < 30 || b5.length < 80 || b15.length < 60 || b60.length < 60) return { reason: 'short_history' };
-            if (tape.ageSec > C.maxTapeAgeSec) return { reason: 'stale_tape' };
-            return { d: { sym, b1, b5, b15, b60, tape, book, turnover, binanceListed } };
-          }
-
-          /* ═══════════ INDICATORS ═══════════ */
-          function ema(vals, p) {
-            if (!vals.length) return NaN;
-            const k = 2 / (p + 1);
-            let e = vals[0];
-            for (let i = 1; i < vals.length; i++) e = vals[i] * k + e * (1 - k);
-            return e;
-          }
-          function trs(bars) {
-            const out = [];
-            for (let i = 1; i < bars.length; i++) {
-              const b = bars[i], pc = bars[i - 1].c;
-              out.push(Math.max(b.h - b.l, Math.abs(b.h - pc), Math.abs(b.l - pc)));
-            }
-            return out;
-          }
-          const atr = (bars, n = 14) => avg(trs(bars).slice(-n));
-          function pivots(bars, k, high) {   // confirmed fractal pivots
-            const out = [];
-            for (let i = k; i < bars.length - k; i++) {
-              let ok = true;
-              for (let j = i - k; j <= i + k && ok; j++) {
-                if (j === i) continue;
-                if (high ? bars[j].h >= bars[i].h : bars[j].l <= bars[i].l) ok = false;
-              }
-              if (ok) out.push({ i, p: high ? bars[i].h : bars[i].l });
-            }
-            return out;
-          }
-          function trendOf(bars, atrv) {   // -1..1, positive = bullish
-            const cl = bars.map(b => b.c);
-            return clamp((ema(cl, 20) - ema(cl, 50)) / (0.5 * atrv), -1, 1);
-          }
-
-          /* ═══════════ TAPE FEATURES ═══════════ */
-          function flowWindows(tape, now) {
-            const out = {};
-            for (const w of WIN) {
-              const ts = tape.trades.filter(t => t.t >= now - w * 1000);
-              if (tape.spanSec < w * 0.9 || ts.length < 3) { out[w] = null; continue; }   // coverage unknown
-              let bn = 0, sn = 0, bc = 0, sc = 0;
-              for (const t of ts) {
-                if (t.buy) { bn += t.notional; bc++; } else { sn += t.notional; sc++; }
-              }
-              const imbN = bn + sn > 0 ? (bn - sn) / (bn + sn) : 0;
-              const imbC = bc + sc > 0 ? (bc - sc) / (bc + sc) : 0;
-              out[w] = { imb: 0.6 * imbN + 0.4 * imbC, n: ts.length, bn, sn, p0: ts[0].p };
-            }
-            return out;
-          }
-          function largeImbalance(tape) {   // symbol-relative large trades (>= 90th pct notional)
-            let lb = 0, ls = 0;
-            for (const t of tape.trades) {
-              if (t.notional >= tape.p90) { if (t.buy) lb += t.notional; else ls += t.notional; }
-            }
-            return lb + ls > 0 ? (lb - ls) / (lb + ls) : 0;
-          }
-
-          /* ═══════════ STRATEGIES (geometry + structure; always produce a candidate) ═══════════ */
-          function stratSweep(s, c) {
-            const L = s > 0, b = c.b5, N = b.length;
-            const ref = b.slice(N - 45, N - 5), rec = b.slice(N - 5);
-            const level = L ? Math.min(...ref.map(x => x.l)) : Math.max(...ref.map(x => x.h));
-            const ext   = L ? Math.min(...rec.map(x => x.l)) : Math.max(...rec.map(x => x.h));
-            const depth   = Math.max(0, s * (level - ext)) / c.atr5;
-            const reclaim = s * (c.last - level) / c.atr5;
-            const struct  = ramp(depth, 0.05, 0.3) * ramp(reclaim, 0, 0.4);
-            const stop = L ? ext * (1 - c.buffer / 100) : ext * (1 + c.buffer / 100);
-            return { entry: c.last, stop, levelRef: level, struct,
-                     meta: { depthAtr: +depth.toFixed(2), reclaimAtr: +reclaim.toFixed(2) } };
-          }
-          function stratPullback(s, c) {
-            const L = s > 0, b = c.b5.slice(-60), n = b.length;
-            let i1 = 0;
-            if (L) { for (let i = 1; i < n; i++) if (b[i].l < b[i1].l) i1 = i; }
-            else   { for (let i = 1; i < n; i++) if (b[i].h > b[i1].h) i1 = i; }
-            let i2 = i1;
-            for (let i = i1 + 1; i < n; i++) {
-              if (L ? b[i].h > b[i2].h : b[i].l < b[i2].l) i2 = i;
-            }
-            const p1 = L ? b[i1].l : b[i1].h, p2 = L ? b[i2].h : b[i2].l;
-            const span = Math.abs(p2 - p1);
-            const valid = i2 > i1 && span > 0;
-            const pb = b.slice(i2 + 1);
-            const pbExt = pb.length
-              ? (L ? Math.min(...pb.map(x => x.l)) : Math.max(...pb.map(x => x.h)))
-              : (L ? b[i2].l : b[i2].h);
-            const retr  = valid ? (L ? (p2 - c.last) / span : (c.last - p2) / span) : 1;
-            const retrF = Math.min(ramp(retr, 0.1, 0.3), ramp(retr, 0.8, 0.618));
-            const impV  = avg(b.slice(i1, i2 + 1).map(x => x.v));
-            const pbV   = avg(pb.map(x => x.v));
-            const volF  = pb.length && impV > 0 ? ramp(pbV / impV, 1.0, 0.5) : 0;
-            const struct = valid ? 0.7 * retrF + 0.3 * volF : 0;
-            const stop = L ? pbExt * (1 - c.buffer / 100) : pbExt * (1 + c.buffer / 100);
-            return { entry: c.last, stop, levelRef: c.ema5_20, struct,
-                     meta: { retr: +retr.toFixed(3), volRatio: impV > 0 ? +(pbV / impV).toFixed(2) : null } };
-          }
-          function stratCompression(s, c) {
-            const L = s > 0, box = c.b5.slice(-20);
-            const hi = Math.max(...box.map(x => x.h)), lo = Math.min(...box.map(x => x.l));
-            const height = Math.max(hi - lo, 1e-12), mid = (hi + lo) / 2;
-            const edge = L ? hi : lo;
-            const touches = box.filter(x => L ? x.h >= hi - 0.15 * height : x.l <= lo + 0.15 * height).length;
-            const compF  = ramp(c.compRatio, 1.0, 0.6);
-            const touchF = ramp(touches, 2, 4);
-            const sizeF  = ramp(height / c.atr5, 0.8, 2.0);
-            const struct = (0.5 * compF + 0.5 * touchF) * sizeF;
-            const entry = edge + s * 0.1 * c.atr5;
-            const stop = L ? mid * (1 - c.buffer / 100) : mid * (1 + c.buffer / 100);
-            return { entry, stop, levelRef: edge, struct,
-                     meta: { compRatio: +c.compRatio.toFixed(2), touches, heightAtr: +(height / c.atr5).toFixed(2) } };
-          }
-          function stratRetest(s, c) {
-            const L = s > 0, win = c.b5.slice(-60), n = win.length;
-            const older = win.slice(0, n - 12);
-            const piv = pivots(older, 2, L);
-            let level;
-            if (piv.length) level = L ? Math.max(...piv.map(p => p.p)) : Math.min(...piv.map(p => p.p));
-            else level = L ? Math.max(...older.map(x => x.h)) : Math.min(...older.map(x => x.l));
-            let bi = -1;
-            for (let i = 0; i < n; i++) {
-              if (L ? win[i].c > level + 0.1 * c.atr5 : win[i].c < level - 0.1 * c.atr5) { bi = i; break; }
-            }
-            const brk = bi >= 0;
-            const after = brk ? win.slice(bi + 1) : [];
-            const peak = brk
-              ? (L ? Math.max(...win.slice(bi).map(x => x.h)) : Math.min(...win.slice(bi).map(x => x.l)))
-              : level;
-            const strength = s * (peak - level) / c.atr5;
-            const brkV = brk ? win[bi].v : 0;
-            const volRatio = brk && brkV > 0 && after.length ? avg(after.map(x => x.v)) / brkV : 1;
-            const retestExt = after.length
-              ? (L ? Math.min(...after.map(x => x.l)) : Math.max(...after.map(x => x.h)))
-              : c.last;
-            const sideDepth = s * (retestExt - level) / c.atr5;
-            const sd = s * (c.last - level) / c.atr5;
-            const brkF  = brk ? ramp(strength, 0.2, 1.0) : 0;
-            const nearF = Math.min(ramp(sd, -0.1, 0.2), ramp(sd, 1.5, 0.4));
-            const volF  = ramp(volRatio, 1.2, 0.6);
-            const keepF = ramp(sideDepth, -1.0, 0.0);
-            const struct = brkF * (0.5 * nearF + 0.3 * volF + 0.2 * keepF);
-            const entry = level + s * 0.05 * c.atr5;
-            const base = L ? Math.min(retestExt, level - 0.3 * c.atr5) : Math.max(retestExt, level + 0.3 * c.atr5);
-            const stop = L ? base * (1 - c.buffer / 100) : base * (1 + c.buffer / 100);
-            return { entry, stop, levelRef: level, struct,
-                     meta: { brk, strengthAtr: +strength.toFixed(2), volRatio: +volRatio.toFixed(2) } };
-          }
-          const STRATS = { sweep: stratSweep, pullback: stratPullback, compression: stratCompression, retest: stratRetest };
-
-          /* ═══════════ SIDE FEATURES (liquidity, flow, absorption, market) ═══════════ */
-          function sideFeats(s, c) {
-            const L = s > 0;
-            // Liquidity: sweep of older range + volume spike
-            const past = c.b5.slice(-32, -12), recent = c.b5.slice(-12);
-            const lvl = L ? Math.min(...past.map(b => b.l)) : Math.max(...past.map(b => b.h));
-            const ext = L ? Math.min(...recent.map(b => b.l)) : Math.max(...recent.map(b => b.h));
-            const depth   = Math.max(0, s * (lvl - ext)) / c.atr5;
-            const reclaim = s * (c.last - lvl) / c.atr5;
-            const sweepF  = ramp(depth, 0.05, 0.3) * ramp(reclaim, 0, 0.4);
-            const liq = 0.6 * sweepF + 0.4 * ramp(c.spikeRatio, 1.2, 2.5);
-
-            // Flow: side-adjusted imbalance over available windows + consistency + large trades
-            const av = WIN.filter(w => c.wins[w]);
-            let flow = 0, sideImb = 0;
-            if (av.length) {
-              const ws = sum(av.map(w => WIN_W[w]));
-              sideImb = sum(av.map(w => WIN_W[w] * s * c.wins[w].imb)) / ws;
-              const cons = av.filter(w => s * c.wins[w].imb > 0.05).length / av.length;
-              const fImb = 0.7 * ramp(sideImb, 0, 0.4) + 0.3 * ramp(s * c.largeImb, 0, 0.4);
-              flow = 0.6 * fImb + 0.4 * cons;
-            }
-
-            // Acceleration: missing data scores 0 (never artificial points)
-            const a30 = c.wins[30], a180 = c.wins[180];
-            const accelV = a30 && a180 ? s * (a30.imb - a180.imb) : null;
-            const accel = accelV === null ? 0 : ramp(accelV, 0, 0.4);
-
-            // Absorption: opposing aggression with little displacement, book replenishment, CVD divergence
-            const w60 = c.wins[60];
-            let absF = 0;
-            if (w60) {
-              const tot = w60.bn + w60.sn;
-              const oppFrac = tot > 0 ? (L ? w60.sn : w60.bn) / tot : 0;
-              const move = (c.last - w60.p0) / w60.p0 * 100;
-              absF = ramp(oppFrac, 0.5, 0.7) * ramp(Math.max(0, -s * move) / c.atr1Pct, 1.0, 0.0);
-            }
-            const bookF = ramp(L ? c.bidN / c.askN : c.askN / c.bidN, 0.9, 1.3);
-            const w300 = c.wins[300];
-            const divF = w300 && s * (c.last - w300.p0) < 0 && s * w300.imb > 0.05 ? 1 : 0;
-            const absorb = 0.5 * absF + 0.3 * bookF + 0.2 * divF;
-
-            // Market context (neutral 0.5 when BTC data missing)
-            let market = 0.5;
-            const btc = c.mkt.btc;
-            if (btc) {
-              const f1 = ramp(s * btc.m15, -0.4, 0.3);
-              const f2 = ramp(s * btc.m5, -0.25, 0.15);
-              const f3 = ramp(L ? c.mkt.breadth : 1 - c.mkt.breadth, 0.4, 0.7);
-              const f4 = ramp(s * (c.symM30 - btc.m30), -0.3, 0.6);
-              const f5 = ramp(btc.atr5Pct, 0.8, 0.3);
-              market = (1.5 * f1 + f2 + f3 + f4 + 0.5 * f5) / 5;
-            }
-            return { liq, flow, accel, absorb, market, sideImb };
-          }
-
-          /* ═══════════ CANDIDATE SCORING ═══════════ */
-          function buildCand(s, name, c, sf, hist, bump) {
-            const L = s > 0, side = L ? 'long' : 'short';
-            const g = STRATS[name](s, c);
-            if (!(L ? g.stop < g.entry : g.stop > g.entry)) { bump(`${name}:invalid_geometry`); return null; }
-            const riskAbs = Math.abs(g.entry - g.stop);
-            const riskPct = riskAbs / g.entry * 100;
-            if (!(riskPct > 0)) { bump(`${name}:zero_risk`); return null; }
-            const mode = (L ? g.entry > c.last : g.entry < c.last) ? 'stop' : 'limit';
-            const tp = L ? g.entry + C.rr * riskAbs : g.entry - C.rr * riskAbs;
-            const rewardPct = C.rr * riskPct;
-            const lifeMin = C.life[name];
-
-            const frac = {};
-            // Higher-timeframe alignment; weight depends on strategy (reversals tolerate opposing trend more)
-            const htfAlign = 0.6 * s * c.t1h + 0.4 * s * c.t15;
-            frac.htf = clamp(0.5 + 0.5 * HTF_W[name] * htfAlign, 0, 1);
-            frac.structure = clamp(g.struct, 0, 1);
-            frac.liquidity = sf.liq;
-
-            // Target feasibility (15): room before nearest opposing level + reach vs expected move
-            const levels = L ? c.levelsHi : c.levelsLo;
-            let near = null;
-            for (const p of levels) {
-              if (L ? p <= g.entry : p >= g.entry) continue;
-              if (near === null || Math.abs(p - g.entry) < Math.abs(near - g.entry)) near = p;
-            }
-            const roomR = near === null ? 6 : Math.abs(near - g.entry) / riskAbs;
-            const roomPts = interp(roomR, ROOM_PTS) / 15;
-            const expMovePct = c.atr5Pct * Math.sqrt(lifeMin / 5);
-            const reachF = ramp(rewardPct / expMovePct, 2.5, 1.0);
-            frac.room = 0.7 * roomPts + 0.3 * reachF;
-
-            // Entry quality (10): proximity to invalidation 3, level 2, rejection 2, micro shift 2, anti-chase 1
-            const proxF = ramp(riskAbs / c.atr5, 4, 1.2);
-            const offF  = ramp(Math.abs(g.entry - g.levelRef) / c.atr5, 1.5, 0.2);
-            const rejF  = ramp(L ? c.wickL : c.wickS, 0.2, 0.6);
-            const cnt   = c.b1.slice(-4).filter((b, i, arr) => i > 0 && s * (b.c - arr[i - 1].c) > 0).length;
-            const micro = 0.5 * ramp(cnt, 1, 3) + 0.5 * (s * (c.last - c.ema1_9) > 0 ? 1 : 0);
-            const chaseAtr = s * (c.last - c.b1[c.b1.length - 4].c) / c.atr1;
-            const avoidF = ramp(chaseAtr, 2.5, 0.5);
-            frac.entry = (3 * proxF + 2 * offF + 2 * rejF + 2 * micro + 1 * avoidF) / 10;
-
-            frac.flow   = sf.flow;
-            frac.accel  = sf.accel;
-            frac.absorb = sf.absorb;
-            frac.volume = ramp(c.vol5Ratio, 0.8, 1.8);
-            frac.vol    = 0.5 * ramp(c.compRatio, 1.0, 0.6) + 0.5 * ramp(c.atr5Pct, 1.5, 0.6);
-            frac.market = sf.market;
-
-            // Execution (5): spread, depth, turnover, cost drag relative to risk
-            const costR = C.costPctRT / riskPct;
-            const exec = 0.35 * ramp(c.spreadPct, 0.2, 0.03)
-                       + 0.25 * ramp(Math.log10(Math.max(c.depthUsd, 1)), 4, 6)
-                       + 0.20 * ramp(Math.log10(Math.max(c.turnover, 1)), 6.3, 8.3)
-                       + 0.20 * ramp(costR, 0.5, 0.1);
-            frac.exec = exec;
 
             const parts = {};
-            let tech = 0;
-            for (const k of Object.keys(W)) {
-              const v = clamp(frac[k], 0, 1) * W[k];
-              parts[k] = +v.toFixed(2);
-              tech += v;
-            }
+            let score = 0;
+            for (const k of Object.keys(W)) { parts[k] = f[k] * W[k]; score += parts[k]; }
 
-            // Layer 2: smoothed historical performance of same strategy|side (neutral when no history)
-            const h = hist(`${name}|${side}`);
-            const histScore = 50 + 50 * clamp((h.sumR / (h.n + C.priorK)) / 0.5, -1, 1);
-
-            // Layer 3: data reliability, execution, fill history
-            const flowAvail = WIN.filter(w => c.wins[w]).length / WIN.length;
-            const tapeQ = 0.4 * ramp(c.tape.count, 100, 600)
-                        + 0.4 * ramp(c.tape.spanSec, 60, 290)
-                        + 0.2 * (1 - ramp(c.tape.cluster, 0.10, 0.35));
-            const bookOk = c.book.bids.length >= 10 && c.book.asks.length >= 10 ? 1 : 0.5;
-            const dataQ = clamp((c.mkt.btc ? 0.5 : 0.2) + 0.3 * flowAvail + 0.2 * bookOk, 0, 1);
-            const binQ = c.binanceListed === null ? 0.5 : (c.binanceListed ? 1 : 0);
-            const execQ = 0.85 * exec + 0.15 * binQ;
-            const fillP = (h.fills + 6) / (h.total + 10);
-            const rel = 100 * (0.35 * tapeQ + 0.20 * dataQ + 0.25 * execQ + 0.20 * fillP);
-
-            const score = 0.60 * tech + 0.25 * histScore + 0.15 * rel;
-            if (!Number.isFinite(score)) { bump(`${name}:non_finite`); return null; }
-            const roomRounded = +roomR.toFixed(2);
-            return { symbol: c.sym, strategy: name, dir: s, side, entry: g.entry, stop: g.stop, tp, mode,
-                     riskPct, rewardPct, roomR: roomRounded, lifeMin, tech, histScore, rel, score,
-                     parts, frac, meta: { ...g.meta, roomR: roomRounded } };
+            return { symbol: setup.symbol, side: setup.side, setup, tape,
+                     entry, stop, tp, riskPct, rewardPct, sideIncl, accelSide, roomR, f, parts, score };
           }
 
-          function analyze(d, mkt, hist, now, bump) {
-            const { sym, b1, b5, b15, b60, tape, book, turnover, binanceListed } = d;
-            const last = tape.lastPrice, N = b5.length;
-            const atr1 = atr(b1), atr5 = atr(b5), atr15 = atr(b15), atr60 = atr(b60);
-            if (!(atr1 > 0 && atr5 > 0 && atr15 > 0 && atr60 > 0)) { bump('no_volatility'); return []; }
-            const bestBid = book.bids[0].p, bestAsk = book.asks[0].p, mid = (bestBid + bestAsk) / 2;
-            const lb = b5[N - 1], rng = lb.h - lb.l;
-            const vPrev = avg(b5.slice(-21, -1).map(x => x.v));
-            const vPast = avg(b5.slice(-32, -12).map(x => x.v));
-            const spread = (bestAsk - bestBid) / mid * 100;
-            const notional = arr => sum(arr.map(x => x.p * x.q));
-            const atr5Pct = atr5 / last * 100;
-
-            const c = {
-              sym, last, tape, book, turnover, binanceListed, b1, b5,
-              atr1, atr5, atr1Pct: atr1 / last * 100, atr5Pct,
-              buffer: Math.max(0.10, 0.3 * atr5Pct, 2 * spread),   // stop buffer, %
-              spreadPct: spread,
-              depthUsd: notional(book.bids.slice(0, 10)) + notional(book.asks.slice(0, 10)),
-              bidN: notional(book.bids.slice(0, 20)),
-              askN: notional(book.asks.slice(0, 20)),
-              compRatio: avg(trs(b5.slice(-6))) / Math.max(avg(trs(b5.slice(-46))), 1e-12),
-              vol5Ratio: vPrev > 0 ? lb.v / vPrev : 1,
-              spikeRatio: vPast > 0 ? Math.max(...b5.slice(-12).map(x => x.v)) / vPast : 1,
-              wickL: rng > 0 ? (Math.min(lb.o, lb.c) - lb.l) / rng : 0,
-              wickS: rng > 0 ? (lb.h - Math.max(lb.o, lb.c)) / rng : 0,
-              ema1_9: ema(b1.map(x => x.c), 9),
-              ema5_20: ema(b5.map(x => x.c), 20),
-              t1h: trendOf(b60, atr60),
-              t15: trendOf(b15, atr15),
-              symM30: (last - b5[N - 7].c) / b5[N - 7].c * 100,
-              wins: flowWindows(tape, now),
-              largeImb: largeImbalance(tape),
-              levelsHi: [...pivots(b5, 2, true), ...pivots(b15, 2, true), ...pivots(b60, 2, true)].map(p => p.p),
-              levelsLo: [...pivots(b5, 2, false), ...pivots(b15, 2, false), ...pivots(b60, 2, false)].map(p => p.p),
-              mkt,
-            };
-            const out = [];
-            for (const s of [1, -1]) {
-              const sf = sideFeats(s, c);
-              for (const name of Object.keys(STRATS)) {
-                const cand = buildCand(s, name, c, sf, hist, bump);
-                if (cand) out.push(cand);
-              }
-            }
-            return out;
-          }
-
-          /* ═══════════ STATE (Gist, fail-closed) ═══════════ */
+          /* ───────── STATE (Gist) ───────── */
           async function loadState() {
-            const empty = { cooldown: {}, open: [], closed: [], pause: null, resume_after: null, persist: false };
-            if (!GIST_TOKEN || !GIST_ID) return empty;
-            try {
-              const r = await fetchT(`https://api.github.com/gists/${GIST_ID}`, { headers: GH_HDR });
-              if (!r.ok) throw new Error(`gist GET ${r.status}`);
-              const g = await r.json();
-              const file = g.files?.[STATE_FILE];
-              if (file?.truncated) throw new Error('state file truncated');
-              const s = JSON.parse(file?.content || '{}');
-              return {
-                cooldown: s.cooldown || {}, open: s.open || [], closed: s.closed || [],
-                pause: s.pause || null, resume_after: s.resume_after || null, persist: true,
-              };
-            } catch (e) {
-              log('⚠️ State load failed:', e?.message || e);
-              return empty;
-            }
-          }
-          async function saveState(st) {
-            if (!st.persist) return false;
-            const now = Date.now();
-            for (const k of Object.keys(st.cooldown)) if (now - st.cooldown[k] > 86400000) delete st.cooldown[k];
-            st.closed = st.closed.slice(-500);
-            const body = { version: 4, cooldown: st.cooldown, open: st.open, closed: st.closed,
-                           pause: st.pause, resume_after: st.resume_after, updated_at: now };
+            if (!GIST_TOKEN || !GIST_ID) return { cooldown: {}, open: [], closed: [], persist: false };
             try {
               const r = await fetchT(`https://api.github.com/gists/${GIST_ID}`, {
-                method: 'PATCH',
-                headers: { ...GH_HDR, 'Content-Type': 'application/json' },
-                body: JSON.stringify({ files: { [STATE_FILE]: { content: JSON.stringify(body) } } }),
-              }, 10000);
-              if (!r.ok) throw new Error(`gist PATCH ${r.status}`);
-              return true;
+                headers: { Authorization: `Bearer ${GIST_TOKEN}`, Accept: 'application/vnd.github+json' }
+              });
+              if (!r.ok) throw new Error(`gist GET ${r.status}`);
+              const g = await r.json();
+              const s = JSON.parse(g.files?.['state.json']?.content || '{}');
+              return { cooldown: s.cooldown || {}, open: s.open || [], closed: s.closed || [], persist: true };
             } catch (e) {
-              log('⚠️ State save failed:', e?.message || e);
-              return false;
+              log('⚠️ State load failed, running without persistence:', e?.message || e);
+              return { cooldown: {}, open: [], closed: [], persist: false };
             }
           }
 
-          /* ═══════════ STATS ═══════════ */
-          // list = filled trades only, chronological by close
-          function statsOf(list) {
-            const n = list.length;
-            const wins = list.filter(c => c.result === 'win').length;
-            const losses = list.filter(c => c.result === 'loss').length;
-            const netPos = list.filter(c => c.r_net > 0).length;
-            const gp = sum(list.filter(c => c.r_net > 0).map(c => c.r_net));
-            const gl = -sum(list.filter(c => c.r_net < 0).map(c => c.r_net));
-            let eq = 0, peak = 0, mdd = 0;
-            for (const c of list) {
-              eq += c.r_net;
-              peak = Math.max(peak, eq);
-              mdd = Math.max(mdd, peak - eq);
-            }
-            return {
-              n, wins, losses, timeouts: n - wins - losses,
-              wr: n ? wins / n * 100 : 0,
-              netWr: n ? netPos / n * 100 : 0,
-              avgR: n ? sum(list.map(c => c.r_net)) / n : 0,
-              pf: gl > 0 ? gp / gl : (gp > 0 ? Infinity : 0),
-              mddR: mdd,
-            };
+          async function saveState(st) {
+            if (!GIST_TOKEN || !GIST_ID || !st.persist) return;
+            const now = Date.now();
+            for (const k of Object.keys(st.cooldown)) if (now - st.cooldown[k] > 86400000) delete st.cooldown[k];
+            const body = { cooldown: st.cooldown, open: st.open, closed: st.closed.slice(-500) };
+            try {
+              await fetchT(`https://api.github.com/gists/${GIST_ID}`, {
+                method: 'PATCH',
+                headers: { Authorization: `Bearer ${GIST_TOKEN}`, 'Content-Type': 'application/json',
+                           Accept: 'application/vnd.github+json' },
+                body: JSON.stringify({ files: { 'state.json': { content: JSON.stringify(body) } } })
+              }, 10000);
+            } catch (e) { log('⚠️ State save failed:', e?.message || e); }
           }
-          function trailingLosses(list) {   // consecutive net-negative trades from the end
-            let n = 0;
-            for (let i = list.length - 1; i >= 0 && list[i].r_net < 0; i--) n++;
-            return n;
+
+          function stats(closed) {
+            const n = closed.length;
+            const wins   = closed.filter(c => c.result === 'win').length;
+            const losses = closed.filter(c => c.result === 'loss').length;
+            const avgR   = n ? closed.reduce((a, c) => a + c.r, 0) / n : 0;
+            return { n, wins, losses, timeouts: n - wins - losses,
+                     wr: n ? (wins / n) * 100 : 0, avgR };
           }
-          function afterMarker(list, id) {
-            if (!id) return list;
-            const i = list.findIndex(c => c.id === id);
-            return i >= 0 ? list.slice(i + 1) : list;
-          }
-          function histIndex(closed) {
+
+          // Does a higher score actually win more? This is the calibration check.
+          function bucketStats(closed) {
             const m = {};
             for (const c of closed) {
-              if (!c.strategy) continue;
-              const k = `${c.strategy}|${c.side}`;
-              const h = m[k] || (m[k] = { n: 0, sumR: 0, fills: 0, total: 0 });
-              h.total++;
-              if (c.result !== 'unfilled') { h.fills++; h.n++; h.sumR += c.r_net; }
+              if (c.score == null) continue;
+              const k = bucketLabel(c.score);
+              m[k] = m[k] || { n: 0, w: 0, r: 0 };
+              m[k].n++; if (c.result === 'win') m[k].w++; m[k].r += c.r;
             }
-            return k => m[k] || { n: 0, sumR: 0, fills: 0, total: 0 };
+            return Object.entries(m).map(([k, v]) =>
+              `${k}: n${v.n} WR ${(v.w / v.n * 100).toFixed(0)}% avgR ${(v.r / v.n).toFixed(2)}`);
           }
 
-          /* ═══════════ TRADE LIFECYCLE ═══════════ */
-          // Fill and exit are simulated from 1m OHLC until the executor reports real fills.
-          function simulate(o, bars, now) {
-            const L = o.dir > 0;
-            const risk = Math.abs(o.entry - o.stop);
-            const lifeMs = o.life_min * 60000;
-            let filledAt = null, exitAt = null, lastClose = null;
-            const mk = (result, rg, exit, at) => {
-              const rn = result === 'unfilled' ? 0 : rg - o.cost_r;
-              return {
-                id: o.id, symbol: o.symbol_full, side: o.side, strategy: o.strategy, score: o.score, live: o.live,
-                opened_at: o.opened_at, filled_at: filledAt, closed_at: at, result,
-                entry: o.entry, stop: o.stop, tp: o.tp, exit,
-                r_gross: +rg.toFixed(4), r_net: +rn.toFixed(4),
-                risk_pct: o.risk_pct, cost_r: +o.cost_r.toFixed(4),
-              };
-            };
-            const rWin = Math.abs(o.tp - o.entry) / risk;
-            for (const b of bars) {
-              if (b.t < o.opened_at) continue;
-              if (filledAt === null) {
-                if (b.t > o.entry_expires_at) break;
-                const touched = o.mode === 'limit'
-                  ? (L ? b.l <= o.entry : b.h >= o.entry)
-                  : (L ? b.h >= o.entry : b.l <= o.entry);
-                if (!touched) continue;
-                filledAt = b.t;
-                exitAt = filledAt + lifeMs;
-              }
-              if (b.t > exitAt) break;
-              lastClose = b.c;
-              if (L ? b.l <= o.stop : b.h >= o.stop) return mk('loss', -1, o.stop, b.t);   // stop first if same bar
-              if (L ? b.h >= o.tp : b.l <= o.tp) return mk('win', rWin, o.tp, b.t);
-            }
-            if (filledAt === null) {
-              return now >= o.entry_expires_at + 60000 ? mk('unfilled', 0, null, now) : null;
-            }
-            if (now < exitAt + 60000) return null;   // still running
-            const exit = lastClose ?? o.entry;
-            return mk('timeout', (L ? exit - o.entry : o.entry - exit) / risk, exit, now);
-          }
+          /* ───────── RESOLVE OPEN SIGNALS ───────── */
           async function resolveOpen(st, now) {
-            const still = [];
-            for (const o of st.open) {
-              const bars = await klinesFrom(o.symbol_full, o.opened_at, now);
-              if (!bars) { log(`⚠️ No bars for ${o.symbol_full}; kept open`); still.push(o); continue; }
-              const done = simulate(o, bars, now);
-              if (done) st.closed.push(done); else still.push(o);
+            const stillOpen = [];
+            for (const sig of st.open) {
+              const bars = await klinesFrom(sig.symbol_full, sig.opened_at);
+              if (!bars) { stillOpen.push(sig); continue; }
+
+              const L = sig.side === 'long';
+              const risk = Math.abs(sig.entry - sig.stop);
+              let out = null;
+
+              for (const b of bars) {
+                if (b.t + 60000 < sig.opened_at) continue;   // candle ended before the signal
+                if (b.t > sig.expires_at) break;             // ignore candles after expiry
+                const hitStop = L ? b.l <= sig.stop : b.h >= sig.stop;
+                const hitTp   = L ? b.h >= sig.tp   : b.l <= sig.tp;
+                if (hitStop) { out = { result: 'loss', r: -1, exit: sig.stop, at: b.t }; break; } // SL first if same bar
+                if (hitTp)   { out = { result: 'win',  r: C.rrTarget, exit: sig.tp, at: b.t }; break; }
+              }
+
+              if (!out && now >= sig.expires_at) {
+                const exit = bars.filter(b => b.t >= sig.opened_at && b.t <= sig.expires_at).at(-1)?.c ?? sig.entry;
+                const r = (L ? exit - sig.entry : sig.entry - exit) / risk;
+                out = { result: 'timeout', r, exit, at: now };
+              }
+
+              if (out) st.closed.push({ id: sig.id, symbol: sig.symbol_full, side: sig.side,
+                                        score: sig.score ?? null, opened_at: sig.opened_at,
+                                        closed_at: out.at, ...out });
+              else stillOpen.push(sig);
             }
-            st.open = still;
-          }
-          function addOpen(st, r, live, ts, o) {
-            const e  = o ? o.entry : r.entry;
-            const s  = o ? o.stop : r.stop;
-            const t  = o ? o.tp : r.tp;
-            const rp = o ? o.riskPct : r.riskPct;
-            const rec = {
-              id: crypto.randomUUID(), symbol_full: r.symbol, side: r.side, dir: r.dir, strategy: r.strategy,
-              mode: r.mode, entry: e, stop: s, tp: t, risk_pct: rp, cost_r: C.costPctRT / rp,
-              score: +r.score.toFixed(2), live, opened_at: ts,
-              entry_expires_at: ts + C.entryTtlMin * 60000, life_min: r.lifeMin,
-            };
-            st.open.push(rec);
-            st.cooldown[r.symbol] = ts;
-            return rec;
+            st.open = stillOpen;
           }
 
-          /* ═══════════ MARKET CONTEXT ═══════════ */
-          function buildOrder(r, inst, mult) {
-            if (!inst) return { reject: 'no_instrument' };
-            const L = r.dir > 0, tick = inst.tick, dec = decimalsOf(tick);
-            const snap = (x, m) => {
-              const f = x / tick;
-              const k = m === 'down' ? Math.floor(f + 1e-9) : m === 'up' ? Math.ceil(f - 1e-9) : Math.round(f);
-              return +(k * tick).toFixed(dec);
-            };
-            const entry = snap(r.entry, L ? 'down' : 'up');
-            const stop  = snap(r.stop, L ? 'down' : 'up');
-            const riskAbs = Math.abs(entry - stop);
-            if (!(L ? stop < entry : stop > entry) || riskAbs < tick) return { reject: 'tick_geometry' };
-            const tp = snap(entry + r.dir * C.rr * riskAbs, 'near');
-            if (!(L ? tp > entry : tp < entry)) return { reject: 'tick_geometry' };
-            const riskPct = riskAbs / entry * 100;
-            const accountRiskPct = C.riskBasePct * mult;
-            const riskUsd = C.equityUsd * accountRiskPct / 100;
-            const notional = Math.min(riskUsd / (riskPct / 100), C.maxNotionalUsd);
-            const step = inst.qtyStep;
-            const qty = +(Math.floor(notional / entry / step + 1e-9) * step).toFixed(decimalsOf(step));
-            if (!(qty > 0) || qty < inst.minQty) return { reject: 'below_min_qty' };
-            return {
-              entry, stop, tp, riskPct, rr: Math.abs(tp - entry) / riskAbs,
-              rewardPct: Math.abs(tp - entry) / entry * 100,
-              accountRiskPct, qty, notional: qty * entry, mode: r.mode,
-            };
+          /* ───────── UNIVERSE ───────── */
+          async function fetchUniverse() {
+            const t = await bybit('/v5/market/tickers?category=linear');
+            if (!Array.isArray(t?.list)) return [];
+            const bin = C.binanceCheck ? await binanceSymbols() : null;
+            return t.list
+              .filter(x => x.symbol.endsWith('USDT') && (!bin || bin.has(x.symbol)))
+              .map(x => ({ symbol: x.symbol, last: +x.lastPrice || 0, turnover: +x.turnover24h || 0 }))
+              .filter(x => x.last > 0 && x.turnover >= C.minTurnover)
+              .sort((a, b) => b.turnover - a.turnover)
+              .slice(0, C.universeSize);
           }
 
-          /* ═══════════ PAYLOAD ═══════════ */
-          function buildIdea(r, o, ts, rec) {
-            return {
-              idea_id:         crypto.randomUUID(),
-              client_order_id: `v4_${r.side}_${r.symbol.toLowerCase()}_${ts}`,
-              symbol:          r.symbol.replace(/USDT$/, ''),
-              symbol_full:     r.symbol,
-              quote:           'USDT',
-              side:            r.side,
-              rank:            1,
-              strategy:        r.strategy,
-              entry_policy:    `adaptive_${r.strategy}`,
-              entry_mode:      o.mode,
-              entry_type:      'limit',
-              trigger_price:   o.mode === 'stop' ? o.entry : null,
-              activation:      'on_fill',
-              entry_limit:     o.entry,
-              tp_abs:          o.tp,
-              sl_abs:          o.stop,
-              tp_bps:          Math.round(o.rewardPct * 100),
-              sl_bps:          Math.round(o.riskPct * 100),
-              rrr:             +o.rr.toFixed(2),
-              qty:             o.qty,
-              notional_usd:    +o.notional.toFixed(2),
-              risk_pct_account: +o.accountRiskPct.toFixed(3),
-              entry_expires_at: ts + C.entryTtlMin * 60000,
-              position_ttl_sec: r.lifeMin * 60,
-              confidence:      Math.round(r.score),
-              p_win:           rec.n >= 10 ? +(rec.wr / 100).toFixed(3) : null,
-              regime:          r.strategy,
-              calib_key:       `side:${r.side}|strategy:${r.strategy}`,
-              score_breakdown: r.parts,
-              features:        Object.fromEntries(Object.entries(r.frac).map(([k, v]) => [k, +v.toFixed(2)])),
-              pattern:         r.meta,
-              reasons_text: [
-                `${r.strategy} ${r.side.toUpperCase()} (${o.mode} entry)`,
-                `Score ${r.score.toFixed(1)} = tech ${r.tech.toFixed(1)} · hist ${r.histScore.toFixed(0)} · rel ${r.rel.toFixed(0)}`,
-                `Room ${r.roomR.toFixed(1)}R | risk ${o.riskPct.toFixed(2)}% | target ${C.rr}R gross`,
-              ],
-            };
+          async function dispatchNextRun() {
+            const token = GIST_TOKEN || GH_TOKEN;
+            if (!GH_REPO || !token) return log('⚠️ Cannot dispatch next run: repo/token missing');
+            try {
+              const r = await fetchT(`https://api.github.com/repos/${GH_REPO}/dispatches`, {
+                method: 'POST',
+                headers: { Accept: 'application/vnd.github+json', Authorization: `Bearer ${token}`,
+                           'Content-Type': 'application/json' },
+                body: JSON.stringify({ event_type: 'run_X' })
+              }, 10000);
+              log(r.status === 204 ? '🚀 Next run_X dispatched.' : `⚠️ Dispatch status ${r.status}`);
+            } catch (e) { log('❌ Dispatch error:', e?.message || e); }
           }
-          function buildPayload(ts, ideas, rec, riskMult) {
-            return {
+
+          /* ───────── MAIN ───────── */
+          async function main() {
+            const now = Date.now();
+            const st  = await loadState();
+            await resolveOpen(st, now);
+
+            const live = stats(st.closed);
+            log(`📒 Live record: ${live.n} resolved | WR ${live.wr.toFixed(1)}% (target 60%) | ` +
+                `W ${live.wins} / L ${live.losses} / T ${live.timeouts} | avgR ${live.avgR.toFixed(2)} | open ${st.open.length}`);
+            for (const line of bucketStats(st.closed)) log(`   by score ${line}`);
+
+            if (C.killEnabled && live.n >= C.killMinSample && live.avgR < 0) {
+              log(`🧯 KILL SWITCH: ${live.n} resolved, negative expectancy (avgR ${live.avgR.toFixed(2)}). Not pushing.`);
+              await saveState(st);
+              return 'killed';
+            }
+
+            const universe = await fetchUniverse();
+            const openSyms = new Set(st.open.map(o => o.symbol_full));
+            const cdMs = C.cooldownMin * 60000;
+            const cands = universe.filter(c => !openSyms.has(c.symbol) && now - (st.cooldown[c.symbol] || 0) >= cdMs);
+            log(`🌐 Universe ${universe.length} | candidates ${cands.length}`);
+
+            // Pass 1: structure, both directions
+            const setups = [];
+            for (let i = 0; i < cands.length; i += 10) {
+              const nowMs = Date.now();
+              const res = await Promise.all(cands.slice(i, i + 10).map(async c => {
+                const bars = ((await klines1m(c.symbol, 200)) || []).filter(b => b.t + 60000 <= nowMs);
+                return ['long', 'short'].map(side => detectSetup(bars, side))
+                  .filter(Boolean).map(s => ({ symbol: c.symbol, ...s }));
+              }));
+              for (const r of res) setups.push(...r);
+              await sleep(150);
+            }
+            log(`📐 Pass 1: ${setups.length} structures (impulse → hold → compression)`);
+
+            // Pass 2: tape + score. One tape fetch per symbol, shared by both sides.
+            const tapeCache = new Map();
+            const getTape = sym => {
+              if (!tapeCache.has(sym)) tapeCache.set(sym, tapeFlow(sym, Date.now()));
+              return tapeCache.get(sym);
+            };
+            const best = new Map();
+            const scoredAll = [];
+            const rejects = {};
+            const bump = k => { rejects[k] = (rejects[k] || 0) + 1; };
+
+            for (let i = 0; i < setups.length; i += 8) {
+              const res = await Promise.all(setups.slice(i, i + 8).map(async s => {
+                const tape = await getTape(s.symbol);
+                if (tape.reject) { bump(`${s.side}:${tape.reject}`); return null; }
+                const ev = evaluate(s, tape);
+                if (ev.reject) { bump(`${s.side}:${ev.reject}`); return null; }
+                return ev;
+              }));
+              for (const r of res) {
+                if (!r) continue;
+                scoredAll.push(r);
+                const cur = best.get(r.symbol);
+                if (!cur || r.score > cur.score) best.set(r.symbol, r);
+              }
+              await sleep(150);
+            }
+
+            const hist = {};
+            for (const r of scoredAll) { const k = bucketLabel(r.score); hist[k] = (hist[k] || 0) + 1; }
+            log(`🔎 Hard rejects: ${JSON.stringify(rejects)}`);
+            log(`📊 Scored ${scoredAll.length} | distribution: ${JSON.stringify(hist)}`);
+
+            const ranked = [...best.values()].sort((a, b) => b.score - a.score);
+            log(`🏆 Top candidates (threshold ${C.minScore}):`);
+            ranked.slice(0, 10).forEach((r, i) => log(
+              `  ${i + 1}. ${r.symbol} ${r.side.toUpperCase()} | score ${r.score.toFixed(1)} | ` +
+              `tilt ${r.sideIncl.toFixed(1)}% | accel ${r.accelSide.toFixed(2)} | ` +
+              `impulse ${r.setup.impulseAtr.toFixed(1)} ATR | hold ${r.setup.holdAtr.toFixed(2)} ATR | ` +
+              `room ${r.roomR.toFixed(1)}R | risk ${r.riskPct.toFixed(2)}%`));
+            ranked.slice(0, 5).forEach(r => log(
+              `   ↳ ${r.symbol} ${Object.entries(r.f).map(([k, v]) => `${k} ${v.toFixed(2)}`).join(' · ')}`));
+
+            const qualified = ranked.filter(r => r.score >= C.minScore);
+            const slots = Math.max(0, Math.min(TOP_N, C.maxOpen - st.open.length));
+
+            if (slots === 0) {
+              log(`⏸ Max open signals reached (${st.open.length}). Not re-dispatching.`);
+              await saveState(st);
+              return 'busy';
+            }
+            if (qualified.length === 0) {
+              log(`🛑 No setup ≥ ${C.minScore}. Best: ${ranked[0] ? ranked[0].score.toFixed(1) : 'n/a'}`);
+              await saveState(st);
+              return 'none';
+            }
+
+            const selected = qualified.slice(0, slots);
+            const ts = Date.now();
+            const ideas = selected.map((r, i) => {
+              const tpBps = Math.round(r.rewardPct * 100);
+              const slBps = Math.round(r.riskPct * 100);
+              return {
+                idea_id:         crypto.randomUUID(),
+                client_order_id: `${r.side}_${r.symbol.toLowerCase()}_${ts.toString().slice(-8)}_${i}`,
+                symbol:          r.symbol.replace(/USDT$/, ''),
+                symbol_full:     r.symbol,
+                quote:           'USDT',
+                side:            r.side,                       // decided by the data
+                rank:            i + 1,
+                entry_policy:    'reversal_tilt_scored',
+                entry_type:      'limit',
+                activation:      'on_fill',
+                entry_mid:       r.entry,
+                entry_limit:     r.entry,
+                tp_abs:          r.tp,
+                sl_abs:          r.stop,
+                tp_bps:          tpBps,
+                sl_bps:          slBps,
+                rrr:             +(tpBps / slBps).toFixed(2),
+                ttl_sec:         C.ttlMin * 60,
+                size_bps:        50,
+                notional_usd:    NOTIONAL,
+                confidence:      Math.round(r.score),
+                p_win:           live.n >= 10 ? +(live.wr / 100).toFixed(3) : null, // measured, not assumed
+                regime:          'reversal_accumulation',
+                calib_key:       `side:${r.side}|strategy:reversal_tilt_scored`,
+                score_breakdown: Object.fromEntries(Object.entries(r.parts).map(([k, v]) => [k, +v.toFixed(2)])),
+                features:        Object.fromEntries(Object.entries(r.f).map(([k, v]) => [k, +v.toFixed(2)])),
+                pattern: {
+                  impulse_pct:      +r.setup.impulsePct.toFixed(3),
+                  impulse_atr:      +r.setup.impulseAtr.toFixed(2),
+                  hold_atr:         +r.setup.holdAtr.toFixed(2),
+                  stab_range_atr:   +r.setup.stabRangeAtr.toFixed(2),
+                  compression:      +r.setup.compression.toFixed(3),
+                  retrace:          +r.setup.retrace.toFixed(3),
+                  side_incline_pct: +r.sideIncl.toFixed(2),
+                  accel_delta:      +r.accelSide.toFixed(2),
+                  room_r:           +r.roomR.toFixed(2),
+                  cluster_ratio:    +r.tape.clusterRatio.toFixed(3),
+                  tape_trades_win:  r.tape.tradesWin,
+                  tape_span_sec:    r.tape.spanSec,
+                },
+                reasons_text: [
+                  `Impulse ${r.side === 'long' ? 'DOWN' : 'UP'} ${r.setup.impulsePct.toFixed(2)}% (${r.setup.impulseAtr.toFixed(1)}x ATR)`,
+                  `Hold: ${r.setup.holdAtr.toFixed(2)} ATR beyond extreme, range ${r.setup.stabRangeAtr.toFixed(2)} ATR, compression ${r.setup.compression.toFixed(2)}`,
+                  `Tape: ${r.sideIncl.toFixed(1)}% ${r.side === 'long' ? 'buy' : 'sell'} incline, accel ${r.accelSide.toFixed(2)}`,
+                  `Score ${r.score.toFixed(1)} | room ${r.roomR.toFixed(1)}R | risk ${r.riskPct.toFixed(2)}% | target ${C.rrTarget}R`,
+                ],
+              };
+            });
+
+            const payload = {
               ts: new Date(ts).toISOString(),
               mode: 'normal',
               source: 'external_pusher',
               meta: {
                 origin: 'github_actions',
-                strategy: 'adaptive-multi-v4',
+                strategy: 'reversal-tilt-v3-scored',
                 exchange: 'bybit_linear',
                 direction_policy: 'auto_long_short',
-                rr_target: C.rr,
-                risk_multiplier: riskMult,
-                live_record: { n: rec.n, wr_pct: +rec.wr.toFixed(1),
-                               net_profitable_pct: +rec.netWr.toFixed(1), avg_r_net: +rec.avgR.toFixed(2) },
+                rr_target: C.rrTarget,
+                min_score: C.minScore,
+                live_record: { n: live.n, wr_pct: +live.wr.toFixed(1), avg_r: +live.avgR.toFixed(2) },
                 ideas_count: ideas.length,
               },
               top_n: ideas.length,
               ideas,
             };
-          }
 
-          /* ═══════════ MAIN ═══════════ */
-          async function main() {
-            const now = Date.now();
-            const st = await loadState();
-            if (!st.persist) {
-              log('🛑 Persistent state unavailable. Fail closed: no scan, no push.');
-              return 'state_unavailable';
-            }
-            const done = async outcome => { await saveState(st); return outcome; };
-
-            await resolveOpen(st, now);
-            const liveFilled = st.closed.filter(c => c.live && c.result !== 'unfilled');
-            const rec = statsOf(liveFilled);
-            log(`📒 Live: ${rec.n} filled | WR ${rec.wr.toFixed(1)}% gross | net-profitable ${rec.netWr.toFixed(1)}% | ` +
-                `avgR(net) ${rec.avgR.toFixed(2)} | PF ${rec.pf.toFixed(2)} | maxDD ${rec.mddR.toFixed(2)}R | ` +
-                `trailing losses ${trailingLosses(liveFilled)}`);
-            for (const k of Object.keys(STRATS)) {
-              const s = statsOf(liveFilled.filter(c => c.strategy === k));
-              log(`   by strategy ${k}: n${s.n} WR ${s.wr.toFixed(0)}% avgR ${s.avgR.toFixed(2)}`);
-            }
-            const shadow = statsOf(st.closed.filter(c => !c.live && c.result !== 'unfilled'));
-            log(`   shadow: n${shadow.n} net-profitable ${shadow.netWr.toFixed(0)}% avgR ${shadow.avgR.toFixed(2)}`);
-
-            // Manual resume with token (probation: risk stays on trailing-loss schedule)
-            if (st.pause && RESUME_ACK) {
-              if (RESUME_ACK === st.pause.token) {
-                log(`🔓 Resume accepted (${st.pause.reason}). History kept; risk stays reduced until a win.`);
-                st.resume_after = liveFilled.length ? liveFilled[liveFilled.length - 1].id : null;
-                st.pause = null;
-              } else {
-                log('⚠️ Resume token mismatch. Still paused.');
-              }
-            }
-            // Automatic pause
-            if (!st.pause) {
-              const since = afterMarker(liveFilled, st.resume_after);
-              const sinceStats = statsOf(since);
-              const tl = trailingLosses(since);
-              let reason = null;
-              if (tl >= C.lossPauseStreak) reason = `loss_streak_${tl}`;
-              else if (C.expectancyPause && sinceStats.n >= C.expectancyMin && sinceStats.avgR < 0) {
-                reason = `negative_expectancy_n${sinceStats.n}`;
-              }
-              if (reason) {
-                st.pause = { reason, token: crypto.randomBytes(3).toString('hex').toUpperCase(), at: now };
-                log(`🧯 LIVE PAUSED (${reason}). Live pushes stopped; shadow tracking continues.`);
-                log(`🔑 To resume, run workflow_dispatch with resume_ack = ${st.pause.token}`);
-              }
-            }
-
-            const liveOpen = st.open.filter(o => o.live).length;
-            if (liveOpen >= C.maxLiveOpen) {
-              log(`⏸ Live position/order open (${liveOpen}). No new live push.`);
-              return done('busy');
-            }
-
-            const riskMult = RISK_SCHEDULE[Math.min(trailingLosses(liveFilled), RISK_SCHEDULE.length - 1)];
-
-            const uni = await universe();
-            if (!uni) throw new Error('market universe unavailable (Bybit tickers failed)');
-            const btc = await btcContext(now);
-            const binSet = C.binanceCheck ? await binanceSet() : null;
-            const mkt = { btc, breadth: uni.breadth };
-            const hist = histIndex(st.closed);
-            const openSyms = new Set(st.open.map(o => o.symbol_full));
-            const cdMs = C.cooldownMin * 60000;
-            const cands = uni.list.filter(u => !openSyms.has(u.symbol) && now - (st.cooldown[u.symbol] || 0) >= cdMs);
-            log(`🌐 Universe ${uni.list.length} | candidates ${cands.length} | ` +
-                `BTC ctx ${btc ? 'ok' : 'missing (neutral)'} | Binance list ${binSet ? binSet.size : 'unavailable'}`);
-
-            const rejects = {};
-            const bump = k => { rejects[k] = (rejects[k] || 0) + 1; };
-            const scored = [];
-            for (let i = 0; i < cands.length; i += 8) {
-              const batch = await Promise.all(cands.slice(i, i + 8).map(async u => {
-                const sd = await symbolData(u.symbol, u.turnover, binSet ? binSet.has(u.symbol) : null);
-                if (sd.reason) { bump(sd.reason); return []; }
-                try {
-                  return analyze(sd.d, mkt, hist, Date.now(), bump);
-                } catch (e) {
-                  bump('analyze_error');
-                  return [];
-                }
-              }));
-              for (const r of batch) scored.push(...r);
-              await sleep(200);
-            }
-            scored.sort((a, b) => b.score - a.score);
-            log(`📊 Scored ${scored.length} candidates | rejects ${JSON.stringify(rejects)}`);
-            scored.slice(0, 10).forEach((r, i) => log(
-              `  ${i + 1}. ${r.symbol} ${r.side.toUpperCase()} [${r.strategy}] score ${r.score.toFixed(1)} | ` +
-              `tech ${r.tech.toFixed(1)} | hist ${r.histScore.toFixed(0)} | rel ${r.rel.toFixed(0)} | ` +
-              `room ${r.roomR.toFixed(1)}R | risk ${r.riskPct.toFixed(2)}%`));
-
-            if (!scored.length || scored[0].score < C.minScore) {
-              log('🛑 No scored candidate passed the minimum score.');
-              return done('none');
-            }
-
-            if (st.pause) {
-              const shadowOpen = st.open.filter(o => !o.live).length;
-              const top = scored[0];
-              if (shadowOpen < C.shadowMax && !openSyms.has(top.symbol)) addOpen(st, top, false, now, null);
-              log(`🧯 Paused: recorded shadow candidate ${top.symbol} ${top.side.toUpperCase()}.`);
-              return done('paused_shadow');
-            }
-
-            // Live: best candidate that passes operational checks (tick, qty, min size)
-            const instCache = new Map();
-            const liveRejects = {};
-            let pick = null, order = null;
-            for (const r of scored.slice(0, 8)) {
-              if (!instCache.has(r.symbol)) instCache.set(r.symbol, await instrumentOf(r.symbol));
-              const o = buildOrder(r, instCache.get(r.symbol), riskMult);
-              if (o.reject) { liveRejects[o.reject] = (liveRejects[o.reject] || 0) + 1; continue; }
-              pick = r; order = o;
-              break;
-            }
-            if (!pick) {
-              log(`🛑 No executable candidate. Operational rejects ${JSON.stringify(liveRejects)}`);
-              return done('none');
-            }
-
-            const ts = Date.now();
-            const entry = addOpen(st, pick, true, ts, order);
-            if (!(await saveState(st))) {
-              st.open = st.open.filter(o => o.id !== entry.id);
-              log('❌ State write failed before push. Not pushing.');
-              return 'state_write_failed';
-            }
-
-            const idea = buildIdea(pick, order, ts, rec);
-            const payload = buildPayload(ts, [idea], rec, riskMult);
-            const body = JSON.stringify(payload);
-            const headers = { 'Content-Type': 'application/json', Authorization: `Bearer ${PUSH_TOKEN}` };
-            log(`📤 Pushing ${pick.symbol} ${pick.side.toUpperCase()} [${pick.strategy}] score ${pick.score.toFixed(1)} | ` +
-                `entry ${order.entry} sl ${order.stop} tp ${order.tp} qty ${order.qty} risk ${(order.accountRiskPct).toFixed(2)}%`);
-
-            let resp;
-            try {
-              resp = await fetchT(PUSH_URL, { method: 'POST', headers, body }, 12000);
-            } catch (e) {
-              // Outcome unknown: the pending entry stays in state, which blocks a second live push until it resolves.
-              log('⚠️ Push outcome unknown:', e?.message || e);
-              return 'push_unknown';
-            }
+            log(`📤 Pushing ${ideas.length}: ${ideas.map(i => `${i.symbol} ${i.side.toUpperCase()} (${i.confidence})`).join(', ')}`);
+            const resp = await fetchT(PUSH_URL, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${PUSH_TOKEN}` },
+              body: JSON.stringify(payload)
+            }, 12000);
             const txt = await resp.text().catch(() => '');
             log('✅ Push response:', resp.status, txt.slice(0, 300));
-            if (!resp.ok) {
-              st.open = st.open.filter(o => o.id !== entry.id);
-              await saveState(st);
-              return 'push_failed';
+
+            if (!resp.ok) { await saveState(st); return 'push_failed'; }
+
+            if (PUSH_URL_V2) {
+              await fetchT(PUSH_URL_V2, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${PUSH_TOKEN}` },
+                body: JSON.stringify(payload)
+              }, 12000).catch(() => {});
             }
-            if (PUSH_URL_V2) await fetchT(PUSH_URL_V2, { method: 'POST', headers, body }, 12000).catch(() => {});
-            if (!(await saveState(st))) {
-              log('⚠️ State save after push failed: executor may hold a signal that is not recorded.');
+
+            for (const r of selected) {
+              st.open.push({ id: crypto.randomUUID(), symbol_full: r.symbol, side: r.side,
+                             entry: r.entry, stop: r.stop, tp: r.tp, score: +r.score.toFixed(2),
+                             opened_at: ts, expires_at: ts + C.ttlMin * 60000 });
+              st.cooldown[r.symbol] = ts;
             }
+            await saveState(st);
             return 'pushed';
           }
 
           try {
             const outcome = await main();
             log(`🏁 Outcome: ${outcome}`);
+            if (outcome === 'none') {
+              await sleep(C.noSignalDelayMs);   // only re-run when nothing qualified
+              await dispatchNextRun();
+            }
+            // 'pushed' / 'killed' / 'push_failed' / 'busy': no re-dispatch, cron resumes
           } catch (e) {
             log('❌ Execution error:', e?.message || e);
-            process.exitCode = 1;   // shell fallback sends a heartbeat
+            process.exitCode = 1;               // shell fallback sends a heartbeat
           }
           })();
           NODE
