@@ -29,29 +29,70 @@ jobs:
           set -euo pipefail
 
           node << 'EOF'
+          const http = require('http');
           const https = require('https');
 
-          function httpRequest(url, options = {}, body = null) {
+          // -----------------------------------------------------------------
+          // BYBIT STRICT PROXY CONFIGURATION
+          // -----------------------------------------------------------------
+          const BYBIT_PROXY_BASE = 'https://6uavkdheat.apps.bot-hosting.cloud';
+
+          function httpRequest(urlStr, options = {}, body = null) {
             return new Promise((resolve, reject) => {
-              const req = https.request(url, options, (res) => {
+              const parsedUrl = new URL(urlStr);
+              const client = parsedUrl.protocol === 'http:' ? http : https;
+
+              const reqOptions = {
+                hostname: parsedUrl.hostname,
+                port: parsedUrl.port || (parsedUrl.protocol === 'http:' ? 80 : 443),
+                path: parsedUrl.pathname + parsedUrl.search,
+                method: options.method || 'GET',
+                headers: options.headers || {},
+                timeout: options.timeout || 10000
+              };
+
+              const req = client.request(reqOptions, (res) => {
                 let data = '';
                 res.on('data', chunk => data += chunk);
                 res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: data }));
               });
+
               req.on('error', reject);
-              req.on('timeout', () => { req.destroy(); reject(new Error(`Timeout requesting ${url}`)); });
+              req.on('timeout', () => { req.destroy(); reject(new Error(`Timeout requesting ${urlStr}`)); });
               if (body) req.write(typeof body === 'string' ? body : JSON.stringify(body));
               req.end();
             });
           }
 
-          async function fetchJson(url, options = {}) {
-            const res = await httpRequest(url, { ...options, timeout: 10000 });
-            return JSON.parse(res.body);
-          }
-
           function sleep(ms) {
             return new Promise(resolve => setTimeout(resolve, ms));
+          }
+
+          async function fetchBybitJson(endpointPath) {
+            const url = `${BYBIT_PROXY_BASE}${endpointPath}`;
+            const res = await httpRequest(url, {
+              headers: {
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko)',
+                'Accept': 'application/json, text/plain, */*'
+              },
+              timeout: 10000
+            });
+
+            if (res.status !== 200 || !res.body) {
+              throw new Error(`Proxy HTTP ${res.status} on ${endpointPath}: ${res.body ? res.body.slice(0, 150) : 'Empty response'}`);
+            }
+
+            const trimmed = res.body.trim();
+            if (!trimmed.startsWith('{') && !trimmed.startsWith('[')) {
+              throw new Error(`Proxy returned non-JSON response: ${trimmed.slice(0, 150)}`);
+            }
+
+            const json = JSON.parse(trimmed);
+            if (json.retCode !== undefined && json.retCode !== 0) {
+              throw new Error(`Bybit API returned retCode ${json.retCode}: ${json.retMsg}`);
+            }
+
+            return json;
           }
 
           // -----------------------------------------------------------------
@@ -100,7 +141,7 @@ jobs:
           }
 
           // -----------------------------------------------------------------
-          // 2. PARSING & POSITION VERIFICATION LOGIC FOR WORKER 2
+          // 2. PARSING & DUAL-DIRECTION POSITION MATCHER FOR WORKER 2
           // -----------------------------------------------------------------
           function normalizeSymbol(s) {
             return String(s || '')
@@ -124,12 +165,11 @@ jobs:
           function extractSide(pos) {
             if (!pos) return '';
 
-            // 1. Bybit Hedge mode positionIdx (1 = Buy/Long, 2 = Sell/Short)
+            // Bybit hedge mode positionIdx (1 = Long/Buy, 2 = Short/Sell)
             const idx = pos.positionIdx ?? pos.position_idx ?? pos.idx ?? pos.posIdx;
             if (idx === 1 || idx === '1') return 'long';
             if (idx === 2 || idx === '2') return 'short';
 
-            // 2. Check all candidate fields for directional markers / words
             const candidateKeys = [
               'side', 'Side', 'sideLev', 'Side/Lev', 'side/lev', 'side_lev',
               'direction', 'Direction', 'posSide', 'PosSide', 'positionSide',
@@ -142,15 +182,13 @@ jobs:
                 const val = String(pos[k]).trim();
                 const lower = val.toLowerCase();
 
-                // Arrow icons (Worker dashboard table format)
+                // Arrow direction icons
                 if (val.includes('▲') || val.includes('🔺') || val.includes('🟢')) return 'long';
                 if (val.includes('▼') || val.includes('🔻') || val.includes('🔴')) return 'short';
 
-                // Buy / Long keywords
                 if (lower.startsWith('b') || lower.includes('buy') || lower.includes('long') || lower.includes('bid')) {
                   return 'long';
                 }
-                // Sell / Short keywords
                 if (lower.startsWith('s') || lower.includes('sell') || lower.includes('short') || lower.includes('ask')) {
                   return 'short';
                 }
@@ -302,7 +340,7 @@ jobs:
               const target = unmatchedTargets[tIdx];
               const targetSide = target.side || '';
 
-              // 1. Try finding an available position matching BOTH symbol AND side
+              // Match both symbol and side
               let pIdx = availablePositions.findIndex(pos => {
                 const symMatch = isSymbolMatch(target, pos);
                 const posSide = extractSide(pos);
@@ -310,7 +348,7 @@ jobs:
                 return symMatch && sideMatch;
               });
 
-              // 2. Fallback if position side is unknown/unspecified
+              // Fallback if position side is unknown
               if (pIdx === -1 && targetSide) {
                 pIdx = availablePositions.findIndex(pos => {
                   const symMatch = isSymbolMatch(target, pos);
@@ -344,11 +382,10 @@ jobs:
             console.log(`[gha] 🎯 Targets to verify (${targetList.length}): ${targetList.map(t => `${t.symbolFull || t.symbol || t.base} (${t.side || 'any'})`).join(', ')}`);
 
             const startTime = Date.now();
-            let pollCount = 0;
 
             while (Date.now() - startTime < maxWaitMs) {
               const elapsedSec = Math.round((Date.now() - startTime) / 1000);
-              const { openPositions, endpoint } = await fetchWorker2Positions();
+              const { openPositions } = await fetchWorker2Positions();
 
               const matchResult = matchTargetsToPositions(targetList, openPositions);
 
@@ -367,7 +404,6 @@ jobs:
               }
 
               await sleep(10000);
-              pollCount++;
             }
 
             console.log(`[gha] ❌ 2-minute verification timed out! Not all sent positions were opened.`);
@@ -375,15 +411,15 @@ jobs:
           }
 
           // -----------------------------------------------------------------
-          // 3. BYBIT METRICS & RUN GENERATION LOGIC
+          // 3. BYBIT PROXY DATA FETCHING & IDEAS PUSHING
           // -----------------------------------------------------------------
           async function preWarmBybitApi() {
             try {
-              console.log(`[gha] 🔥 Pre-warming Bybit API...`);
-              const res = await httpRequest('https://api.bybit.com/v5/market/instruments-info?category=linear&limit=1', { timeout: 8000 });
-              console.log(`[gha] ✅ Bybit pre-warm status: ${res.status}`);
+              console.log(`[gha] 🔥 Pre-warming Bybit API via Proxy (${BYBIT_PROXY_BASE})...`);
+              const res = await fetchBybitJson('/v5/market/instruments-info?category=linear&limit=1');
+              console.log(`[gha] ✅ Bybit proxy pre-warm status: 200 OK (${res.result?.list?.length || 0} items)`);
             } catch (err) {
-              console.warn(`[gha] ⚠️ Bybit pre-warm failed:`, err.message);
+              console.warn(`[gha] ⚠️ Bybit pre-warm warning:`, err.message);
             }
           }
 
@@ -396,35 +432,35 @@ jobs:
 
             console.log(`[gha] 🚀 FAKE FLUSH: Sending 2 fake ideas immediately...`);
             const fakeIdeas = [
-              { symbol: "FAKEFLUSH1USDT", action: "BUY", score: 99.9, confidence: "0.99", timeframe: "15m", reason: "pipeline_flush_1" },
-              { symbol: "FAKEFLUSH2USDT", action: "SELL", score: 99.9, confidence: "0.99", timeframe: "15m", reason: "pipeline_flush_2" }
+              { symbol: "BTCUSDT", action: "BUY", score: 99.9, confidence: "0.99", timeframe: "15m", reason: "pipeline_flush_1" },
+              { symbol: "ETHUSDT", action: "SELL", score: 99.9, confidence: "0.99", timeframe: "15m", reason: "pipeline_flush_2" }
             ];
 
             try {
               const res = await httpRequest(pushUrl, {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
+                headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
                 timeout: 8000
               }, { ideas: fakeIdeas, count: fakeIdeas.length, timestamp: new Date().toISOString() });
               console.log(`[gha] ✅ FAKE FLUSH push status: ${res.status}`);
             } catch (err) {
-              console.warn(`[gha] ⚠️ FAKE FLUSH failed:`, err.message);
+              console.warn(`[gha] ⚠️ FAKE FLUSH warning:`, err.message);
             }
           }
 
           async function fetchUniverse() {
-            const url = 'https://api.bybit.com/v5/market/instruments-info?category=linear&limit=1000';
-            const data = await fetchJson(url);
-            if (data.retCode !== 0 || !data.result?.list) throw new Error(`Bybit API error: ${data.retMsg}`);
+            const data = await fetchBybitJson('/v5/market/instruments-info?category=linear&limit=1000');
+            if (!data.result?.list) throw new Error(`Invalid Bybit instruments response from proxy`);
 
-            const tickersUrl = 'https://api.bybit.com/v5/market/tickers?category=linear';
-            const tickersData = await fetchJson(tickersUrl);
-            const volumeMap = new Map();
-            if (tickersData.retCode === 0 && tickersData.result?.list) {
-              tickersData.result.list.forEach(t => {
-                volumeMap.set(t.symbol, parseFloat(t.turnover24h || 0));
-              });
-            }
+            let volumeMap = new Map();
+            try {
+              const tickersData = await fetchBybitJson('/v5/market/tickers?category=linear');
+              if (tickersData.result?.list) {
+                tickersData.result.list.forEach(t => {
+                  volumeMap.set(t.symbol, parseFloat(t.turnover24h || 0));
+                });
+              }
+            } catch (_) {}
 
             return data.result.list
               .filter(inst => {
@@ -448,11 +484,11 @@ jobs:
           async function fetchGoldenMetrics(symbol) {
             try {
               const [klineRes, oiRes] = await Promise.all([
-                fetchJson(`https://api.bybit.com/v5/market/kline?category=linear&symbol=${symbol}&interval=15&limit=20`),
-                fetchJson(`https://api.bybit.com/v5/market/open-interest?category=linear&symbol=${symbol}&intervalTime=15min&limit=5`)
+                fetchBybitJson(`/v5/market/kline?category=linear&symbol=${symbol}&interval=15&limit=20`),
+                fetchBybitJson(`/v5/market/open-interest?category=linear&symbol=${symbol}&intervalTime=15min&limit=5`).catch(() => null)
               ]);
 
-              if (klineRes.retCode !== 0 || !klineRes.result?.list || klineRes.result.list.length < 15) return null;
+              if (!klineRes.result?.list || klineRes.result.list.length < 15) return null;
 
               const candles = klineRes.result.list.map(c => ({
                 time: parseInt(c[0]),
@@ -495,7 +531,7 @@ jobs:
               const atr14 = trSum / (candles.length - 1);
 
               let oiChange = 0;
-              if (oiRes.retCode === 0 && oiRes.result?.list && oiRes.result.list.length >= 2) {
+              if (oiRes?.result?.list && oiRes.result.list.length >= 2) {
                 const oiList = oiRes.result.list;
                 const latestOI = parseFloat(oiList[0].openInterest);
                 const prevOI = parseFloat(oiList[1].openInterest);
@@ -510,16 +546,22 @@ jobs:
 
           async function runOnce(runNumber, totalRuns) {
             console.log(`[gha] 🔄 Run ${runNumber}/${totalRuns}`);
-            console.log(`[gha] 📡 Fetching Bybit universe...`);
+            console.log(`[gha] 📡 Fetching Bybit universe via proxy...`);
             const universe = await fetchUniverse();
 
             console.log(`[gha] 📊 Fetching golden metrics for ${universe.length} eligible symbols...`);
-            const metricsPromises = universe.map(async (u) => {
-              const m = await fetchGoldenMetrics(u.symbol);
-              return m ? { ...u, ...m } : null;
-            });
 
-            const results = (await Promise.all(metricsPromises)).filter(Boolean);
+            // Concurrency batching
+            const BATCH_SIZE = 30;
+            const results = [];
+            for (let i = 0; i < universe.length; i += BATCH_SIZE) {
+              const batch = universe.slice(i, i + BATCH_SIZE);
+              const batchResults = await Promise.all(batch.map(async u => {
+                const m = await fetchGoldenMetrics(u.symbol);
+                return m ? { ...u, ...m } : null;
+              }));
+              results.push(...batchResults.filter(Boolean));
+            }
 
             const scored = results.map(r => {
               const emaDist = (r.currentPrice - r.ema9) / r.currentPrice;
@@ -573,7 +615,7 @@ jobs:
               console.log(`[gha] 📤 Pushing ${ideas.length} real ideas to ${pushUrl}...`);
               const res = await httpRequest(pushUrl, {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
+                headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
                 timeout: 10000
               }, { ideas, count: ideas.length, timestamp: new Date().toISOString() });
               console.log(`[gha] Push status: ${res.status}`);
