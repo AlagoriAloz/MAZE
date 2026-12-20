@@ -224,8 +224,8 @@ jobs:
           const BYBIT_SECRET_KEY = process.env.BYBIT_SECRET_KEY || "";
           
           // Bybit endpoints
-          const BYBIT_API = process.env.BYBIT_BASE || "https://lonely-manya-mazetofutures-c11b521d.koyeb.app";
-          const BYBIT_SPOT = process.env.BYBIT_BASE || "https://lonely-manya-mazetofutures-c11b521d.koyeb.app";
+          const BYBIT_API = process.env.BYBIT_BASE || "https://6uavkdheat.apps.bot-hosting.cloud";
+          const BYBIT_SPOT = process.env.BYBIT_BASE || "https://6uavkdheat.apps.bot-hosting.cloud";
           
           const BINANCE_TESTNET_BASE = process.env.BINANCE_TESTNET_BASE || "https://lonely-manya-mazetofutures-c11b521d.koyeb.app";
           log(`🔗 Bybit proxy   : ${BYBIT_API}`);
