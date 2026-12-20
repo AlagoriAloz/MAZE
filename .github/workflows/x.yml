@@ -54,9 +54,8 @@ jobs:
       MODEL_VERSION: ${{ vars.MODEL_VERSION }}
       SCHEMA_VERSION: ${{ vars.SCHEMA_VERSION }}
       GIT_SHA: ${{ github.sha }}
-      # ── Oscillation filter knobs (override via Repo Variables) ──
-      OSCILLATION_MIN_PCT: ${{ vars.OSCILLATION_MIN_PCT }}   # default 3.0
-      OSCILLATION_SPREAD_MAX_BPS: ${{ vars.OSCILLATION_SPREAD_MAX_BPS }} # default 20
+      OSCILLATION_MIN_PCT: ${{ vars.OSCILLATION_MIN_PCT }}
+      OSCILLATION_SPREAD_MAX_BPS: ${{ vars.OSCILLATION_SPREAD_MAX_BPS }}
     steps:
       - name: Setup Node 20
         uses: actions/setup-node@v4
@@ -192,16 +191,21 @@ jobs:
 
           // ═══════════════════════════════════════════════════════════════
           //  OSCILLATION REASON BUILDER
-          //  Shows the two flipping candles as the primary factor
           // ═══════════════════════════════════════════════════════════════
           const reasonBuilder=(ctx)=>{
             const out=[];
-            // Primary: oscillation pattern (highest weight)
             if (ctx.oscillation_detected) {
               out.push({
                 factor: "Oscillation_5m",
                 value: `prev=${ctx.prev_signed_pct>=0?"+":""}${(ctx.prev_signed_pct||0).toFixed(2)}%→last=${ctx.last_signed_pct>=0?"+":""}${(ctx.last_signed_pct||0).toFixed(2)}%`,
                 contribution: +Math.min(60, ctx.oscillation_strength * 15).toFixed(1)
+              });
+            } else {
+              // Nearest-match label when below threshold
+              out.push({
+                factor: "Proximity_5m",
+                value: `prev=${ctx.prev_signed_pct>=0?"+":""}${(ctx.prev_signed_pct||0).toFixed(2)}%→last=${ctx.last_signed_pct>=0?"+":""}${(ctx.last_signed_pct||0).toFixed(2)}%`,
+                contribution: +Math.min(40, Math.min(Math.abs(ctx.prev_signed_pct||0), Math.abs(ctx.last_signed_pct||0)) * 8).toFixed(1)
               });
             }
             if((ctx.spread_bps||999)<=15) out.push({ factor:"Spread", value:(ctx.spread_bps||0)+"bps", contribution:+Math.min(20, Math.max(0, 15-ctx.spread_bps)*2).toFixed(1) });
@@ -269,7 +273,7 @@ jobs:
           const COOLDOWN_MS=3*60*60*1000, FLIP_GUARD_MS=30*60*1000;
           const DD_24H_LIMIT_BPS=-150, DD_PEAK_LIMIT_BPS=-300;
           const WILSON_Z=1.34, TARGET_PORT_RISK_BPS=52;
-          const TTL_MIN=240, TTL_MAX=600; // 4-10 min TTL suits a 5-min oscillation trade
+          const TTL_MIN=240, TTL_MAX=600;
 
           const S_H=process.env.ACTIVE_UTC_START?Number(process.env.ACTIVE_UTC_START):null;
           const E_H=process.env.ACTIVE_UTC_END?Number(process.env.ACTIVE_UTC_END):null;
@@ -290,13 +294,10 @@ jobs:
 
           // ═══════════════════════════════════════════════════════════════
           //  OSCILLATION FILTER CONSTANTS
-          //  Candle N-1 moves >= OSCILLATION_MIN_PCT in one direction,
-          //  Candle N  moves >= OSCILLATION_MIN_PCT in the OPPOSITE direction.
-          //  We then trade the continuation of candle N (mean-reversion of N-1).
           // ═══════════════════════════════════════════════════════════════
-          const OSCILLATION_MIN_PCT      = Number(process.env.OSCILLATION_MIN_PCT      || "3.0");   // minimum absolute % per candle
-          const OSCILLATION_SPREAD_MAX_BPS = Number(process.env.OSCILLATION_SPREAD_MAX_BPS || "20"); // ignore wide-spread coins
-          const OSCILLATION_BONUS_SCALE  = 15;  // score bonus per extra % above minimum (capped at 60)
+          const OSCILLATION_MIN_PCT        = Number(process.env.OSCILLATION_MIN_PCT        || "3.0");
+          const OSCILLATION_SPREAD_MAX_BPS = Number(process.env.OSCILLATION_SPREAD_MAX_BPS || "20");
+          const OSCILLATION_BONUS_SCALE    = 15;
 
           const CONFIG_HASH=(()=>{ try{
             const knobs={
@@ -478,28 +479,14 @@ jobs:
           }
 
           // ═══════════════════════════════════════════════════════════════
-          //  OSCILLATION KLINE FETCHER
-          //  Fetches 4 × 5-min candles so we can inspect the last TWO
-          //  completed candles (candle N-1 and candle N) for a ±3% flip.
-          //
-          //  Bybit returns candles newest-first → reverse to oldest-first.
-          //  Layout after reverse:
-          //    [0] oldest  [1] prev-prev  [2] prev (N-1)  [3] last (N)
-          //
-          //  Signed change per candle = (close - open) / open * 100
-          //  oscillation_detected = both |change| >= OSCILLATION_MIN_PCT
-          //                         AND the signs are opposite.
-          //
-          //  expected_next_direction:
-          //    If last candle was +3% (up) → reversal expected → SHORT
-          //    If last candle was -3% (down) → reversal expected → LONG
+          //  BYBIT 5-MIN KLINE — always returns prev/last signed pct
+          //  and expected_next_direction regardless of threshold
           // ═══════════════════════════════════════════════════════════════
           async function fetchBybit5mKline(symbol) {
             const cacheKey = `bybit_5m_${symbol}`;
             const cached = getCached(cache.bybit, cacheKey, TTL.bybit);
             if (cached) return cached;
             try {
-              // Fetch 4 candles: we need at least the last 2 fully-closed ones
               const url = `${BYBIT_BASE}/v5/market/kline?category=linear&symbol=${symbol}&interval=5&limit=4`;
               const response = await fetchWithTimeout(url, {}, 10000);
               if (!response.ok) return null;
@@ -508,7 +495,6 @@ jobs:
 
               // Bybit returns newest first → reverse to oldest-first
               const candles = data.result.list.reverse();
-              // candles[3] = most recent (may still be forming)
               // candles[2] = last fully-closed  (N)
               // candles[1] = previous fully-closed (N-1)
               const prevOpen  = +candles[1][1];
@@ -521,53 +507,42 @@ jobs:
               const lastLow   = +candles[2][3];
               const lastVol   = +candles[2][6];
 
-              // ── Signed candle-change percentages ──────────────────────
-              //   positive = candle was bullish, negative = bearish
+              // Signed candle-change percentages (always computed)
               const prevSignedPct = prevOpen > 0 ? ((prevClose - prevOpen) / prevOpen) * 100 : 0;
               const lastSignedPct = lastOpen > 0 ? ((lastClose - lastOpen) / lastOpen) * 100 : 0;
 
-              // ── Oscillation detection ─────────────────────────────────
-              //   Both candles must exceed the threshold AND flip direction.
               const prevAbs = Math.abs(prevSignedPct);
               const lastAbs = Math.abs(lastSignedPct);
+
+              // Perfect oscillation: both above threshold AND opposite direction
               const oscillationDetected =
                 prevAbs  >= OSCILLATION_MIN_PCT &&
                 lastAbs  >= OSCILLATION_MIN_PCT &&
                 Math.sign(prevSignedPct) !== Math.sign(lastSignedPct);
 
-              // Extra % above minimum (used for scoring)
+              // Extra % above minimum (for perfect matches only)
               const oscillationStrength = oscillationDetected
                 ? Math.min(prevAbs, lastAbs) - OSCILLATION_MIN_PCT
                 : 0;
 
-              // The coin just bounced; we trade the CONTINUATION of that bounce.
-              //   last candle went DOWN (-%)  → expect recovery  → LONG
-              //   last candle went UP   (+%)  → expect reversal  → SHORT
+              // Direction is always set — drives side selection for all candidates
               const expectedNextDirection = lastSignedPct < 0 ? "long" : "short";
-
-              // Keep legacy fields for compatibility
-              const prevCandleChangePct = prevAbs;
-              const lastCandleChangePct = lastAbs;
-              const momentum5m = lastAbs - prevAbs; // signed acceleration (kept for compat)
-              const vol5mPct   = lastAbs;
 
               const result = {
                 symbol,
-                // Core oscillation fields
                 prev_signed_pct: +prevSignedPct.toFixed(4),
                 last_signed_pct: +lastSignedPct.toFixed(4),
                 oscillation_detected: oscillationDetected,
                 oscillation_strength: +oscillationStrength.toFixed(4),
                 expected_next_direction: expectedNextDirection,
-                // Legacy / compat
                 prevOpen, prevClose,
                 lastOpen, lastClose, lastHigh, lastLow,
                 volume5mUSD: lastVol,
                 prevVolume5mUSD: prevVol,
-                prevCandleChangePct,
-                lastCandleChangePct,
-                momentum5m,
-                vol5mPct,
+                prevCandleChangePct: prevAbs,
+                lastCandleChangePct: lastAbs,
+                momentum5m: lastAbs - prevAbs,
+                vol5mPct: lastAbs,
                 ts: Date.now()
               };
               setCached(cache.bybit, cacheKey, result);
@@ -691,7 +666,7 @@ jobs:
           }
 
           // ═══════════════════════════════════════════════════════════════
-          //  GOLDEN METRICS: now includes oscillation fields
+          //  GOLDEN METRICS — always populated for every symbol
           // ═══════════════════════════════════════════════════════════════
           async function fetchGoldenMetricsWithSpread(symbol) {
             try {
@@ -713,13 +688,11 @@ jobs:
 
               return {
                 symbol,
-                // ── oscillation (primary signal) ──
                 oscillation_detected:    kline.oscillation_detected,
                 oscillation_strength:    kline.oscillation_strength,
                 expected_next_direction: kline.expected_next_direction,
                 prev_signed_pct:         kline.prev_signed_pct,
                 last_signed_pct:         kline.last_signed_pct,
-                // ── legacy / secondary ──
                 vol_5m_pct:              kline.vol5mPct || 0,
                 prev_candle_change_pct:  kline.prevCandleChangePct || 0,
                 last_candle_change_pct:  kline.lastCandleChangePct || 0,
@@ -745,38 +718,49 @@ jobs:
           }
 
           // ═══════════════════════════════════════════════════════════════
-          //  CONFIDENCE SCORE
-          //  The oscillation pattern is the gating factor:
-          //    • No pattern detected → score 0 (will be filtered out)
-          //    • Pattern detected    → 40 base + up to 60 bonus for extra %
-          //  Secondary signals add small bonuses on top.
+          //  CONFIDENCE SCORE — SOFT / PROXIMITY-BASED
+          //  No hard gate on oscillation_detected.
+          //  Every coin gets a score proportional to how close it is
+          //  to the ±OSCILLATION_MIN_PCT threshold.
+          //  Perfect patterns score highest; nearest-match coins fill
+          //  the remaining TOP_N slots automatically.
           // ═══════════════════════════════════════════════════════════════
           function calculateHedgeConfidence(metrics) {
             if (!metrics) return 0;
-
-            // Hard gate: must have the oscillation pattern
-            if (!metrics.oscillation_detected) return 0;
-
-            // Spread gate: too wide = unreliable fill
+            // Spread hard gate — too wide means unreliable fill
             if (metrics.spread_bps > OSCILLATION_SPREAD_MAX_BPS) return 0;
 
-            // ── Primary score from oscillation strength ───────────────
-            // oscillation_strength = min(|prevPct|, |lastPct|) - OSCILLATION_MIN_PCT
-            // e.g. if both candles moved 5% → strength = 2 → bonus = 30
-            const oscillationScore = Math.min(60, metrics.oscillation_strength * OSCILLATION_BONUS_SCALE);
+            const prevAbs  = Math.abs(metrics.prev_signed_pct || 0);
+            const lastAbs  = Math.abs(metrics.last_signed_pct || 0);
+            const minMove  = Math.min(prevAbs, lastAbs);
+            const hasFlip  = metrics.prev_signed_pct !== 0
+                          && metrics.last_signed_pct  !== 0
+                          && Math.sign(metrics.prev_signed_pct) !== Math.sign(metrics.last_signed_pct);
 
-            // ── Secondary bonuses (max ~40 total) ────────────────────
-            // Tight spread bonus (max 15)
-            const spreadBonus = Math.max(0, Math.min(15, (OSCILLATION_SPREAD_MAX_BPS - metrics.spread_bps) * 1.0));
-            // Funding bonus (max 10)
-            const fundingBonus = Math.min(10, (metrics.funding_rate || 0) * 10000 * 0.5);
-            // OI delta bonus (max 8)
-            const oiBonus = Math.min(8, (metrics.oi_delta_pct || 0) * 0.4);
-            // Volume bonus (max 7)
-            const volBonus = Math.min(7, (metrics.volume_5m_usd || 0) / 2_000_000);
+            // Primary score: 0→50 as minMove scales toward OSCILLATION_MIN_PCT
+            // Coins below threshold still get partial credit
+            const proximityScore = Math.min(50,
+              (minMove / Math.max(0.01, OSCILLATION_MIN_PCT)) * 50
+            );
 
-            const totalScore = 40 + oscillationScore + spreadBonus + fundingBonus + oiBonus + volBonus;
-            return clamp(Math.round(totalScore), 0, 100);
+            // Direction flip bonus (both candles must move in opposite directions)
+            const flipBonus    = hasFlip ? 20 : 0;
+
+            // Perfect pattern bonus (both candles exceed threshold AND flip)
+            const perfectBonus = metrics.oscillation_detected ? 15 : 0;
+
+            // Tight spread bonus (max 10)
+            const spreadBonus  = Math.max(0, Math.min(10,
+              (OSCILLATION_SPREAD_MAX_BPS - metrics.spread_bps) * 0.5
+            ));
+
+            // Secondary signals
+            const fundingBonus = Math.min(3, (metrics.funding_rate  || 0) * 10000 * 0.15);
+            const oiBonus      = Math.min(2, (metrics.oi_delta_pct  || 0) * 0.10);
+
+            return clamp(Math.round(
+              proximityScore + flipBonus + perfectBonus + spreadBonus + fundingBonus + oiBonus
+            ), 0, 100);
           }
 
           // ---------- Secondary store stub ----------
@@ -790,7 +774,7 @@ jobs:
           }
 
           // ═══════════════════════════════════════════════════════════════
-          //  STATE / GIST / CALIBRATION  (100% unchanged)
+          //  STATE / GIST / CALIBRATION
           // ═══════════════════════════════════════════════════════════════
           async function loadState(){
             const token=process.env.GIST_TOKEN, id=process.env.GIST_ID;
@@ -1176,7 +1160,7 @@ jobs:
             const throttle=(pnl24_bps<=DD_24H_LIMIT_BPS)||(peak_dd_bps<=DD_PEAK_LIMIT_BPS);
 
             // ── Fetch golden metrics for all eligible symbols ─────────
-            log(`📊 Fetching oscillation metrics (threshold: ±${OSCILLATION_MIN_PCT}% per 5-min candle)...`);
+            log(`📊 Fetching oscillation metrics (target: ±${OSCILLATION_MIN_PCT}% per 5-min candle)...`);
             const BATCH_SIZE = 15;
             const BATCH_DELAY = 300;
             const allMetrics = [];
@@ -1204,30 +1188,35 @@ jobs:
             log(`📈 Fetched metrics for ${allMetrics.length}/${eligibleSymbols.length} symbols`);
 
             // ═══════════════════════════════════════════════════════════
-            //  OSCILLATION HARD FILTER
-            //  Only coins that actually show the ±3% flip pattern pass.
-            //  Sorted by oscillation_strength (extra % above minimum).
+            //  RANKING — soft proximity score, NO hard oscillation gate
+            //  Perfect patterns (both candles ≥ ±3% and flip) rank first.
+            //  All other coins rank by proximity — always fill TOP_N.
             // ═══════════════════════════════════════════════════════════
-            const oscillatingCoins = allMetrics
-              .filter(m => m.oscillation_detected && m.hedge_confidence > 0)
-              .sort((a, b) => b.oscillation_strength - a.oscillation_strength);
+            const rankedCoins = allMetrics
+              .filter(m => m.hedge_confidence > 0 && m.mark_price > 0)
+              .sort((a, b) =>
+                b.hedge_confidence - a.hedge_confidence ||
+                Math.min(Math.abs(b.prev_signed_pct), Math.abs(b.last_signed_pct)) -
+                Math.min(Math.abs(a.prev_signed_pct), Math.abs(a.last_signed_pct))
+              );
 
-            log(`🎯 Coins with ±${OSCILLATION_MIN_PCT}% oscillation pattern: ${oscillatingCoins.length}/${allMetrics.length}`);
+            const perfectCount = rankedCoins.filter(m => m.oscillation_detected).length;
+            log(`🎯 Perfect ±${OSCILLATION_MIN_PCT}% oscillation: ${perfectCount}/${allMetrics.length} | Ranked pool: ${rankedCoins.length}`);
 
-            // Log the best candidates
-            const topCandidates = oscillatingCoins.slice(0, 10);
-            log("🏆 Top oscillating coins:");
+            const topCandidates = rankedCoins.slice(0, 10);
+            log("🏆 Top candidates (by proximity score):");
             for (let i = 0; i < topCandidates.length; i++) {
               const m = topCandidates[i];
-              log(`   ${i+1}. ${m.symbol} conf=${m.hedge_confidence} | prev=${m.prev_signed_pct>=0?"+":""}${m.prev_signed_pct.toFixed(2)}% → last=${m.last_signed_pct>=0?"+":""}${m.last_signed_pct.toFixed(2)}% | strength=+${m.oscillation_strength.toFixed(2)}% | spread=${m.spread_bps}bps | side→${m.expected_next_direction}`);
+              const tag = m.oscillation_detected ? "✅PERFECT" : "🔸NEAREST";
+              log(`   ${i+1}. ${m.symbol} [${tag}] conf=${m.hedge_confidence} | prev=${m.prev_signed_pct>=0?"+":""}${m.prev_signed_pct.toFixed(2)}% → last=${m.last_signed_pct>=0?"+":""}${m.last_signed_pct.toFixed(2)}% | spread=${m.spread_bps}bps | side→${m.expected_next_direction}`);
             }
 
-            if (oscillatingCoins.length === 0) {
-              log("⚠️  No coins meet the oscillation criteria this cycle. Pushing 0 ideas.");
-              reason = "no_oscillation_pattern";
+            if (perfectCount === 0) {
+              log(`⚠️  No perfect oscillation this cycle — selecting ${Math.min(TOP_N, rankedCoins.length)} nearest-match coins.`);
+              selectionTier = "proximity";
             }
 
-            // ── Build selected ideas from oscillating coins ───────────
+            // ── Build selected ideas from ranked coins ────────────────
             const TARGET_TOP_N = Math.max(1, TOP_N || 3);
             let selected = [];
 
@@ -1235,23 +1224,28 @@ jobs:
               if (selected.length >= TARGET_TOP_N) break;
               if (selected.some(s => s.base === cand.base)) continue; // diversity
 
-              // ── Side comes directly from the oscillation pattern ────
-              //   last candle DOWN → LONG (bounce expected)
-              //   last candle UP   → SHORT (reversal expected)
+              // Side from oscillation pattern — always populated
               const side = cand.expected_next_direction;
 
-              // ── Size TP/SL around the observed oscillation magnitude
-              //   TP = 50% of the last candle's move (conservative)
-              //   SL = 30% of the last candle's move
-              const lastMoveBps = Math.round(Math.abs(cand.last_signed_pct) * 100);
+              // TP/SL around the observed last-candle move
+              // For perfect matches use last move; for proximity use threshold as proxy
+              const refMovePct = Math.max(
+                Math.abs(cand.last_signed_pct),
+                OSCILLATION_MIN_PCT * 0.5   // floor so tiny candles still get sensible TP/SL
+              );
+              const lastMoveBps = Math.round(refMovePct * 100);
               const tp_bps = Math.max(30, Math.round(lastMoveBps * 0.50));
               const sl_bps = Math.max(15, Math.round(lastMoveBps * 0.30));
 
               const cost_bps = COST_BPS + Math.round(cand.spread_bps / 2);
 
-              // Win-rate estimate: oscillation trades statistically revert ~55-65%
-              //  Strength bonus: each extra % above threshold adds 1% win-rate
-              const p_win = clamp(0.55 + 0.01 * cand.oscillation_strength, 0.50, 0.70);
+              // Win-rate estimate — perfect oscillation gets full 55-70% band
+              // Proximity matches get a conservative 52-60% band
+              const winBase = cand.oscillation_detected ? 0.55 : 0.52;
+              const winBonus = cand.oscillation_detected
+                ? 0.01 * cand.oscillation_strength
+                : 0.005 * Math.min(Math.abs(cand.prev_signed_pct), Math.abs(cand.last_signed_pct));
+              const p_win = clamp(winBase + winBonus, 0.50, 0.70);
               const ev_bps = Math.round(p_win * tp_bps - (1 - p_win) * sl_bps - cost_bps);
 
               if (ev_bps < 0) {
@@ -1264,32 +1258,24 @@ jobs:
                 base: cand.base,
                 quote: cand.quote,
                 side,
-
                 mark_price: cand.mark_price,
                 spread_bps: cand.spread_bps,
-
                 tp_bps,
                 sl_bps,
                 cost_bps,
                 rrr: +(tp_bps / sl_bps).toFixed(2),
-
                 p_win: +p_win.toFixed(3),
                 p_lcb: +p_win.toFixed(3),
                 p_raw: +p_win.toFixed(3),
                 ev_bps,
                 exp_lcb_bps: ev_bps,
-
-                // Oscillation metadata
                 oscillation_detected:    cand.oscillation_detected,
                 oscillation_strength:    cand.oscillation_strength,
                 prev_signed_pct:         cand.prev_signed_pct,
                 last_signed_pct:         cand.last_signed_pct,
                 expected_next_direction: cand.expected_next_direction,
-
-                regime: "oscillation",
-                style: "oscillation",
-
-                // Other metrics
+                regime: cand.oscillation_detected ? "oscillation" : "proximity",
+                style:  cand.oscillation_detected ? "oscillation" : "proximity",
                 vol_5m_pct:         cand.vol_5m_pct,
                 momentum_5m:        cand.momentum_5m,
                 funding_rate:       cand.funding_rate,
@@ -1299,13 +1285,9 @@ jobs:
                 basis_bps:          cand.basis_bps,
                 current_oi_usd:     cand.current_oi_usd,
                 spot_price:         cand.spot_price,
-
                 confidence: cand.hedge_confidence,
                 hedge_confidence: cand.hedge_confidence,
-
-                // Short TTL: we expect the reversal within 5 min
                 hold_sec: 300,
-
                 reasons: reasonBuilder({
                   oscillation_detected: cand.oscillation_detected,
                   oscillation_strength: cand.oscillation_strength,
@@ -1321,9 +1303,10 @@ jobs:
               });
             }
 
-            log(`✅ Selected ${selected.length} oscillation ideas`);
+            log(`✅ Selected ${selected.length} ideas (${selected.filter(s=>s.oscillation_detected).length} perfect, ${selected.filter(s=>!s.oscillation_detected).length} proximity)`);
             for (const s of selected) {
-              log(`   📌 ${s.symbol} ${s.side.toUpperCase()} | prev=${s.prev_signed_pct>=0?"+":""}${s.prev_signed_pct.toFixed(2)}% → last=${s.last_signed_pct>=0?"+":""}${s.last_signed_pct.toFixed(2)}% | strength=${s.oscillation_strength.toFixed(2)}% extra | TP=${s.tp_bps}bps SL=${s.sl_bps}bps EV=${s.ev_bps}bps`);
+              const tag = s.oscillation_detected ? "✅" : "🔸";
+              log(`   📌 ${tag} ${s.symbol} ${s.side.toUpperCase()} | prev=${s.prev_signed_pct>=0?"+":""}${s.prev_signed_pct.toFixed(2)}% → last=${s.last_signed_pct>=0?"+":""}${s.last_signed_pct.toFixed(2)}% | TP=${s.tp_bps}bps SL=${s.sl_bps}bps EV=${s.ev_bps}bps conf=${s.confidence}`);
             }
 
             // ── Build flipped hedge counterparts ─────────────────────
@@ -1355,7 +1338,7 @@ jobs:
                 }
               }
               const idea_id = uuidv4();
-              const client_order_id = mkClientOrderId("osc"); // OSCillation
+              const client_order_id = mkClientOrderId("osc");
               const ttl = clamp(Math.round((x.hold_sec || 300) + i * 5), TTL_MIN, TTL_MAX);
               const size_bps = (Number(process.env.FORCE_SIZE_BPS||"0")>0)
                 ? Math.round(Number(process.env.FORCE_SIZE_BPS))
@@ -1371,21 +1354,20 @@ jobs:
                 tp_bps: x.tp_bps, sl_bps: x.sl_bps, rrr: x.rrr,
                 exp_lcb_bps: x.exp_lcb_bps, ev_bps: x.ev_bps, cost_bps: x.cost_bps,
                 p_win: x.p_lcb, p_lcb: x.p_lcb, p_raw: x.p_raw,
-                calib_key: `side:${x.side}|regime:oscillation`,
-                regime: "oscillation", ttl_sec: ttl, size_bps,
+                calib_key: `side:${x.side}|regime:${x.regime}`,
+                regime: x.regime, ttl_sec: ttl, size_bps,
                 predicted: {
                   ts_ms: Date.now(),
                   p_cal: x.p_lcb,
                   ev_bps: x.exp_lcb_bps,
                   confidence_score: x.confidence,
                   flipped: x.flipped || false,
-                  // Oscillation-specific
                   oscillation_detected:    x.oscillation_detected,
                   oscillation_strength:    x.oscillation_strength,
                   prev_signed_pct:         x.prev_signed_pct,
                   last_signed_pct:         x.last_signed_pct,
                   expected_next_direction: x.expected_next_direction,
-                  // Legacy
+                  selection_tier:          x.oscillation_detected ? "oscillation" : "proximity",
                   vol_5m_pct:     x.vol_5m_pct,
                   momentum_5m:    x.momentum_5m,
                   funding_rate:   x.funding_rate,
@@ -1404,6 +1386,7 @@ jobs:
                   prev_signed_pct:         x.prev_signed_pct,
                   last_signed_pct:         x.last_signed_pct,
                   expected_next_direction: x.expected_next_direction,
+                  selection_tier:          x.oscillation_detected ? "oscillation" : "proximity",
                   spread_bps:              x.spread_bps,
                   funding_rate_raw:        x.funding_rate_raw,
                   oi_delta_pct:            x.oi_delta_pct,
@@ -1462,7 +1445,8 @@ jobs:
                   base:p.symbol, quote:p.quote, side:p.side,
                   entry_limit:p.entry_limit, tp_abs:p.tp_abs, sl_abs:p.sl_abs,
                   hold_sec:p.ttl_sec, tp_bps:p.tp_bps, sl_bps:p.sl_bps, cost_bps:p.cost_bps,
-                  tier:"oscillation", p_lcb:p.p_lcb, p_raw:p.p_raw, calib_key:p.calib_key,
+                  tier: p.predicted?.selection_tier || "proximity",
+                  p_lcb:p.p_lcb, p_raw:p.p_raw, calib_key:p.calib_key,
                   predicted:p.predicted, regime:p.regime,
                   decision_context:{ source:"bybit_linear_oscillation", golden_metrics:p.hedge_metrics },
                   notional_usd:NOTIONAL, size_bps:p.size_bps,
@@ -1481,13 +1465,14 @@ jobs:
             log("DEBUG: saveState call complete.");
 
             for(const p of picks){
-              log(`idea ${p.symbol_full} ${p.side} conf=${p.confidence} osc=[prev=${(p.predicted?.prev_signed_pct>=0?"+":"")+p.predicted?.prev_signed_pct?.toFixed(2)||"?"}%→last=${(p.predicted?.last_signed_pct>=0?"+":"")+p.predicted?.last_signed_pct?.toFixed(2)||"?"}%] spread=${p.predicted?.spread_bps||0}bps reasons=${(p.reasons_text||[]).join("; ")}`);
+              log(`idea ${p.symbol_full} ${p.side} conf=${p.confidence} tier=${p.predicted?.selection_tier||"?"} osc=[prev=${(p.predicted?.prev_signed_pct>=0?"+":"")+p.predicted?.prev_signed_pct?.toFixed(2)||"?"}%→last=${(p.predicted?.last_signed_pct>=0?"+":"")+p.predicted?.last_signed_pct?.toFixed(2)||"?"}%] spread=${p.predicted?.spread_bps||0}bps reasons=${(p.reasons_text||[]).join("; ")}`);
             }
 
             const ideaLogs = picks.map(p => ({
               symbol: p.symbol_full, side: p.side, flipped: p.predicted?.flipped||false,
               confidence: p.confidence, hedge_confidence: p.predicted?.hedge_confidence||0,
               oscillation_detected: p.predicted?.oscillation_detected||false,
+              selection_tier: p.predicted?.selection_tier||"proximity",
               oscillation_strength: +(p.predicted?.oscillation_strength||0).toFixed(2),
               prev_signed_pct: +(p.predicted?.prev_signed_pct||0).toFixed(2),
               last_signed_pct: +(p.predicted?.last_signed_pct||0).toFixed(2),
@@ -1500,15 +1485,20 @@ jobs:
               origin: "github_actions", reason, exchange: "bybit_linear", execution_exchange: "bybit_linear",
               strategy: STRATEGY_NAME, model_version: MODEL_VERSION, schema_version: SCHEMA_VERSION,
               git_sha: GIT_SHA, config_hash: CONFIG_HASH,
-              counts: { bybit_universe: bybitSymbols.length, metrics_fetched: allMetrics.length, oscillating: oscillatingCoins.length, selected: picks.length },
+              counts: {
+                bybit_universe: bybitSymbols.length, metrics_fetched: allMetrics.length,
+                perfect_oscillation: perfectCount, proximity_ranked: rankedCoins.length,
+                selected: picks.length
+              },
               dd_gate: { pnl24_bps, peak_dd_bps, throttle },
               tod: { active: S_H!=null&&E_H!=null, start: S_H, end: E_H },
               heartbeat: { mismatches:0, zombies:0 },
               tier: selectionTier, idea_logs: ideaLogs, calibration_health: calibHealth,
               oscillation_config: {
-                oscillation_min_pct: OSCILLATION_MIN_PCT,
+                oscillation_min_pct:        OSCILLATION_MIN_PCT,
                 oscillation_spread_max_bps: OSCILLATION_SPREAD_MAX_BPS,
-                description: `Selects coins where 5-min candle N-1 moves ≥ ±${OSCILLATION_MIN_PCT}% and candle N reverses ≥ ±${OSCILLATION_MIN_PCT}% in the opposite direction, then trades the continuation of candle N.`
+                selection_mode:             "soft_proximity",
+                description: `Ranks all coins by proximity to ±${OSCILLATION_MIN_PCT}% 5-min oscillation threshold. Perfect matches rank highest; nearest-match coins fill remaining TOP_N slots so ideas are always pushed.`
               },
               extras: { v2_ideas: picksV2, features_requested: ["maker_join","post_only","futures","oscillation_trading","bybit_execution"] }
             };
@@ -1518,7 +1508,7 @@ jobs:
               meta, top_n: picks.length||0, ideas: picks||[]
             };
 
-            log(`pushing ${picks.length} oscillation ideas to ${PUSH_URL}`);
+            log(`pushing ${picks.length} ideas (${selectionTier}) to ${PUSH_URL}`);
             try {
               const r = await fetchWithTimeout(PUSH_URL, { method:"POST", headers:{"Content-Type":"application/json","Authorization":"Bearer "+PUSH_TOKEN}, body: JSON.stringify(payload) }, 15000);
               let txt=""; try{ txt=await r.text(); }catch{}
@@ -1527,9 +1517,9 @@ jobs:
 
             if(PUSH_URL_V2){
               const payloadV2 = { ts:new Date().toISOString(), mode:"normal", source:"external_pusher",
-                meta:{ origin:"github_actions_v2_bybit_oscillation", strategy:"bybit-oscillation-hedge", data_source:"bybit_linear", oscillation_filter:true, execution:"bybit_linear" },
+                meta:{ origin:"github_actions_v2_bybit_oscillation", strategy:"bybit-oscillation-hedge", data_source:"bybit_linear", selection_mode:"soft_proximity", execution:"bybit_linear" },
                 top_n: picksV2.length, ideas: picksV2 };
-              log(`pushing ${picksV2.length} v2 oscillation ideas to ${PUSH_URL_V2}`);
+              log(`pushing ${picksV2.length} v2 ideas to ${PUSH_URL_V2}`);
               try {
                 const r2 = await fetchWithTimeout(PUSH_URL_V2, { method:"POST", headers:{"Content-Type":"application/json","Authorization":"Bearer "+PUSH_TOKEN}, body: JSON.stringify(payloadV2) }, 15000);
                 let txt2=""; try{ txt2=await r2.text(); }catch{}
