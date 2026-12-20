@@ -1,4 +1,3 @@
-0
 name: Ideas Pusher (BYBIT Ultimate 7.7.7)
 on:
   repository_dispatch:
@@ -15,7 +14,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 12
     env:
-      # Required secrets
+      # Worker & Dispatch Config
+      WORKER_URL: ${{ secrets.WORKER_URL }}
+      WORKER_URL_2: ${{ secrets.WORKER_URL_2 }}
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       GITHUB_REPOSITORY: ${{ github.repository }}
       WORKER_PUSH_URL: ${{ secrets.WORKER_PUSH_URL }}
@@ -73,7 +74,6 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # Hard fail only on true misconfig (so setup problems aren't hidden)
           if [[ -z "${WORKER_PUSH_URL:-}" || -z "${PUSH_TOKEN:-}" ]]; then
             echo "[gha] Missing WORKER_PUSH_URL or PUSH_TOKEN"
             exit 1
@@ -85,6 +85,7 @@ jobs:
           const crypto = require('crypto');
           const MODEL_VERSION=(process.env.MODEL_VERSION||"7.0.0");
           const UA = `gh-actions-ideas-hedge/${MODEL_VERSION} (+https://github.com/)`;
+          
           // ---------------- Utils ----------------
           const clamp=(x,a,b)=>Math.max(a,Math.min(b,x));
           const tanh=(x)=>Math.tanh(x);
@@ -94,21 +95,15 @@ jobs:
           const ema=(arr,p)=>{ if(!arr||arr.length<p) return null; const k=2/(p+1); let e=arr.slice(0,p).reduce((a,b)=>a+b,0)/p; for(let i=p;i<arr.length;i++) e=arr[i]*k+e*(1-k); return e; };
           const rsi=(cl,p=14)=>{ if(!cl||cl.length<=p) return null; let g=0,l=0; for(let i=1;i<=p;i++){ const d=cl[i]-cl[i-1]; g+=Math.max(0,d); l+=Math.max(0,-d); } let ag=g/p, al=l/p; for(let i=p+1;i<cl.length;i++){ const d=cl[i]-cl[i-1]; ag=(ag*(p-1)+Math.max(0,d))/p; al=(al*(p-1)+Math.max(0,-d))/p; } const rs=al===0?100:ag/al; return 100-100/(1+rs); };
           const computeADX_ATR=(h,l,c,p=14)=>{ const n=c.length; if(n<p+2) return null; const TR=[],plusDM=[],minusDM=[]; for(let i=1;i<n;i++){ const up=h[i]-h[i-1], down=l[i-1]-l[i]; plusDM.push((up>down&&up>0)?up:0); minusDM.push((down>up&&down>0)?down:0); TR.push(Math.max(h[i]-l[i], Math.abs(h[i]-c[i-1]), Math.abs(l[i]-c[i-1]))); } let trN=0,pdmN=0,ndmN=0; for(let i=0;i<p;i++){ trN+=TR[i]; pdmN+=plusDM[i]; ndmN+=minusDM[i]; } let pDI=100*(pdmN/(trN||1)), nDI=100*(ndmN/(trN||1)); let dx=100*Math.abs(pDI-nDI)/((pDI+nDI)||1), adx=dx; for(let i=p;i<TR.length;i++){ trN=trN-(trN/p)+TR[i]; pdmN=pdmN-(pdmN/p)+plusDM[i]; ndmN=ndmN-(ndmN/p)+minusDM[i]; pDI=100*(pdmN/(trN||1)); nDI=100*(ndmN/(trN||1)); dx=100*Math.abs(pDI-nDI)/((pDI+nDI)||1); adx=((adx*(p-1))+dx)/p; } const atr=trN/p; return { adx, atr, trLast: TR.at(-1) }; };
-          const vwapAnchored=(h,l,c,v,win)=>{ if(!c?.length) return null; const n=c.length,s=Math.max(0,n-win); let pv=0,vv=0; for(let i=s;i<n;i++){ const tp=(h[i]+l[i]+c[i])/3; const vol=+v[i]||0; pv+=tp*vol; vv+=vol; } return vv>0?pv/vv:c.at(-1); };
           const corr=(a,b)=>{ const n=Math.min(a?.length||0,b?.length||0); if(n<5) return 0; const as=a.slice(-n), bs=b.slice(-n); const ma=mean(as), mb=mean(bs); let num=0,da=0,db=0; for(let i=0;i<n;i++){ const xa=as[i]-ma, xb=bs[i]-mb; num+=xa*xb; da+=xa*xa; db+=xb*xb; } const den=Math.sqrt(da*db)||1; return num/den; };
-          const wilsonLCB=(p,n,z=1.34)=>{ if(n<=0) return p; const z2=z*z; const a=p + z2/(2*n); const b=z*Math.sqrt((p*(1-p)+z2/(4*n))/n); const c=1+z2/n; return clamp((a-b)/c, 0, 1); };
           const sleep=(ms)=>new Promise(r=>setTimeout(r,ms));
           const jitter=(ms)=>ms + Math.floor(Math.random()*ms*0.25);
           const log=(...a)=>console.log("[gha]",...a);
           const softmax=(arr,t=20)=>{ const m=Math.max(...arr,0); const ex=arr.map(x=>Math.exp((x-m)/t)); const s=ex.reduce((a,b)=>a+b,0)||1; return ex.map(x=>x/s); };
           const sigmoid=(z)=>1/(1+Math.exp(-z));
           const logit=(p)=>{ const eps=1e-6; const pp=Math.min(1-eps,Math.max(eps,p)); return Math.log(pp/(1-pp)); };
-          let bmSpare=null;
-          const randn=()=>{ if(bmSpare!=null){ const v=bmSpare; bmSpare=null; return v; } let u=0,v=0; while(u===0) u=Math.random(); while(v===0) v=Math.random(); const r=Math.sqrt(-2*Math.log(u)); const th=2*Math.PI*v; bmSpare=r*Math.sin(th); return r*Math.cos(th); };
-          const randt=(df)=>{ if(df<=2) df=2.01; const z=randn(); let x2=0; for(let i=0;i<Math.floor(df);i++){ const z2=randn(); x2+=z2*z2; } const frac=df-Math.floor(df); if(frac>0){ const zf=randn(); x2+=frac*zf*zf; } const chi=x2||1e-6; return z / Math.sqrt(chi/df); };
-          const kalman1D=(obs,{q=1e-5,r=1e-3,x0=null,p0=1e-2}={})=>{ if(!obs?.length) return []; let x=(x0==null?obs[0]:x0), p=p0; const out=[]; for(const z of obs){ p+=q; const K=p/(p+r); x=x+K*(z-x); p=(1-K)*p; out.push(x); } return out; };
-          const pathEVHeavy=({entry,tp_bps,sl_bps,side,retSeries,mu,sigma,steps,N=192,cost_bps=10,t_df=5,boot_block=3})=>{ const up=(side==="long"), tpF=tp_bps/10000, slF=sl_bps/10000; let ev=0, wins=0; const rets=retSeries||[]; const boot1=()=>{ if(rets.length<8) return Array(steps).fill(0).map(()=> sigma*Math.sqrt(1/steps)*randn()); const out=[]; while(out.length<steps){ const start=Math.floor(Math.random()*(rets.length-boot_block)); for(let k=0;k<boot_block && out.length<steps;k++) out.push(rets[start+k]||0); } return out.slice(0,steps); }; for(let n=0;n<N;n++){ const mode=(n%2===0)?"t":"boot"; let S=entry, tp=up? entry*(1+tpF):entry*(1-tpF), sl=up? entry*(1-slF):entry*(1+slF); let pnl_bps=0,win=0; const rs=(mode==="t")? Array(steps).fill(0).map(()=> mu + sigma*randt(t_df)/Math.sqrt(steps)) : boot1(); for(let t=0;t<steps;t++){ S*=(1+rs[t]); if(up){ if(S>=tp){ pnl_bps=tp_bps-cost_bps; win=1; break;} if(S<=sl){ pnl_bps=-sl_bps-cost_bps; win=0; break;} } else { if(S<=tp){ pnl_bps=tp_bps-cost_bps; win=1; break;} if(S>=sl){ pnl_bps=-sl_bps-cost_bps; win=0; break;} } if(t===steps-1){ const ret=up? (S/entry-1):(entry/S-1); pnl_bps=Math.round(ret*10000)-cost_bps; win=pnl_bps>0?1:0; } } ev+=pnl_bps; wins+=win; } const p=wins/N, ev_mean=ev/N; return { p, ev_bps:Math.round(ev_mean) }; };
-          // ---------- New Helpers ----------
+          
+          // ---------- Helpers ----------
           const uuidv4=()=>{ try{ return crypto.randomUUID(); }catch{ const b=crypto.randomBytes(16); b[6]=(b[6]&0x0f)|0x40; b[8]=(b[8]&0x3f)|0x80; const h=b.toString("hex"); return [h.slice(0,8),h.slice(8,12),h.slice(12,16),h.slice(16,20),h.slice(20)].join("-"); } };
           const mkClientOrderId = (prefix="mxu") => {
             const raw = (crypto.randomUUID ? crypto.randomUUID() : uuidv4()).replace(/-/g, "");
@@ -117,86 +112,7 @@ jobs:
           };
           const hashObj=(o)=>{ const norm=(x)=>{ if(x&&typeof x==="object"&&!Array.isArray(x)){ const ks=Object.keys(x).sort(); const y={}; for(const k of ks) y[k]=norm(x[k]); return y; } if(Array.isArray(x)) return x.map(norm); return x; }; const s=JSON.stringify(norm(o)); return crypto.createHash("sha256").update(s).digest("hex"); };
           const toCSVLine=(row,keys)=> keys.map(k=>{ let v=row?.[k]; if(v==null) return ""; if(typeof v==="object") v=JSON.stringify(v); const s=String(v); return s.includes(",")||s.includes("\n")||s.includes('"')? `"${s.replace(/"/g,'""')}"`: s; }).join(",");
-          const slopeBps=(arr,len=21)=>{ if(!arr?.length||arr.length<Math.max(5,len)) return 0; const s=arr.slice(-len); const n=s.length; const last=s[n-1]||1; const mx=(n-1)/2; let num=0,den=0; for(let i=0;i<n;i++){ const x=i, y=((s[i]||last)-last)/last*10000; num+=(x-mx)*y; den+=(x-mx)*(x-mx); } return den>0? num/den : 0; };
-          const computeMTFIndicators=(km,weights)=>{ const TFs=["1m","3m","5m","15m","30m","1h","2h","4h","12h","1d"]; const wNorm=(()=>{ let out={}; let sw=0; for(const tf of TFs){ const w=+((weights&&weights[tf])||0); if(w>0){ out[tf]=w; sw+=w; } } if(sw<=0){ out={"1m":0.08,"3m":0.08,"5m":0.12,"15m":0.15,"30m":0.12,"1h":0.12,"2h":0.10,"4h":0.08,"12h":0.07,"1d":0.08}; sw=1; } for(const k of Object.keys(out)) out[k]=out[k]/sw; return out; })();
-            const perTF={}; const agg={ rsi:0, adx:0, atr_bps:0, roc1:0, roc3:0 }; let ww=0; const retSeries={};
-            for(const tf of Object.keys(wNorm)){
-              const k=km?.[tf]; if(!k?.length) continue;
-              const c=k.map(x=>+x[4]), h=k.map(x=>+x[2]), l=k.map(x=>+x[3]);
-              const rsi14=rsi(c,14)||50;
-              const adx14=(computeADX_ATR(h,l,c,14)?.adx)||0;
-              const atr=(computeADX_ATR(h,l,c,14)?.atr)||0;
-              const atr_bps=Math.round((atr/(c.at(-1)||1))*10000);
-              const roc1=(c.at(-1)/(c.at(-2)||c.at(-1)) - 1);
-              const roc3=(c.at(-1)/(c.at(-4)||c.at(-1)) - 1);
-              perTF[tf]={ rsi:rsi14, adx:adx14, atr_bps, roc1, roc3, close:c.at(-1) };
-              const w=wNorm[tf]; agg.rsi+=w*rsi14; agg.adx+=w*adx14; agg.atr_bps+=w*atr_bps; agg.roc1+=w*roc1; agg.roc3+=w*roc3; ww+=w;
-              const rets=[]; for(let i=1;i<c.length;i++) rets.push(Math.log(c[i]/c[i-1])); retSeries[tf]=rets.slice(-120);
-            }
-            if(ww<=0) return { agg:{ rsi:50, adx:0, atr_bps:0, roc1:0, roc3:0 }, tfAlign:0, perTF:{} };
-            const tfs=Object.keys(perTF); let pairs=0, acc=0;
-            for(let i=0;i<tfs.length;i++) for(let j=i+1;j<tfs.length;j++){ const a=retSeries[tfs[i]]||[], b=retSeries[tfs[j]]||[]; const r=corr(a,b); acc+=r; pairs++; }
-            const tfAlign=pairs>0? acc/pairs : 0;
-            return { agg, tfAlign, perTF, weights:wNorm };
-          };
-          const getTradeFingerprint=(t)=>{ try{
-            const sym=(t.symbol||"").toUpperCase();
-            const side=(t.isBuyer===true||t.side==="BUY")?"B":"S";
-            const oid=t.orderId!=null?t.orderId:(t.orderID!=null?t.orderID:"");
-            const tid=t.id!=null?t.id:(t.tradeId!=null?t.tradeId:"");
-            const q=Math.round((+t.qty||+t.executedQty||0)*1e8);
-            const p=Math.round((+t.price||0)*1e8);
-            const cmA=(t.commissionAsset||t.cma||"").toUpperCase();
-            const mk=(t.isMaker===true)?"M":(t.isMaker===false)?"T":"?";
-            return [sym,side,oid,tid,q,p,cmA,mk].join(":");
-          }catch{ return String(t?.id||t?.orderId||Math.random()); } };
-          const DROPPABLE_STATUSES = new Set(["planned","placed","pending","queued","ready"]);
-          async function cleanupPendingBeforePlanning(state, heartbeat) {
-            let openAll = null;
-            try { openAll = await fetchOpenOrders(); } catch (e) { log("openOrders err", e?.message || e); }
-            if (!Array.isArray(openAll)) {
-              log("cleanup: openOrders unavailable; skipping this cycle");
-              return { dropped: 0, dropCIDs: [], scanned: state.pending?.length || 0, droppable: 0, orphans: 0 };
-            }
-            const byClient = new Map(openAll.map(o => [String(o.clientOrderId || o.clientOrderID || "").trim(), o]));
-            const zombieSet = new Set((heartbeat?.details || [])
-              .filter(d => d.type === "zombie")
-              .map(d => String(d.client_order_id || "").trim())
-              .filter(Boolean)
-            );
-            const keep = [];
-            const dropCIDs = [];
-            let scanned = 0, droppable = 0, orphans = 0;
-            const idOf = (p)=> String(p?.client_order_id || p?.clientOrderId || p?.idea_id || "").trim();
-            for (const p of (state.pending || [])) {
-              scanned++;
-              const cid = idOf(p);
-              const status = (p.status || "planned").toLowerCase();
-              const noEntryYet = !p.entry_ts_ms;
-              const onEx = cid && byClient.has(cid);
-              const orphan = !onEx || zombieSet.has(cid);
-              const canDrop = DROPPABLE_STATUSES.has(status) && noEntryYet;
-              if (canDrop) droppable++;
-              if (canDrop && orphan) { orphans++; dropCIDs.push(cid || p.idea_id || ""); continue; }
-              keep.push(p);
-            }
-            if (dropCIDs.length) {
-              state.pending = keep;
-              state.__drop_pending_cids = [...new Set([...(state.__drop_pending_cids || []), ...dropCIDs])];
-              log(`cleanup: scanned=${scanned} droppable=${droppable} orphans=${orphans} dropped=${dropCIDs.length}`);
-            } else {
-              log(`cleanup: scanned=${scanned} droppable=${droppable} orphans=${orphans} dropped=0`);
-            }
-            return { dropped: dropCIDs.length, dropCIDs, scanned, droppable, orphans };
-          }
-          // ---------- Microstructure / Heavy Features helpers ----------
-          const computeOBI=(depth, topN=12)=>{ if(!depth?.asks?.length || !depth?.bids?.length) return 0; const w=(i)=>Math.exp(-i*0.18); let bidNot=0, askNot=0; for(let i=0;i<Math.min(topN, depth.bids.length); i++){ const p=+depth.bids[i][0], q=+depth.bids[i][1]; if(p>0&&q>0) bidNot += p*q*w(i); } for(let i=0;i<Math.min(topN, depth.asks.length); i++){ const p=+depth.asks[i][0], q=+depth.asks[i][1]; if(p>0&&q>0) askNot += p*q*w(i); } return (bidNot+askNot>0) ? (bidNot-askNot)/(bidNot+askNot) : 0; };
-          const vwapFillLevels=(levels,targetUSD)=>{ let remain=targetUSD,val=0,qty=0; for(const [ps,qs] of levels){ const p=+ps, q=+qs; if(!(p>0&&q>0)) continue; const can=p*q, take=Math.min(remain,can), tq=take/p; val+=p*tq; qty+=tq; remain-=take; if(remain<=1e-6) break; } return { px: qty>0? val/qty : null, filledUSD: (targetUSD-remain) }; };
-          const slipFromDepth=(depth,mid,side,notionalUSD)=>{ if(!depth?.asks?.length || !depth?.bids?.length || !(mid>0)) return { slip_bps:null, fill_prob:null }; if(side==="long"){ const buy=vwapFillLevels(depth.asks, Math.max(50,notionalUSD)); const slip = buy.px? Math.max(0, Math.round((buy.px - mid)/mid*10000)) : null; const fill = Math.min(1, (buy.filledUSD||0)/Math.max(1,notionalUSD)); return { slip_bps: slip, fill_prob: +fill.toFixed(4) }; }else{ const sell=vwapFillLevels(depth.bids, Math.max(50,notionalUSD)); const slip = sell.px? Math.max(0, Math.round((mid - sell.px)/mid*10000)) : null; const fill = Math.min(1, (sell.filledUSD||0)/Math.max(1,notionalUSD)); return { slip_bps: slip, fill_prob: +fill.toFixed(4) }; } };
-          const depthWithinPctUSD=(depth, mid, pct=0.01)=>{ if(!depth?.asks?.length || !depth?.bids?.length || !(mid>0)) return { bidsUSD:0, asksUSD:0 }; const askLim=mid*(1+pct), bidLim=mid*(1-pct); let asksUSD=0, bidsUSD=0; for(const [ps,qs] of depth.asks){ const p=+ps, q=+qs; if(!(p>0&&q>0)) continue; if(p<=askLim) asksUSD += p*q; else break; } for(const [ps,qs] of depth.bids){ const p=+ps, q=+qs; if(!(p>0&&q>0)) continue; if(p>=bidLim) bidsUSD += p*q; else break; } return { bidsUSD, asksUSD }; };
-          const microprice=(bid,ask,qb,qa)=>{ const d=(qb||1)+(qa||1); return (ask*qb + bid*qa)/d; };
-          const ofiProxy=(d0,d1)=>{ const lev=(side,d)=>d?.[side]?.slice(0,3).map(x=>+x[1]||0)||[]; const sum=a=>a.reduce((x,y)=>x+y,0); if(!d0||!d1) return 0; return (sum(lev("bids",d1))-sum(lev("bids",d0))) - (sum(lev("asks",d1))-sum(lev("asks",d0))); };
-          const bookSlope=(depth, mid)=>{ const toPts=(levels)=>{ let cum=0; const pts=[]; for(const [ps,qs] of (levels||[])){ const p=+ps,q=+qs; if(!(p>0&&q>0)) continue; cum+=p*q; const x=Math.log(Math.abs(p-mid)/mid + 1e-6), y=Math.log(cum+1); pts.push([x,y]); if(pts.length>=10) break; } return pts; }; if(!depth?.asks?.length||!depth?.bids?.length||!(mid>0)) return { slope:0, r2:0 }; const pts=toPts(depth.asks).concat(toPts(depth.bids)); if(pts.length<6) return { slope:0, r2:0 }; const xs=pts.map(p=>p[0]), ys=pts.map(p=>p[1]), mx=mean(xs), my=mean(ys); let num=0,den=0,vy=0; for(let i=0;i<xs.length;i++){ const dx=xs[i]-mx, dy=ys[i]-my; num+=dx*dy; den+=dx*dx; vy+=dy*dy; } return { slope: den>1e-9? num/den : 0, r2: den>1e-9 && vy>1e-9? (num*num)/(den*vy):0 }; };
+
           const reasonBuilder=(ctx)=>{ 
             const out=[]; 
             if((ctx.momentum_5m||0)>=0.1) out.push({ factor:"Momentum_5m", value:+(ctx.momentum_5m||0).toFixed(3)+"%", contribution:+Math.min(30,(ctx.momentum_5m)*50).toFixed(1) }); 
@@ -208,27 +124,28 @@ jobs:
             if((ctx.basis_bps||0)>5) out.push({ factor:"Basis", value:+(ctx.basis_bps||0).toFixed(1)+"bps", contribution:+Math.min(5, ctx.basis_bps*0.3).toFixed(1) }); 
             return out.sort((a,b)=>Math.abs(b.contribution)-Math.abs(a.contribution)).slice(0,5); 
           };
-          const cholesky=(A)=>{ const n=A.length; const L=Array.from({length:n},()=>Array(n).fill(0)); for(let i=0;i<n;i++){ for(let j=0;j<=i;j++){ let s=0; for(let k=0;k<j;k++) s+=L[i][k]*L[j][k]; const v=A[i][j]-s; if(i===j){ if(v<=1e-12) return null; L[i][j]=Math.sqrt(Math.max(v,1e-12)); } else L[i][j]=v/(L[j][j]||1e-12); } } return L; };
-          const choleskySafe=(S)=>{ const L=cholesky(S); if(L) return L; const n=S.length; const Sc=S.map((r,i)=> r.map((v,j)=> v + (i===j?1e-6:0))); return cholesky(Sc); };
-          const sampleMultiT=(muVec,Sigma,df=6,M=1000)=>{ const n=muVec.length; const L=choleskySafe(Sigma); if(!L) return []; const out=[]; for(let m=0;m<M;m++){ const z=Array(n).fill(0).map(()=>randn()); const y=Array(n).fill(0); for(let i=0;i<n;i++){ let s=0; for(let k=0;k<i;k++) s+=L[i][k]*z[k]; y[i]=s; } let chi=0; for(let i=0;i<df;i++){ const zc=randn(); chi+=zc*zc; } const scale=Math.sqrt(df/Math.max(1e-9,chi)); out.push(y.map((yi,i)=> (muVec[i]||0) + yi*scale)); } return out; };
-          const portfolioVaR_ES_tCopula=(picks, df=6)=>{ if(!picks.length) return { VaR95_bps:0, ES95_bps:0 }; const n=picks.length, mu=Array(n).fill(0), sd=Array(n).fill(0); for(let i=0;i<n;i++){ const r5=picks[i].ret5||[]; const rMean=mean(r5), rStd=std(r5)||1e-4; const steps=Math.max(1, Math.round((picks[i].ttl_sec||600)/300)); mu[i]=rMean*steps*10000; sd[i]=rStd*Math.sqrt(steps)*10000; } const R=Array.from({length:n},()=>Array(n).fill(0)); for(let i=0;i<n;i++){ for(let j=i;j<n;j++) R[i][j]=corr(picks[i].ret5||[], picks[j].ret5||[]); R[i][i]=1; } const Sigma=Array.from({length:n},()=>Array(n).fill(0)); for(let i=0;i<n;i++) for(let j=0;j<n;j++) Sigma[i][j]=R[i][j]*sd[i]*sd[j]; const draws=sampleMultiT(mu,Sigma,df,1200); if(!draws.length) return { VaR95_bps:0, ES95_bps:0 }; const w0=picks.map(p=> p.size_bps||0); const ws=sum(w0)||1; const w=w0.map(x=> x/ws); const port=draws.map(d=> d.reduce((acc,di,ii)=> acc + w[ii]*di, 0)); port.sort((a,b)=>a-b); const idx=Math.floor(0.05*port.length); const VaR95=port[idx]||0; const ES=mean(port.slice(0,idx+1)); return { VaR95_bps:Math.round(VaR95), ES95_bps:Math.round(ES) }; };
+
           // ---------- HTTP + Concurrency ----------
           async function fetchWithTimeout(url,opts={},ms=12000){ const ac=new AbortController(); const t=setTimeout(()=>ac.abort(),ms); try{ return await fetch(url,{...opts,signal:ac.signal,headers:{"User-Agent":UA,...(opts?.headers||{})}});} finally{ clearTimeout(t);} }
           async function getJSON(url,ms=12000,tries=2){ for(let a=0;a<tries;a++){ try{ const r=await fetchWithTimeout(url,{},ms); if(r?.ok){ return await r.json(); } }catch{} await sleep(jitter(220)); } return null; }
-          const cache={ k:new Map(), depth:new Map(), bt:new Map(), conv:new Map(), bybit:new Map() };
-          const TTL={ k: 60_000, depth: 8_000, bt: 5_000, conv: 60_000, bybit: 30_000 };
+          const cache={ bybit:new Map() };
+          const TTL={ bybit: 30_000 };
           const getCached=(map,key,ttl)=>{ const e=map.get(key); return e && (Date.now()-e.ts<ttl)? e.v : null; };
           const setCached=(map,key,v)=>map.set(key,{ v, ts: Date.now() });
 
-          // Helper: Trigger run_X repository_dispatch
-          async function triggerRunX() {
+          // ================================================================
+          //  WORKER 2 POSITION CHECKER & DISPATCH TRIGGER
+          // ================================================================
+          const WORKER_URL_2 = (process.env.WORKER_URL_2 || process.env.WORKER_URL || '').replace(/\/+$/, '');
+
+          async function triggerRunX(reason = 'worker2_positions_not_opened') {
             const repo = process.env.GITHUB_REPOSITORY;
-            const token = process.env.GITHUB_TOKEN || process.env.PUSH_TOKEN;
+            const token = process.env.GITHUB_TOKEN || process.env.GIST_TOKEN;
             if (!repo || !token) {
-              log("⚠️ Cannot trigger run_X: GITHUB_REPOSITORY or GITHUB_TOKEN missing");
+              log(`⚠️ Cannot dispatch run_X: GITHUB_REPOSITORY or GITHUB_TOKEN missing.`);
               return false;
             }
-            log(`🔄 Triggering repository_dispatch 'run_X' on ${repo}...`);
+            log(`🔄 Immediately triggering repository_dispatch 'run_X' on ${repo} (reason: ${reason})...`);
             try {
               const res = await fetchWithTimeout(`https://api.github.com/repos/${repo}/dispatches`, {
                 method: "POST",
@@ -240,7 +157,7 @@ jobs:
                 },
                 body: JSON.stringify({ event_type: "run_X" })
               }, 12000);
-              log(`✅ Dispatch response status: ${res.status}`);
+              log(`✅ Dispatch response status: ${res.status} ${res.ok || res.status === 204 ? '✅ Triggered' : '❌ Failed'}`);
               return res.ok || res.status === 204;
             } catch (err) {
               log("❌ Dispatch error:", err?.message || err);
@@ -248,66 +165,92 @@ jobs:
             }
           }
 
-          // Helper: 2-Minute Position Check
-          async function verifyAllPositionsOpened(pushedPicks, pushUrl, token, maxWaitMs = 120000) {
-            if (!pushedPicks || pushedPicks.length === 0) return true;
-            
-            const workerOrigin = (()=>{ try { return new URL(pushUrl).origin; } catch { return ""; } })();
-            const endpoints = [
-              `${workerOrigin}/positions`,
-              `${workerOrigin}/api/positions`,
-              `${workerOrigin}/health`,
-              `${workerOrigin}/orders/open`,
-              `${workerOrigin}/signals/status`
-            ].filter(Boolean);
+          async function checkWorker2Positions(targetPicks, maxWaitMs = 120000) {
+            if (!targetPicks || targetPicks.length === 0) {
+              log("ℹ️ No ideas sent to verify. Skipping Worker 2 check.");
+              return true;
+            }
+            if (!WORKER_URL_2) {
+              log("⚠️ WORKER_URL_2 not configured! Cannot check live positions.");
+              return false;
+            }
 
-            const targetSymbols = pushedPicks.map(p => (p.symbol_full || p.symbol || "").toUpperCase());
-            const targetCIDs = new Set(pushedPicks.map(p => String(p.client_order_id || p.idea_id || "").toLowerCase()).filter(Boolean));
-            
-            log(`⏱️ Starting 2-min verification for targets: ${targetSymbols.join(", ")}`);
+            const targets = targetPicks.map(p => ({
+              symbolFull: (p.symbol_full || p.symbol || "").toUpperCase(),
+              base: (p.symbol || "").toUpperCase(),
+              side: (p.side || "").toLowerCase()
+            }));
+
+            log(`⏱️ Checking live positions on Worker 2 (${WORKER_URL_2}) for ${maxWaitMs / 1000}s...`);
+            log(`🎯 Targets to verify (${targets.length}):`, targets.map(t => `${t.symbolFull} (${t.side})`).join(", "));
+
             const startTime = Date.now();
-            const checkInterval = 10000; // Check every 10s
+            const pollInterval = 10000;
+            const candidateEndpoints = [
+              `${WORKER_URL_2}/json`,
+              `${WORKER_URL_2}/positions`,
+              `${WORKER_URL_2}/api/positions`,
+              `${WORKER_URL_2}/pnl`
+            ];
 
             while (Date.now() - startTime < maxWaitMs) {
               const elapsedSec = Math.round((Date.now() - startTime) / 1000);
-              log(`🔍 Verifying positions (${elapsedSec}s / ${maxWaitMs / 1000}s)...`);
+              let rawPosList = null;
 
-              let foundPositions = new Set();
-
-              for (const ep of endpoints) {
+              for (const ep of candidateEndpoints) {
                 try {
-                  const data = await getJSON(ep, 8000, 1);
-                  if (!data) continue;
-
-                  const list = Array.isArray(data) ? data : 
-                    (data.positions || data.active_positions || data.open_positions || data.result || data.list || data.orders || data.details || []);
-
-                  if (Array.isArray(list)) {
-                    for (const item of list) {
-                      const sym = String(item.symbol || item.symbol_full || item.symbolFull || "").toUpperCase();
-                      const cid = String(item.client_order_id || item.clientOrderId || item.idea_id || "").toLowerCase();
-                      const size = Math.abs(Number(item.size || item.qty || item.positionValue || item.notional || 0));
-                      const status = String(item.status || item.state || "").toLowerCase();
-                      
-                      if (targetSymbols.includes(sym) && (size > 0 || status === "filled" || status === "active" || status === "open" || status === "opened")) {
-                        foundPositions.add(sym);
-                      } else if (cid && targetCIDs.has(cid)) {
-                        foundPositions.add(sym || cid);
-                      }
+                  const res = await fetchWithTimeout(ep, {
+                    headers: {
+                      "User-Agent": UA,
+                      ...(PUSH_TOKEN ? { "Authorization": `Bearer ${PUSH_TOKEN}` } : {})
                     }
+                  }, 8000);
+                  if (!res.ok) continue;
+                  const data = await res.json();
+                  const list = Array.isArray(data) ? data : (data?.positions || data?.data || data?.items || data?.result?.list || data?.open_positions || null);
+                  if (Array.isArray(list)) {
+                    rawPosList = list;
+                    break;
                   }
-                  if (foundPositions.size >= targetSymbols.length) break;
                 } catch (e) {}
               }
 
-              const openedCount = foundPositions.size;
-              log(`📊 Verified open: ${openedCount}/${targetSymbols.length} (${Array.from(foundPositions).join(", ") || "none yet"})`);
+              if (rawPosList) {
+                const openPositions = rawPosList.filter(p => {
+                  const size = Math.abs(Number(p.size ?? p.positionAmt ?? p.qty ?? p.positionValue ?? 0));
+                  const status = String(p.status ?? p.state ?? '').toLowerCase();
+                  return size > 0 || status === 'open' || status === 'active' || status === 'filled';
+                });
 
-              if (openedCount >= targetSymbols.length) {
-                return true;
+                const matched = new Set();
+                for (const tgt of targets) {
+                  const isOpened = openPositions.some(p => {
+                    const sym = String(p.symbol || p.symbol_full || p.symbolFull || '').toUpperCase();
+                    const isSymMatch = (sym === tgt.symbolFull || sym === tgt.base || sym.startsWith(tgt.base));
+                    if (!isSymMatch) return false;
+
+                    const rawSide = String(p.side || p.positionSide || (Number(p.positionAmt || p.size || 0) > 0 ? 'long' : Number(p.positionAmt || p.size || 0) < 0 ? 'short' : '')).toLowerCase();
+                    const normSide = rawSide === 'buy' ? 'long' : rawSide === 'sell' ? 'short' : rawSide;
+                    if (normSide && normSide !== tgt.side) return false;
+
+                    return true;
+                  });
+
+                  if (isOpened) matched.add(tgt.symbolFull);
+                }
+
+                log(`🔍 [${elapsedSec}s] Worker 2 open positions: ${openPositions.length} | Verified: ${matched.size}/${targets.length} (${Array.from(matched).join(", ") || "none yet"})`);
+
+                if (matched.size >= targets.length) {
+                  return true;
+                }
+              } else {
+                log(`🔍 [${elapsedSec}s] Waiting for Worker 2 live positions response...`);
               }
 
-              await sleep(checkInterval);
+              const remaining = maxWaitMs - (Date.now() - startTime);
+              if (remaining <= 0) break;
+              await sleep(Math.min(pollInterval, remaining));
             }
 
             return false;
@@ -318,10 +261,6 @@ jobs:
           const MARKET_TYPE     = "futures";
           const MARGIN_MODE     = "isolated";
           const LEVERAGE        = 1;
-          const EXCHANGE=(process.env.EXCHANGE||"bybit").toLowerCase();
-          const MEXC_API_KEY = process.env.MEXC_API_KEY || "";
-          const MEXC_SECRET_KEY = process.env.MEXC_SECRET_KEY || "";
-          const MEXC_BASES=[process.env.MEXC_BASE,"https://api.mexc.com","https://www.mexc.com"].filter(Boolean);
           const BYBIT_BASE = "https://6uavkdheat.apps.bot-hosting.cloud";
           
           const MIN_TF_ALIGN=(Number(process.env.MIN_TF_ALIGN||"0.60"));
@@ -331,68 +270,35 @@ jobs:
           const GIT_SHA=(process.env.GIT_SHA||"unknown");
           
           const CALIB_VERSION = "v1.0";
-          const ADAPTIVE_LEARNING = true;
-          const MIN_LEARNING_RATE = 0.002;
-          const MAX_LEARNING_RATE = 0.05;
-          const MOMENTUM_RATE = 0.85;
-          const LEARNING_DECAY = 0.0005;
-          const CALIBRATION_RESET_THRESHOLD = 0.45;
-          const COEFF_BOUND_A = 2.0;
-          const COEFF_BOUND_B = 2.5;
-          const CALIB_MIN_SAMPLES = 15;
-          const CALIB_ERROR_WINDOW = 30;
-          const CALIB_MIN_RESET_N = 40;
-          const MAX_SYMBOL_CONTRIBUTION = 0.3;
-          const OUTLIER_ZSCORE = 3.5;
-          const PUSHER_MODE=(process.env.PUSHER_MODE||"plan_only").toLowerCase();
-          const MIN_QV_ENV = Number(process.env.MIN_QV_USD||"0") || 0;
           const TOP_N=Number(process.env.TOP_N||"3"), MAX_SPREAD_BPS=Number(process.env.MAX_SPREAD_BPS||"12");
-          const EXP_LCB_MIN_BPS_BASE=Number(process.env.EXP_LCB_MIN_BPS||"12");
-          const EMA_FAST=21, EMA_SLOW=50, ADX_P=14, ATR_P=14, K1M=240, K5M=300, K15M=300, K1H=300, K4H=300;
-          const VWAP_5M_WIN=36, COST_BPS=Number(process.env.FEES_BPS||"10"), NOTIONAL=Number(process.env.NOTIONAL_USD||"300");
+          const COST_BPS=Number(process.env.FEES_BPS||"10"), NOTIONAL=Number(process.env.NOTIONAL_USD||"300");
           const DEPTH_LIMIT=Number(process.env.BYBIT_DEPTH_LIMIT||"50");
-          const OBI_TOPN=Number(process.env.OBI_TOPN||"12");
-          const COOLDOWN_MS=3*60*60*1000, FLIP_GUARD_MS=30*60*1000;
-          const DD_24H_LIMIT_BPS=-150, DD_PEAK_LIMIT_BPS=-300;
-          const WILSON_Z=1.34, TARGET_PORT_RISK_BPS=52;
-          
+          const COOLDOWN_MS=3*60*60*1000;
+          const TARGET_PORT_RISK_BPS=52;
           const TTL_MIN=540, TTL_MAX=7200;
           
           const S_H=process.env.ACTIVE_UTC_START?Number(process.env.ACTIVE_UTC_START):null;
           const E_H=process.env.ACTIVE_UTC_END?Number(process.env.ACTIVE_UTC_END):null;
           const nowH=new Date().getUTCHours();
           const todOK=(S_H==null||E_H==null)?true:(S_H<=E_H?(nowH>=S_H&&nowH<=E_H):(nowH>=S_H||nowH<=E_H));
-          const STABLES=new Set(["USDT","USDC","USD","USDE","USDD","BUSD","FDUSD","TUSD","DRKUSD","DAI","USDP","PAX","USTC"]);
-          const DIRECTION=(process.env.DIRECTION||"both").trim().toLowerCase();
-          const MR_ADX_MAX_DEFAULT=20, MR_BREAKOUT_DC_N=Number(process.env.MR_BREAKOUT_DC_N||"120");
-          const MR_BREAKOUT_RET15_ATR=Number(process.env.MR_BREAKOUT_RET15_ATR||"1.5"), MR_LOCKOUT_SEC=Number(process.env.MR_LOCKOUT_SEC||"1800");
-          const MAX_COST_BPS_HARD=Number(process.env.MAX_COST_BPS_HARD||"15");
-          const MIN_VOL_1H_USD=Number(process.env.MIN_VOL_1H_USD||"5000000"), DEPTH_1P_MIN_USD=Number(process.env.DEPTH_1P_MIN_USD||"200000");
-          const NO_LONG_DOWN_ENABLE=(process.env.NO_LONG_DOWN_ENABLE||"true").toLowerCase()==="true";
-          const LONG_DOWN_RSI_CUTOFF=Number(process.env.LONG_DOWN_RSI_CUTOFF||"40");
-          const LONG_MR_DIVERGENCE_REQ=(process.env.LONG_MR_DIVERGENCE_REQ||"true").toLowerCase()==="true";
-          const LONG_EDGE_MULT_MIN=Number(process.env.LONG_EDGE_MULT_MIN||"4");
-          const LONG_BOUNCE_SL_ATR=Number(process.env.LONG_BOUNCE_SL_ATR||"0.50"), LONG_BOUNCE_TP_ATR=Number(process.env.LONG_BOUNCE_TP_ATR||"0.90");
-          const LONG_SIMILARITY_RHO=Number(process.env.LONG_SIMILARITY_RHO||"0.84");
+          
           const IDEAL_VOL_5M_PCT = 0.5;
           const IDEAL_MOMENTUM_5M = 0.3;
           const IDEAL_FUNDING_RATE = 0.0004;
           const IDEAL_OI_DELTA_PCT = 10.0;
           const IDEAL_VOLUME_5M_USD = 5_000_000;
           const IDEAL_SPREAD_BPS = 3;
+          
           const WEIGHT_MOMENTUM_5M = 0.30;
           const WEIGHT_SPREAD = 0.30;
           const WEIGHT_VOL_5M = 0.15;
           const WEIGHT_FUNDING = 0.10;
           const WEIGHT_OI_DELTA = 0.08;
           const WEIGHT_VOLUME = 0.07;
+          
           const CONFIG_HASH=(()=>{ try{
             const knobs={
-              DIRECTION, MR_BREAKOUT_DC_N, MR_BREAKOUT_RET15_ATR, MR_LOCKOUT_SEC,
-              MAX_COST_BPS_HARD, MIN_VOL_1H_USD, DEPTH_1P_MIN_USD, NO_LONG_DOWN_ENABLE,
-              LONG_DOWN_RSI_CUTOFF, LONG_MR_DIVERGENCE_REQ, LONG_EDGE_MULT_MIN,
-              LONG_BOUNCE_SL_ATR, LONG_BOUNCE_TP_ATR, LONG_SIMILARITY_RHO, TOP_N, MAX_SPREAD_BPS,
-              EXP_LCB_MIN_BPS_BASE, COST_BPS, NOTIONAL, DEPTH_LIMIT, OBI_TOPN, MIN_TF_ALIGN, TF_WEIGHTS,
+              TOP_N, MAX_SPREAD_BPS, COST_BPS, NOTIONAL, DEPTH_LIMIT,
               IDEAL_VOL_5M_PCT, IDEAL_MOMENTUM_5M, IDEAL_FUNDING_RATE, IDEAL_OI_DELTA_PCT, IDEAL_VOLUME_5M_USD, IDEAL_SPREAD_BPS,
               WEIGHT_MOMENTUM_5M, WEIGHT_SPREAD, WEIGHT_VOL_5M, WEIGHT_FUNDING, WEIGHT_OI_DELTA, WEIGHT_VOLUME
             };
@@ -401,16 +307,12 @@ jobs:
           
           const PUSH_URL=process.env.WORKER_PUSH_URL||"", PUSH_TOKEN=process.env.PUSH_TOKEN||"";
           const PUSH_URL_V2 = process.env.WORKER_PUSH_URL_V2 || "";
-          const HEALTH_URL=(()=>{ try{ const u=new URL(PUSH_URL); return `${u.origin}${u.pathname.replace(/\/signals\/push(\?.*)?$/,"/health")}`;}catch{return PUSH_URL.replace(/\/signals\/push(\?.*)?$/,"/health");}})();
-          log("health GET", HEALTH_URL);
-          try{ const r=await fetchWithTimeout(HEALTH_URL,{ headers:{ "Authorization":`Bearer ${PUSH_TOKEN}`,"User-Agent":UA }},5000); let t=""; try{ t=await r.text(); }catch{} log("health status", r?.status||"ERR", (t||"").slice(0,160)); }catch(e){ log("health error", e?.message||e); }
           
+          // Pre-warm Bybit API
           log("🔥 Pre-warming Bybit API...");
           try { 
             const warmResp = await fetchWithTimeout(`${BYBIT_BASE}/v5/market/time`, {}, 30000); 
-            let warmText = "";
-            try { warmText = await warmResp.text(); } catch {}
-            log("✅ Bybit pre-warm status:", warmResp?.status || "timeout", warmText.slice(0, 100));
+            log("✅ Bybit pre-warm status:", warmResp?.status || "timeout");
           } catch (e) { 
             log("⚠️ Bybit pre-warm timeout:", e?.message || e); 
           }
@@ -504,40 +406,17 @@ jobs:
               top_n: 2,
               ideas: fakeIdeas
             };
-            log("📤 Pushing FAKE ideas to", PUSH_URL);
             const fakeResp = await fetchWithTimeout(PUSH_URL, {
               method: "POST",
-              headers: {
-                "Content-Type": "application/json",
-                "Authorization": "Bearer " + PUSH_TOKEN
-              },
+              headers: { "Content-Type": "application/json", "Authorization": "Bearer " + PUSH_TOKEN },
               body: JSON.stringify(fakePayload)
             }, 10000);
-            let fakeText = "";
-            try { fakeText = await fakeResp.text(); } catch {}
-            log("✅ FAKE FLUSH push status:", fakeResp?.status || "ERR", (fakeText || "").slice(0, 200));
+            log("✅ FAKE FLUSH push status:", fakeResp?.status || "ERR");
           } catch (e) {
             log("⚠️ FAKE FLUSH failed:", e?.message || e);
           }
           log("🏁 FAKE FLUSH complete. Starting REAL processing...");
           // ========== FAKE FLUSH END ==========
-
-          async function pickMexcBase(){ return "https://api.mexc.com"; }
-          const BASE=await pickMexcBase();
-          const api=(path,params={})=>{ const u=new URL(path,BASE); for(const [k,v] of Object.entries(params)){ if(v!==undefined&&v!==null) u.searchParams.set(k,String(v)); } return u.toString(); };
-          async function mexcSignedRequest() { return null; }
-          async function fetchMyTrades() { return null; }
-          async function fetchOpenOrders() { return null; }
-          async function fetchK() { return null; }
-          async function fetchDepth() { return null; }
-          async function fetchAll24hr() { return []; }
-          async function fetchBookTicker() { return null; }
-          async function getKCached() { return null; }
-          async function getDepthCached() { return null; }
-          async function getBookTickerCached() { return null; }
-          async function getKMultiTF() { return {}; }
-          const tfInd=()=>null;
-          async function getConversionRate() { return 1; }
 
           // ========== BYBIT API FUNCTIONS ==========
           async function fetchBybitFuturesSymbols() {
@@ -546,26 +425,15 @@ jobs:
             if (cached) return cached;
             
             const url = `${BYBIT_BASE}/v5/market/instruments-info?category=linear`;
-            
             for (let attempt = 0; attempt < 3; attempt++) {
               try {
-                log(`📡 Fetching Bybit instruments (attempt ${attempt + 1}/3)`);
                 const response = await fetchWithTimeout(url, {}, 60000);
-                
-                if (!response.ok) {
-                  if (attempt < 2) { await sleep(2000 + attempt * 1000); continue; }
-                  return [];
-                }
-                
+                if (!response.ok) { await sleep(2000); continue; }
                 const data = await response.json();
                 if (data?.retCode !== 0 || !Array.isArray(data?.result?.list)) return [];
                 
                 const symbols = data.result.list
-                  .filter(s => 
-                    s.quoteCoin === "USDT" &&
-                    s.status === "Trading" &&
-                    s.contractType === "LinearPerpetual"
-                  )
+                  .filter(s => s.quoteCoin === "USDT" && s.status === "Trading" && s.contractType === "LinearPerpetual")
                   .map(s => ({
                     symbol: s.symbol,
                     base: s.baseCoin,
@@ -575,12 +443,9 @@ jobs:
                   }));
                 
                 setCached(cache.bybit, cacheKey, symbols);
-                log(`✅ Bybit: ${symbols.length} USDT perpetuals found`);
                 return symbols;
-                
               } catch (e) {
-                log(`❌ Attempt ${attempt + 1}/3 failed:`, e?.message || e);
-                if (attempt < 2) await sleep(3000 + attempt * 2000);
+                if (attempt < 2) await sleep(3000);
               }
             }
             return [];
@@ -599,39 +464,20 @@ jobs:
               const data = await response.json();
               if (data?.retCode !== 0 || !Array.isArray(data?.result?.list) || data.result.list.length < 3) return null;
               const candles = data.result.list.reverse();
-              const prevOpen = +candles[1][1];
-              const prevClose = +candles[1][4];
-              const prevVolume = +candles[1][6];
-              const lastOpen = +candles[2][1];
-              const lastClose = +candles[2][4];
-              const lastHigh = +candles[2][2];
-              const lastLow = +candles[2][3];
-              const lastVolume = +candles[2][6];
+              const prevOpen = +candles[1][1], prevClose = +candles[1][4], prevVolume = +candles[1][6];
+              const lastOpen = +candles[2][1], lastClose = +candles[2][4], lastVolume = +candles[2][6];
               const prevCandleChangePct = prevOpen > 0 ? Math.abs((prevClose - prevOpen) / prevOpen) * 100 : 0;
               const lastCandleChangePct = lastOpen > 0 ? Math.abs((lastClose - lastOpen) / lastOpen) * 100 : 0;
               const momentum5m = lastCandleChangePct - prevCandleChangePct;
               const result = {
-                symbol,
-                prevOpen,
-                prevClose,
-                lastOpen,
-                lastClose,
-                lastHigh,
-                lastLow,
-                volume5mUSD: lastVolume,
-                prevVolume5mUSD: prevVolume,
-                prevCandleChangePct,
-                lastCandleChangePct,
-                momentum5m,
-                vol5mPct: lastCandleChangePct,
-                ts: Date.now()
+                symbol, prevOpen, prevClose, lastOpen, lastClose,
+                volume5mUSD: lastVolume, prevVolume5mUSD: prevVolume,
+                prevCandleChangePct, lastCandleChangePct, momentum5m,
+                vol5mPct: lastCandleChangePct, ts: Date.now()
               };
-              
               setCached(cache.bybit, cacheKey, result);
               return result;
-            } catch (e) {
-              return null;
-            }
+            } catch (e) { return null; }
           }
 
           async function fetchBybitFundingRate(symbol) {
@@ -643,29 +489,18 @@ jobs:
               const url = `${BYBIT_BASE}/v5/market/tickers?category=linear&symbol=${symbol}`;
               const response = await fetchWithTimeout(url, {}, 10000);
               if (!response.ok) return null;
-              
               const data = await response.json();
               if (data?.retCode !== 0 || !data?.result?.list?.[0]) return null;
-              
               const ticker = data.result.list[0];
               const result = {
-                symbol,
-                markPrice: +ticker.markPrice || 0,
-                indexPrice: +ticker.indexPrice || 0,
+                symbol, markPrice: +ticker.markPrice || 0,
                 lastFundingRate: +ticker.fundingRate || 0,
-                nextFundingTime: +ticker.nextFundingTime || 0,
-                bid: +ticker.bid1Price || 0,
-                ask: +ticker.ask1Price || 0,
-                bidQty: +ticker.bid1Size || 0,
-                askQty: +ticker.ask1Size || 0,
+                bid: +ticker.bid1Price || 0, ask: +ticker.ask1Price || 0,
                 ts: Date.now()
               };
-              
               setCached(cache.bybit, cacheKey, result);
               return result;
-            } catch (e) {
-              return null;
-            }
+            } catch (e) { return null; }
           }
 
           async function fetchBybitOIHist(symbol) {
@@ -677,76 +512,44 @@ jobs:
               const url = `${BYBIT_BASE}/v5/market/open-interest?category=linear&symbol=${symbol}&intervalTime=1h&limit=3`;
               const response = await fetchWithTimeout(url, {}, 10000);
               if (!response.ok) return null;
-              
               const data = await response.json();
               if (data?.retCode !== 0 || !Array.isArray(data?.result?.list) || data.result.list.length < 2) return null;
-              
               const list = data.result.list;
-              const current = +list[0]?.openInterest || 0;
-              const prev1h = +list[1]?.openInterest || 0;
-              const prev2h = list[2] ? +list[2]?.openInterest : prev1h;
-              
+              const current = +list[0]?.openInterest || 0, prev1h = +list[1]?.openInterest || 0;
               const fundingData = await fetchBybitFundingRate(symbol);
               const markPrice = fundingData?.markPrice || 1;
-              
-              const currentUSD = current * markPrice;
-              const prev1hUSD = prev1h * markPrice;
-              const prev2hUSD = prev2h * markPrice;
-              
+              const currentUSD = current * markPrice, prev1hUSD = prev1h * markPrice;
               const oiDelta1h = prev1hUSD > 0 ? ((currentUSD - prev1hUSD) / prev1hUSD) : 0;
-              const oiDelta2h = prev2hUSD > 0 ? ((currentUSD - prev2hUSD) / prev2hUSD) : 0;
-              
               const result = {
-                symbol,
-                currentOI_USD: currentUSD,
-                prev1hOI_USD: prev1hUSD,
-                prev2hOI_USD: prev2hUSD,
+                symbol, currentOI_USD: currentUSD,
                 oiDelta1hPct: Math.abs(oiDelta1h) * 100,
-                oiDelta2hPct: Math.abs(oiDelta2h) * 100,
-                oiDelta1hRaw: oiDelta1h,
                 ts: Date.now()
               };
-              
               setCached(cache.bybit, cacheKey, result);
               return result;
-            } catch (e) {
-              return null;
-            }
+            } catch (e) { return null; }
           }
 
           async function fetchBybitSpotPrice(symbol) {
             const cacheKey = `bybit_spot_${symbol}`;
             const cached = getCached(cache.bybit, cacheKey, TTL.bybit);
             if (cached) return cached;
-            
             try {
               const url = `${BYBIT_BASE}/v5/market/tickers?category=spot&symbol=${symbol}`;
               const response = await fetchWithTimeout(url, {}, 8000);
               if (!response.ok) return null;
-              
               const data = await response.json();
               if (data?.retCode !== 0 || !data?.result?.list?.[0]) return null;
-              
-              const result = {
-                symbol,
-                spotPrice: +data.result.list[0].lastPrice,
-                ts: Date.now()
-              };
-              
+              const result = { symbol, spotPrice: +data.result.list[0].lastPrice, ts: Date.now() };
               setCached(cache.bybit, cacheKey, result);
               return result;
-            } catch (e) {
-              return null;
-            }
+            } catch (e) { return null; }
           }
 
           function calculateBasis(futuresPrice, spotPrice) {
             if (!futuresPrice || !spotPrice || spotPrice <= 0) return { basis: 0, basis_bps: 0 };
             const basis = (futuresPrice - spotPrice) / spotPrice;
-            return {
-              basis,
-              basis_bps: Math.round(basis * 10000)
-            };
+            return { basis, basis_bps: Math.round(basis * 10000) };
           }
 
           async function fetchGoldenMetricsWithSpread(symbol) {
@@ -757,18 +560,14 @@ jobs:
                 fetchBybitOIHist(symbol),
                 fetchBybitSpotPrice(symbol)
               ]);
-              
               if (!kline) return null;
-              
               const basisInfo = calculateBasis(funding?.markPrice, spot?.spotPrice);
-              
               let spread_bps = 999;
               let mid = funding?.markPrice || kline.lastClose || 0;
               if (funding?.bid && funding?.ask && funding.bid > 0) {
                 mid = (funding.bid + funding.ask) / 2;
                 spread_bps = Math.round(((funding.ask - funding.bid) / mid) * 10000);
               }
-              
               return {
                 symbol,
                 vol_5m_pct: kline.vol5mPct || 0,
@@ -777,22 +576,15 @@ jobs:
                 momentum_5m: kline.momentum5m || 0,
                 funding_rate: Math.abs(funding?.lastFundingRate || 0),
                 funding_rate_raw: funding?.lastFundingRate || 0,
-                oi_delta_pct: Math.max(oiHist?.oiDelta1hPct || 0, oiHist?.oiDelta2hPct || 0),
-                oi_delta_1h_pct: oiHist?.oiDelta1hPct || 0,
-                oi_delta_2h_pct: oiHist?.oiDelta2hPct || 0,
-                current_oi_usd: oiHist?.currentOI_USD || 0,
+                oi_delta_pct: oiHist?.oiDelta1hPct || 0,
                 volume_5m_usd: kline.volume5mUSD || 0,
                 mark_price: mid,
                 spot_price: spot?.spotPrice || 0,
                 basis_bps: basisInfo.basis_bps,
                 spread_bps,
-                bid: funding?.bid || 0,
-                ask: funding?.ask || 0,
                 ts: Date.now()
               };
-            } catch (e) {
-              return null;
-            }
+            } catch (e) { return null; }
           }
           
           function calculateHedgeConfidence(metrics) {
@@ -814,21 +606,13 @@ jobs:
               WEIGHT_OI_DELTA * oiNorm +
               WEIGHT_VOLUME * volUsdNorm;
             
-            const confidence = Math.round(rawScore * 100);
-            return clamp(confidence, 0, 100);
+            return clamp(Math.round(rawScore * 100), 0, 100);
           }
 
+          // ---------- State (Gist) Stub / Handlers ----------
           async function loadState(){
             const token=process.env.GIST_TOKEN, id=process.env.GIST_ID;
-            const init={ v:"bybit-hedge-7.0",
-              run_counter: 0,
-              cooldown:{}, cooldown_side:{}, pending:[], equity:[], closed:[],
-              mr_lockout:{}, sym_stats:{}, sym_stats_real:{}, calibCoeffs:{}, lastReconcileTs:0,
-              calibration_holdout:[],
-              learned_trade_keys: [],
-              calib_symbol_counts: {},
-              calib_last_version: CALIB_VERSION
-            };
+            const init={ v:"bybit-hedge-7.0", run_counter: 0, cooldown:{}, pending:[], closed:[], equity:{} };
             if(!token||!id) return { state:init, persist:null };
             try{
               const r=await fetchWithTimeout(`https://api.github.com/gists/${id}`,{
@@ -839,335 +623,54 @@ jobs:
               const g=await r.json();
               const c=g.files?.["state.json"]?.content;
               const s=c?JSON.parse(c):init;
-              if(!s.cooldown)s.cooldown={};
-              if(!s.cooldown_side)s.cooldown_side={};
-              if(!Array.isArray(s.pending))s.pending=[];
-              if(!Array.isArray(s.closed))s.closed=[];
-              if(!Array.isArray(s.equity))s.equity=[];
-              if(!s.mr_lockout)s.mr_lockout={};
-              if(!s.sym_stats)s.sym_stats={};
-              if(!s.sym_stats_real)s.sym_stats_real={};
-              if(!s.calibCoeffs)s.calibCoeffs={};
-              if(!Array.isArray(s.calibration_holdout))s.calibration_holdout=[];
-              if(!s.lastReconcileTs)s.lastReconcileTs=0;
-              if (!Array.isArray(s.learned_trade_keys)) s.learned_trade_keys = [];
-              if (!s.calib_symbol_counts) s.calib_symbol_counts = {};
-              if (s.run_counter == null) s.run_counter = 0;
-              if (s.calib_last_version !== CALIB_VERSION) {
-                log(`🔄 Calibration version change: ${s.calib_last_version} → ${CALIB_VERSION}`);
-                s.calibCoeffs = {};
-                s.calib_last_version = CALIB_VERSION;
-              }
               return { state:s, persist:{ id, token, etag } };
-            }catch(e){ log("loadState warn", e?.message||e); return { state:init, persist:null }; }
-          }
-          
-          function mergeStates(remote, local) {
-            const merged = { ...remote };
-            merged.run_counter = Math.max(local.run_counter || 0, remote.run_counter || 0);
-            const remoteKeys = Array.isArray(remote.learned_trade_keys) ? remote.learned_trade_keys : [];
-            const localKeys = Array.isArray(local.learned_trade_keys) ? local.learned_trade_keys : [];
-            
-            const localSet = new Set(localKeys);
-            const uniqueRemote = remoteKeys.filter(k => !localSet.has(k));
-            merged.learned_trade_keys = [...uniqueRemote, ...localKeys].slice(-2000);
-            const rCounts = remote.calib_symbol_counts || {};
-            const lCounts = local.calib_symbol_counts || {};
-            const allCountKeys = new Set([...Object.keys(rCounts), ...Object.keys(lCounts)]);
-            const mergedCounts = {};
-            for (const k of allCountKeys) {
-              mergedCounts[k] = (rCounts[k] || 0) + (lCounts[k] || 0);
-            }
-            merged.calib_symbol_counts = mergedCounts;
-            const dropSet = new Set((local.__drop_pending_cids || []).map(x => String(x).trim()).filter(Boolean));
-            const id = (p) => String(p?.client_order_id || p?.clientOrderId || p?.idea_id || "").trim();
-            const remotePending = (remote.pending || []).filter(p => !dropSet.has(id(p)));
-            const remoteIds = new Set(remotePending.map(id));
-            const newLocalPending = (local.pending || []).filter(p => {
-              const k = id(p);
-              return k && !remoteIds.has(k);
-            });
-            merged.pending = [...remotePending, ...newLocalPending];
-            merged.equity = Array.isArray(remote.equity) ? remote.equity : [];
-            merged.sym_stats_real = remote.sym_stats_real || {};
-            merged.sym_stats = remote.sym_stats || {};
-            merged.lastReconcileTs = remote.lastReconcileTs || 0;
-            if ('fees' in remote) merged.fees = remote.fees;
-            merged.cooldown = local.cooldown || {};
-            merged.cooldown_side = local.cooldown_side || {};
-            merged.mr_lockout = local.mr_lockout || {};
-            merged.calibCoeffs = {};
-            const allKeys = new Set([
-              ...Object.keys(remote.calibCoeffs || {}),
-              ...Object.keys(local.calibCoeffs || {})
-            ]);
-            
-            for (const key of allKeys) {
-              const r = remote.calibCoeffs?.[key];
-              const l = local.calibCoeffs?.[key];
-              
-              if (!r) merged.calibCoeffs[key] = l;
-              else if (!l) merged.calibCoeffs[key] = r;
-              else {
-                const newer = ((r.n||0) >= (l.n||0)) ? r : l;
-                const older = ((r.n||0) >= (l.n||0)) ? l : r;
-                
-                merged.calibCoeffs[key] = {
-                  ...newer,
-                  recent_errors: [...(newer.recent_errors || []), ...(older.recent_errors || [])].slice(-CALIB_ERROR_WINDOW),
-                  recent_predictions: [...(newer.recent_predictions || []), ...(older.recent_predictions || [])].slice(-100)
-                };
-              }
-            }
-            
-            const keyClosed = (c) => {
-              const cid = c?.trade_details?.client_order_id || c.client_order_id || c.idea_id || "";
-              const tx  = c?.ts_exit_ms || c?.exit_ts_ms || "";
-              return `${cid}|${tx}`;
-            };
-            const localClosedMap = new Map((local.closed||[]).map(c => [keyClosed(c), c]));
-            merged.closed = (remote.closed || []).map(rc => {
-              const lc = localClosedMap.get(keyClosed(rc));
-              if (!lc) return rc;
-              const learned = Boolean(rc.learned || lc.learned);
-              const learned_at_ts = learned ? (rc.learned_at_ts || lc.learned_at_ts || Date.now()) : undefined;
-              return { ...rc, learned, learned_at_ts };
-            });
-            
-            merged.version_ts = Date.now();
-            return merged;
+            }catch(e){ return { state:init, persist:null }; }
           }
 
-          async function saveState(persist, state, auditOut, retries=2, blindFallback=true) {
-            if (!persist) { log("WARN: No persist—skipping Gist save."); return; }
-            const gistUrl = `https://api.github.com/gists/${persist.id}`;
-            const mkFiles = (s) => ({ "state.json": { content: JSON.stringify(s) } });
-            const wipeToEmpty = state && Object.keys(state).length === 1 && state.run_counter === 0;
-            async function patch(files, etag) {
-              const headers = {
-                Authorization: `Bearer ${persist.token}`,
-                "Accept": "application/vnd.github+json",
-                "Content-Type": "application/json",
-                "User-Agent": UA
-              };
-              if (etag) headers["If-Match"] = etag;
-              return await fetchWithTimeout(gistUrl, {
+          async function saveState(persist, state) {
+            if (!persist) return;
+            try {
+              await fetchWithTimeout(`https://api.github.com/gists/${persist.id}`, {
                 method: "PATCH",
-                headers,
-                body: JSON.stringify({ files })
+                headers: {
+                  Authorization: `Bearer ${persist.token}`,
+                  "Accept": "application/vnd.github+json",
+                  "Content-Type": "application/json",
+                  "User-Agent": UA
+                },
+                body: JSON.stringify({ files: { "state.json": { content: JSON.stringify(state) } } })
               }, 15000);
-            }
-            let toSave = state;
-            let etag = persist.etag || null;
-            for (let attempt = 0; attempt <= retries; attempt++) {
-              const r = await patch(mkFiles(toSave), etag);
-              if (r.ok) {
-                const newEtag = r.headers.get("etag");
-                persist.etag = newEtag || persist.etag;
-                return;
-              }
-              if (r.status === 429) {
-                const ra = Number(r.headers.get("retry-after") || 2);
-                await sleep(ra * 1000);
-                continue;
-              }
-              if (r.status === 412) {
-                if (wipeToEmpty) break;
-                const r2 = await fetchWithTimeout(gistUrl, {
-                  headers: {
-                    Authorization: `Bearer ${persist.token}`,
-                    "Accept": "application/vnd.github+json",
-                    "User-Agent": UA
-                  }
-                }, 12000);
-                if (!r2.ok) break;
-                const remoteEtag = r2.headers.get("etag");
-                const remoteGist = await r2.json();
-                const remoteContent = remoteGist.files?.["state.json"]?.content;
-                const remoteState = remoteContent ? JSON.parse(remoteContent) : {};
-                toSave = mergeStates(remoteState, state);
-                etag = remoteEtag || null;
-                await sleep(250 + Math.floor(Math.random()*250));
-                continue;
-              }
-              break;
-            }
-            if (blindFallback) {
-              if (!wipeToEmpty) {
-                try {
-                    const r2 = await fetchWithTimeout(gistUrl, {
-                      headers: {
-                        Authorization: `Bearer ${persist.token}`,
-                        "Accept": "application/vnd.github+json",
-                        "User-Agent": UA
-                      }
-                    }, 12000);
-                    if (r2.ok) {
-                      const remoteGist = await r2.json();
-                      const remoteContent = remoteGist.files?.["state.json"]?.content;
-                      const remoteState = remoteContent ? JSON.parse(remoteContent) : {};
-                      toSave = mergeStates(remoteState, state);
-                    }
-                } catch (e) {}
-              } else {
-                toSave = { run_counter: 0 };
-              }
-              
-              const r3 = await patch(mkFiles(toSave), null);
-              if (r3.ok) {
-                const newEtag = r3.headers.get("etag");
-                persist.etag = newEtag || persist.etag;
-              }
-            }
-          }
-          
-          const regFromKey = (k) => k?.includes("regime:trend") ? "trend" : k?.includes("regime:meanrevert") ? "meanrevert" : null;
-          
-          function cleanExpiredCooldowns(state) {
-            const now = Date.now();
-            if (state.cooldown) {
-              for (const [base, ts] of Object.entries(state.cooldown)) {
-                if (now - ts >= COOLDOWN_MS) delete state.cooldown[base];
-              }
-            }
-            if (state.cooldown_side) {
-              for (const [base, obj] of Object.entries(state.cooldown_side)) {
-                if (now - (obj.ts_ms || 0) >= COOLDOWN_MS) delete state.cooldown_side[base];
-              }
-            }
-            if (state.mr_lockout) {
-              for (const [sym, expiry] of Object.entries(state.mr_lockout)) {
-                if (now >= expiry) delete state.mr_lockout[sym];
-              }
-            }
+            } catch (e) {}
           }
 
-          function cleanExpiredClosedTrades(state) {
-            const MAX_CLOSED_TRADES = 10;
-            if (!Array.isArray(state.closed)) { state.closed = []; return; }
-            if (state.closed.length <= MAX_CLOSED_TRADES) return;
-            state.closed.sort((a, b) => (b.ts_exit_ms || b.exit_ts_ms || 0) - (a.ts_exit_ms || a.exit_ts_ms || 0));
-            state.closed = state.closed.slice(0, MAX_CLOSED_TRADES);
-          }
-
-          const getCoeffs = (state, side, regime) => {
-            const key = `${side}_${regime}`;
-            if (!state.calibCoeffs) state.calibCoeffs = {};
-            if (!state.calibCoeffs[key]) return null;
-            return state.calibCoeffs[key];
-          };
-
-          function learnFromGistRealFills(state){
-            if (!Array.isArray(state.learned_trade_keys)) state.learned_trade_keys = [];
-            const learnedSet = new Set(state.learned_trade_keys);
-            if (!state.calib_symbol_counts) state.calib_symbol_counts = {};
-            
-            const learnable = (state.closed || []).filter(c =>
-              c.reconciliation === "exchange_trade_history" &&
-              !c.learned &&
-              c.p_raw != null &&
-              isFinite(c.p_raw) &&
-              c.p_raw > 0.01 && c.p_raw < 0.99
-            );
-            
-            if (learnable.length === 0) return;
-            for (const c of learnable) {
-              const reg = c.regime || regFromKey(c.calib_key);
-              if (!reg || !c.side) continue;
-              const cid = c.client_order_id || c.trade_details?.client_order_id || "";
-              const sym = c.symbolFull || c.symbol || "UNK";
-              const side = c.side || "?";
-              const exit = c.exit_reason || "";
-              const tEntry = Math.floor((c.ts_entry_ms || c.entry_ts_ms || 0) / 1000);
-              const tExit = Math.floor((c.ts_exit_ms || c.exit_ts_ms || 0) / 1000);
-              
-              const learn_key = crypto.createHash('sha256')
-                .update(`${cid}|${sym}|${side}|${tEntry}|${tExit}|${exit}`)
-                .digest('hex')
-                .slice(0, 32);
-              
-              if (learnedSet.has(learn_key)) continue;
-              learnedSet.add(learn_key);
-              c.learned = true;
-              c.learned_at_ts = Date.now();
-            }
-            state.learned_trade_keys = Array.from(learnedSet).slice(-2000);
-          }
-          
-          function validateCalibration(state) { return {}; }
-          function buildAuditOutputs(state){ return { closedAudit:"", disagreements:"", tradesCsv:"" }; }
-
-          // ---------- Main ----------
-          let reason="ok", selectionTier="confidence";
+          // ---------- Main Execution ----------
+          let reason="ok";
           let realPicks = [];
-          try{
+          try {
             const { state, persist } = await loadState();
             state.run_counter = (state.run_counter || 0) + 1;
             log(`🔄 Run ${state.run_counter}/3`);
-            const SHOULD_WIPE = (state.run_counter >= 3);
-            if (SHOULD_WIPE) {
-              log("🗑️ RUN 3: WIPE GIST AND RESTART FRESH");
-              await saveState(persist, { run_counter: 0 }, {}, 2, true);
-              state.v = "bybit-hedge-7.0";
+            
+            if (state.run_counter >= 3) {
+              log("🗑️ RUN 3: Resetting Gist counter");
               state.run_counter = 1;
               state.cooldown = {};
-              state.cooldown_side = {};
               state.pending = [];
-              state.equity = [];
-              state.closed = [];
-              state.mr_lockout = {};
-              state.sym_stats = {};
-              state.sym_stats_real = {};
-              state.calibCoeffs = {};
-              state.lastReconcileTs = 0;
-              state.calibration_holdout = [];
-              state.learned_trade_keys = [];
-              state.calib_symbol_counts = {};
-              state.calib_last_version = CALIB_VERSION;
             }
-            learnFromGistRealFills(state);
-            cleanExpiredCooldowns(state);
-            cleanExpiredClosedTrades(state);
-            
-            const preserved = {
-              v: state.v || "bybit-hedge-7.0",
-              run_counter: state.run_counter || 0,
-              cooldown: state.cooldown || {},
-              cooldown_side: state.cooldown_side || {},
-              mr_lockout: state.mr_lockout || {},
-              calibCoeffs: state.calibCoeffs || {},
-              learned_trade_keys: state.learned_trade_keys || [],
-              calib_symbol_counts: state.calib_symbol_counts || {},
-              calib_last_version: state.calib_last_version || CALIB_VERSION,
-              pending: [],
-              closed: state.closed || [],
-              equity: state.equity || [],
-              sym_stats_real: state.sym_stats_real || {},
-              sym_stats: {},
-              calibration_holdout: [],
-              lastReconcileTs: 0
-            };
-            Object.assign(state, preserved);
-            
-            if(!todOK) reason="tod_gate";
             
             log("📡 Fetching Bybit universe...");
             const bybitSymbols = await fetchBybitFuturesSymbols();
-            if (!bybitSymbols || bybitSymbols.length === 0) {
-              reason = "no_bybit_symbols";
-              throw new Error("No Bybit symbols available");
-            }
-            
-            log("📊 Fetching golden metrics for eligible symbols...");
-            const BATCH_SIZE = 15;
-            const BATCH_DELAY = 300;
-            const allMetrics = [];
-            
+            if (!bybitSymbols || bybitSymbols.length === 0) throw new Error("No Bybit symbols found");
+
             const eligibleSymbols = bybitSymbols.filter(sym => {
               const lastTs = state.cooldown?.[sym.base] || 0;
               return !lastTs || (Date.now() - lastTs) >= COOLDOWN_MS;
             });
-            
+
+            log(`📊 Fetching golden metrics for ${eligibleSymbols.length} eligible symbols...`);
+            const BATCH_SIZE = 15;
+            const allMetrics = [];
+
             for (let i = 0; i < eligibleSymbols.length; i += BATCH_SIZE) {
               const batch = eligibleSymbols.slice(i, i + BATCH_SIZE);
               const batchResults = await Promise.all(
@@ -1183,22 +686,21 @@ jobs:
                   } catch (e) { return null; }
                 })
               );
-              
               for (const r of batchResults) {
                 if (r && r.mark_price > 0) allMetrics.push(r);
               }
-              if (i + BATCH_SIZE < eligibleSymbols.length) await sleep(BATCH_DELAY);
+              if (i + BATCH_SIZE < eligibleSymbols.length) await sleep(250);
             }
-            
+
             allMetrics.sort((a, b) => b.hedge_confidence - a.hedge_confidence);
             const topCandidates = allMetrics.slice(0, 10);
-            
             const TARGET_TOP_N = Math.max(1, TOP_N || 3);
             let selected = [];
+
             for (const cand of topCandidates) {
               if (selected.length >= TARGET_TOP_N) break;
               if (selected.some(s => s.base === cand.base)) continue;
-              
+
               const side = cand.funding_rate_raw > 0 ? "short" : "long";
               const atr_bps = Math.round(cand.vol_5m_pct * 100);
               const tp_bps = Math.max(30, Math.round(atr_bps * 0.9));
@@ -1206,9 +708,9 @@ jobs:
               const cost_bps = COST_BPS + Math.round(cand.spread_bps / 2);
               const p_win = 0.50 + 0.15 * Math.tanh(cand.vol_5m_pct / 3);
               const ev_bps = Math.round(p_win * tp_bps - (1 - p_win) * sl_bps - cost_bps);
-              
+
               if (ev_bps < 0) continue;
-              
+
               selected.push({
                 symbol: cand.symbol,
                 base: cand.base,
@@ -1226,79 +728,38 @@ jobs:
                 ev_bps,
                 exp_lcb_bps: ev_bps,
                 regime: "hedge",
-                style: "hedge",
-                vol_5m_pct: cand.vol_5m_pct,
-                momentum_5m: cand.momentum_5m,
-                prev_candle_change_pct: cand.prev_candle_change_pct,
-                last_candle_change_pct: cand.last_candle_change_pct,
-                funding_rate: cand.funding_rate,
-                funding_rate_raw: cand.funding_rate_raw,
-                oi_delta_pct: cand.oi_delta_pct,
-                volume_5m_usd: cand.volume_5m_usd,
-                basis_bps: cand.basis_bps,
-                current_oi_usd: cand.current_oi_usd,
-                spot_price: cand.spot_price,
                 confidence: cand.hedge_confidence,
-                hedge_confidence: cand.hedge_confidence,
-                hold_sec: 3600,
-                reasons: reasonBuilder({
-                  vol_5m_pct: cand.vol_5m_pct,
-                  momentum_5m: cand.momentum_5m,
-                  spread_bps: cand.spread_bps,
-                  funding_rate: cand.funding_rate,
-                  oi_delta_pct: cand.oi_delta_pct,
-                  volume_5m_usd: cand.volume_5m_usd,
-                  basis_bps: cand.basis_bps,
-                }),
-                ret5: []
+                reasons: reasonBuilder(cand)
               });
             }
-            
+
             const flipped = selected.map(orig => ({
               ...orig,
               side: orig.side === "long" ? "short" : "long",
-              flipped: true,
-              original_idea_id: orig.symbol + "_" + orig.side
+              flipped: true
             }));
-            
+
             const selectedWithFlipped = [...selected, ...flipped];
             const wEv = softmax(selectedWithFlipped.map(x => x.exp_lcb_bps), 20);
-            
-            let picksV2 = selectedWithFlipped.map((x, i) => {
+
+            let picks = selectedWithFlipped.map((x, i) => {
               const mid = x.mark_price;
-              let entry_limit = null, tp_abs = null, sl_abs = null;
-              if (mid != null) {
-                const slF = x.sl_bps / 10000, tpF = x.tp_bps / 10000;
-                if (x.side === "long") {
-                  entry_limit = mid * (1 - Math.max(0.001, slF * 0.5));
-                  tp_abs = entry_limit * (1 + tpF);
-                  sl_abs = entry_limit * (1 - slF);
-                } else {
-                  entry_limit = mid * (1 + slF);
-                  tp_abs = entry_limit * (1 - tpF);
-                  sl_abs = entry_limit * (1 + slF);
-                }
-              }
-              const idea_id = uuidv4();
-              const client_order_id = mkClientOrderId("byh");
-              const ttl = clamp(Math.round((x.hold_sec || 3600) + i * 12), TTL_MIN, TTL_MAX);
-              const size_bps = (Number(process.env.FORCE_SIZE_BPS || "0") > 0)
-                ? Math.round(Number(process.env.FORCE_SIZE_BPS))
-                : (x.sl_bps > 0 ? Math.min(220, Math.round((wEv[i] * TARGET_PORT_RISK_BPS / x.sl_bps) * 100)) : 0);
+              const slF = x.sl_bps / 10000, tpF = x.tp_bps / 10000;
+              const entry_limit = x.side === "long" ? mid * (1 - Math.max(0.001, slF * 0.5)) : mid * (1 + slF);
+              const tp_abs = x.side === "long" ? entry_limit * (1 + tpF) : entry_limit * (1 - tpF);
+              const sl_abs = x.side === "long" ? entry_limit * (1 - slF) : entry_limit * (1 + slF);
+
               return {
-                idea_id, client_order_id,
+                idea_id: uuidv4(),
+                client_order_id: mkClientOrderId("byh"),
                 symbol: x.base,
                 symbol_full: x.symbol,
-                symbolFull: x.symbol,
                 quote: x.quote,
                 side: x.side,
                 rank: i + 1,
-                target_exchange: TARGET_EXCHANGE,
-                market_type: MARKET_TYPE,
-                margin_mode: MARGIN_MODE,
-                leverage: LEVERAGE,
-                entry_policy: "maker_join",
-                exec: { exec: "post_only" },
+                entry_policy: "smart_swing_limit",
+                entry_type: "limit",
+                activation: "on_fill",
                 entry_mid: mid,
                 entry_limit,
                 tp_abs,
@@ -1314,142 +775,35 @@ jobs:
                 p_raw: x.p_raw,
                 calib_key: `side:${x.side}|regime:${x.regime}`,
                 regime: x.regime,
-                ttl_sec: ttl,
-                size_bps,
+                ttl_sec: 3600,
+                size_bps: Math.min(220, Math.round((wEv[i] * TARGET_PORT_RISK_BPS / x.sl_bps) * 100)),
                 predicted: {
                   ts_ms: Date.now(),
                   p_cal: x.p_lcb,
-                  ev_bps: x.exp_lcb_bps ?? x.exp_bps,
+                  ev_bps: x.ev_bps,
                   confidence_score: x.confidence,
-                  flipped: x.flipped || false,
-                  vol_5m_pct: x.vol_5m_pct,
-                  momentum_5m: x.momentum_5m,
-                  prev_candle_change_pct: x.prev_candle_change_pct,
-                  last_candle_change_pct: x.last_candle_change_pct,
-                  funding_rate: x.funding_rate,
-                  oi_delta_pct: x.oi_delta_pct,
-                  volume_5m_usd: x.volume_5m_usd,
-                  basis_bps: x.basis_bps,
-                  hedge_confidence: x.hedge_confidence,
-                  spread_bps: x.spread_bps
+                  flipped: x.flipped || false
                 },
                 confidence: x.confidence,
                 reasons: x.reasons,
-                reasons_text: (x.reasons || []).slice(0, 3).map(r => `${r.factor}:${r.value}(${r.contribution >= 0 ? "+" : ""}${r.contribution})`),
-                hedge_metrics: {
-                  vol_5m_pct: x.vol_5m_pct,
-                  momentum_5m: x.momentum_5m,
-                  prev_candle_change_pct: x.prev_candle_change_pct,
-                  last_candle_change_pct: x.last_candle_change_pct,
-                  spread_bps: x.spread_bps,
-                  funding_rate_raw: x.funding_rate_raw,
-                  oi_delta_pct: x.oi_delta_pct,
-                  volume_5m_usd: x.volume_5m_usd,
-                  basis_bps: x.basis_bps,
-                  mark_price: x.mark_price,
-                  spot_price: x.spot_price,
-                  current_oi_usd: x.current_oi_usd
-                }
+                reasons_text: (x.reasons || []).slice(0, 3).map(r => `${r.factor}:${r.value}`)
               };
             });
-            
-            const toV1Compat = (pv2) => ({
-              idea_id: pv2.idea_id,
-              client_order_id: pv2.client_order_id,
-              symbol: pv2.symbol,
-              symbol_full: pv2.symbol_full,
-              quote: pv2.quote,
-              side: pv2.side,
-              rank: pv2.rank,
-              entry_policy: "smart_swing_limit",
-              entry_type: "limit",
-              activation: "on_fill",
-              entry_mid: pv2.entry_mid,
-              entry_limit: pv2.entry_limit,
-              tp_abs: pv2.tp_abs,
-              sl_abs: pv2.sl_abs,
-              tp_bps: pv2.tp_bps,
-              sl_bps: pv2.sl_bps,
-              rrr: pv2.rrr,
-              exp_lcb_bps: pv2.exp_lcb_bps,
-              ev_bps: pv2.ev_bps,
-              cost_bps: pv2.cost_bps,
-              p_win: pv2.p_lcb,
-              p_lcb: pv2.p_lcb,
-              p_raw: pv2.p_raw,
-              calib_key: pv2.calib_key,
-              regime: pv2.regime,
-              ttl_sec: pv2.ttl_sec,
-              size_bps: pv2.size_bps,
-              predicted: {
-                ...pv2.predicted,
-                meta: {
-                  strategy: STRATEGY_NAME,
-                  model_version: MODEL_VERSION,
-                  schema_version: SCHEMA_VERSION,
-                  git_sha: GIT_SHA,
-                  config_hash: CONFIG_HASH,
-                  futures_hint: {
-                    target_exchange: pv2.target_exchange,
-                    market_type: pv2.market_type,
-                    margin_mode: pv2.margin_mode,
-                    leverage: pv2.leverage,
-                    entry_policy_override: pv2.entry_policy,
-                    exec: pv2.exec
-                  }
-                }
-              },
-              confidence: pv2.confidence,
-              reasons: pv2.reasons,
-              reasons_text: pv2.reasons_text,
-              hedge_metrics: pv2.hedge_metrics
-            });
-            let picks = picksV2.map(toV1Compat);
+
             realPicks = picks;
 
             const nowMs = Date.now();
-            const ideasTs = new Date(nowMs).toISOString();
             for (const p of picks) {
               state.cooldown[p.symbol] = nowMs;
-              state.cooldown_side[p.symbol] = { side: p.side, ts_ms: nowMs };
               state.pending.push({
-                ts: ideasTs,
                 ts_ms: nowMs,
-                ttl_ts_ms: nowMs + p.ttl_sec * 1000,
                 symbolFull: p.symbol_full,
-                flipped: p.predicted?.flipped || false,
-                base: p.symbol,
-                quote: p.quote,
                 side: p.side,
-                entry_limit: p.entry_limit,
-                tp_abs: p.tp_abs,
-                sl_abs: p.sl_abs,
-                hold_sec: p.ttl_sec,
-                tp_bps: p.tp_bps,
-                sl_bps: p.sl_bps,
-                cost_bps: p.cost_bps,
-                tier: p.tier || "confidence",
-                p_lcb: p.p_lcb,
-                p_raw: p.p_raw,
-                calib_key: p.calib_key,
-                predicted: p.predicted,
-                regime: p.regime,
-                decision_context: { source: "bybit_linear", golden_metrics: p.hedge_metrics },
-                notional_usd: NOTIONAL,
-                size_bps: p.size_bps,
                 idea_id: p.idea_id,
-                client_order_id: p.client_order_id,
-                hedge_metrics: p.hedge_metrics,
-                status: "planned",
-                entry_ts_ms: null,
-                entry_price: null,
-                qty: null
+                client_order_id: p.client_order_id
               });
             }
-            if (state.pending.length > 550) state.pending = state.pending.slice(-550);
-            
-            const auditOut = buildAuditOutputs(state);
-            await saveState(persist, state, auditOut, 2, true);
+            await saveState(persist, state);
 
             const payload = {
               ts: new Date().toISOString(),
@@ -1459,76 +813,61 @@ jobs:
                 origin: "github_actions",
                 reason,
                 exchange: "bybit_linear",
-                execution_exchange: "bybit_linear",
                 strategy: STRATEGY_NAME,
-                model_version: MODEL_VERSION,
-                schema_version: SCHEMA_VERSION,
-                git_sha: GIT_SHA,
-                config_hash: CONFIG_HASH,
-                counts: { bybit_universe: bybitSymbols.length, metrics_fetched: allMetrics.length, selected: picks.length },
-                tier: selectionTier
+                model_version: MODEL_VERSION
               },
-              top_n: picks.length || 0,
-              ideas: picks || []
+              top_n: picks.length,
+              ideas: picks
             };
-            
-            log(`📤 Pushing ${picks.length} real ideas to ${PUSH_URL}`);
+
+            log(`📤 Pushing ${picks.length} real ideas to ${PUSH_URL}...`);
             try {
               const r = await fetchWithTimeout(PUSH_URL, {
                 method: "POST",
                 headers: { "Content-Type": "application/json", "Authorization": "Bearer " + PUSH_TOKEN },
                 body: JSON.stringify(payload)
               }, 15000);
-              let txt = "";
-              try { txt = await r.text(); } catch { }
-              log("push status", r?.status || "ERR", (txt || "").slice(0, 400));
+              log("Push status:", r?.status || "ERR");
             } catch (e) {
-              log("push failed", e?.message || e);
+              log("Push failed:", e?.message || e);
             }
-            
+
             if (PUSH_URL_V2) {
-              const payloadV2 = {
-                ts: new Date().toISOString(),
-                mode: "normal",
-                source: "external_pusher",
-                meta: { origin: "github_actions_v2_bybit", strategy: "bybit-hedge-ultimate", data_source: "bybit_linear", execution: "bybit_linear" },
-                top_n: picksV2.length,
-                ideas: picksV2
-              };
               try {
                 await fetchWithTimeout(PUSH_URL_V2, {
                   method: "POST",
                   headers: { "Content-Type": "application/json", "Authorization": "Bearer " + PUSH_TOKEN },
-                  body: JSON.stringify(payloadV2)
+                  body: JSON.stringify({ ts: new Date().toISOString(), top_n: picks.length, ideas: picks })
                 }, 15000);
               } catch (e) {}
             }
 
-            // ========== 2 MINUTE POSITION VERIFICATION CHECK ==========
+            // ================================================================
+            //  WORKER 2 POSITION CHECK (2 MINUTES)
+            // ================================================================
             if (picks.length > 0) {
-              log(`⏳ Commencing 2-minute check to ensure executor opened all ${picks.length} positions...`);
-              const allOpened = await verifyAllPositionsOpened(picks, PUSH_URL, PUSH_TOKEN, 120000);
-              if (allOpened) {
-                log("🎉 SUCCESS: Executor opened all positions! Job complete.");
+              log("⏳ Starting 2-minute check on Worker 2 to verify all positions opened...");
+              const ok = await checkWorker2Positions(picks, 120000);
+
+              if (ok) {
+                log("🎉 SUCCESS: Worker 2 has confirmed open positions for all sent ideas. Finishing job.");
               } else {
-                log("❌ FAILED: Executor DID NOT open all positions within 2 minutes!");
-                log("🚨 Triggering next run_X immediately...");
-                await triggerRunX();
+                log("❌ FAILED: Worker 2 did NOT open all sent positions within 2 minutes!");
+                await triggerRunX('worker2_positions_missing_after_2min');
               }
             } else {
-              log("ℹ️ No ideas selected to verify. Finished.");
+              log("ℹ️ No ideas selected to push. Skipping Worker 2 check.");
             }
-            
+
           } catch (e) {
-            log("❌ Execution error:", e?.message || e);
-            log("🚨 Triggering next run_X due to error...");
-            await triggerRunX();
+            log("❌ Pusher error:", e?.message || e);
+            await triggerRunX('pusher_exception_dispatch');
           }
           })();
           NODE
           EXIT_CODE=$?
           set -e
           if [[ $EXIT_CODE -ne 0 ]]; then
-            echo "[gha] Pusher exited with code $EXIT_CODE"
+            echo "[gha] pusher exited with code $EXIT_CODE"
             exit 0
           fi
