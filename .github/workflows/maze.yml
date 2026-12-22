@@ -1,5 +1,4 @@
-0
-name: Trend Analyzer (Simple Entry/Exit v4.9 - Adaptive Reverse & Full Visibility)
+name: Trend Analyzer (Simple Entry/Exit v4.10 - Worker 2 Gate & Full Visibility)
 on:
   repository_dispatch:
     types: [run_X]
@@ -68,7 +67,7 @@ jobs:
           'use strict';
           const crypto = require('crypto');
           const WebSocket = require('ws');
-          const VERSION = '4.9.0';
+          const VERSION = '4.10.0';
           const UA = `trend-analyzer/${VERSION}`;
           const log = (...a) => console.log('[analyzer]', ...a);
           const J = (o, n = 400) => { let s; try { s = JSON.stringify(o); } catch { s = String(o); } return s && s.length > n ? s.slice(0, n) + '…' : s; };
@@ -164,6 +163,32 @@ jobs:
                 await sleep(delayMs * (i + 1));
               }
             }
+          }
+          // ================================================================
+          //  SYMBOL NORMALIZATION & ACTIVE POSITION DETECTOR
+          // ================================================================
+          function sameSymbol(a, b) {
+            if (!a || !b) return false;
+            const clean = s => String(s).toUpperCase().replace(/[^A-Z0-9]/g, '');
+            const s1 = clean(a);
+            const s2 = clean(b);
+            if (s1 === s2) return true;
+            const b1 = s1.endsWith('USDT') ? s1.slice(0, -4) : s1;
+            const b2 = s2.endsWith('USDT') ? s2.slice(0, -4) : s2;
+            return b1 === b2;
+          }
+          function isPositionActive(p) {
+            if (!p) return false;
+            if (p.status && String(p.status).toLowerCase() === 'closed') return false;
+            const numKeys = ['size', 'positionAmt', 'qty', 'amount', 'notional', 'contracts'];
+            for (const k of numKeys) {
+              const v = p[k];
+              if (v !== undefined && v !== null && v !== '' && Number.isFinite(+v)) {
+                if (Math.abs(+v) > 0) return true;
+              }
+            }
+            if (p.symbol && (p.isOpen === true || p.status === 'open' || p.status === 'ACTIVE')) return true;
+            return false;
           }
           // ================================================================
           //  EXCHANGE TIME SYNC
@@ -370,7 +395,7 @@ jobs:
               if (!t.symbol) { noSym++; continue; }
               const entryPrice = +t.entryPrice || 0;
               const exitPrice  = +t.exitPrice  || 0;
-              const closedAt   = +t.time || 0;
+              const closedAt   = +t.time || +t.closedAt || +t.updatedTime || 0;
               if (!(entryPrice > 0 && exitPrice > 0 && closedAt > 0)) { badFields++; continue; }
               if (!bySymbol[t.symbol]) bySymbol[t.symbol] = [];
               bySymbol[t.symbol].push({ entryPrice, exitPrice, closedAt });
@@ -540,6 +565,7 @@ jobs:
           log('==================================================');
           step('STEP 0: Configuration');
           log(`  WORKER_MODE        = ${WORKER_MODE}   (raw="${process.env.WORKER_MODE || ''}") useW1=${USE_W1} useW2=${USE_W2}`);
+          log(`  WORKER_URL_2       = ${WORKER_URL_2 ? 'Configured' : '(none)'}`);
           log(`  LIVE_SOURCE        = ${LIVE_MODE ? 'ON' : 'OFF'}   (raw="${process.env.LIVE_SOURCE || ''}", default on)`);
           log(`  PAIR_GATE          = ${IS_PAIR_GATE ? 'ON' : 'OFF'}   (raw="${process.env.PAIR_GATE || ''}") ${LIVE_MODE ? '' : '[ignored: LIVE_SOURCE off]'}`);
           log(`  HEDGE              = ${IS_HEDGE ? 'ON' : 'OFF'}   (raw="${process.env.HEDGE || ''}")`);
@@ -553,7 +579,6 @@ jobs:
           log(`  TP_BPS=${TP_BPS_CFG} SL_BPS=${SL_BPS_CFG} MAX_SL_BPS=${MAX_SL_BPS} MIN_MOVE_BPS=${MIN_MOVE_BPS} NOTIONAL=${NOTIONAL}`);
           log(`  PNL_LIMIT=${PNL_LIMIT} cooldown=${TTL_SEC}s pollMs=${POLL_MS} wsStaleMs=${WS_STALE_MS} debounceTicks=${DEBOUNCE_TICKS} (1 strike max per ${WS_STRIKE_GAP_MS}ms) restFallbackTicks=${REST_FALLBACK_TICKS}`);
           log(`  Worker2 URL configured: ${WORKER_URL_2 ? 'yes' : 'no'} | Push configured: ${PUSH_URL && PUSH_TOKEN ? 'yes' : 'no'} | Binance REST: ${BINANCE_PUBLIC} | Binance WS base: ${BINANCE_WS_BASE}`);
-          log(`  Flow: ${LIVE_MODE ? `LIVE positions of worker 1 ${IS_PAIR_GATE ? '+ PAIR GATE (closed opposite leg & live pnl > 0 & live pnl > closed pnl)' : '(no gate)'} -> score -> watch -> guard -> cooldown -> topN` : 'ORIGINAL trend scan (+ fallback to worker 1)'}`);
           step('STEP 0b: Exchange time sync + previous gist');
           await syncServerTime();
           const prev = await readAnalysisGist();
@@ -565,7 +590,7 @@ jobs:
             const ageS = Math.round((Date.now() - pushedPrev[k]) / 1000);
             log(`  cooldown key ${k}: pushed ${ageS}s ago -> ${ageS < TTL_SEC ? `ACTIVE (${TTL_SEC - ageS}s left)` : 'expired'}`);
           }
-          step('STEP 1: Fetch worker data');
+          step('STEP 1: Fetch worker 1 data');
           let pnlData = [];
           let stateData = {};
           const NEED_W1_PNL = USE_W1 || LIVE_MODE;
@@ -621,24 +646,78 @@ jobs:
             isReverseActive = IS_REVERSE_MANUAL;
             log(`[adaptive-reverse] OFF -> Manual REVERSE mode active (${isReverseActive ? 'ON' : 'OFF'})`);
           }
+
+          // ================================================================
+          //  STEP 1c: WORKER 2 GATEKEEPER (LIVE POSITIONS & LAST CLOSED TRADE)
+          // ================================================================
+          step('STEP 1c: Worker 2 gatekeeper checks (live positions & last closed trade)');
+          let w2Positions = [];
+          let w2OpenSyms = new Set();
+          let w2HasLivePositions = false;
+          let w2LastClosedTrade = null;
+          let w2LastClosedSymbol = null;
+          let w2LastClosedTime = null;
           let pnlData2 = [];
-          if (USE_W2) {
-            if (WORKER_URL_2) {
-              log(`GET ${WORKER_URL_2}/pnl`);
-              try {
-                const raw2 = await fetchRetry(`${WORKER_URL_2}/pnl`);
-                pnlData2 = Array.isArray(raw2?.trades) ? raw2.trades : [];
-                log(`Worker 2: fetched ${pnlData2.length} closed trades`);
-                if (pnlData2[0]) log(`  W2 /pnl FIRST item raw: ${J(pnlData2[0], 400)}`);
-              } catch (e) {
-                log('WARN: Worker 2 /pnl unreachable:', e?.message);
-              }
-            } else {
-              log('Worker 2: WORKER_URL_2 not configured.');
-            }
+          let w2StateData = {};
+
+          if (!WORKER_URL_2) {
+            log('[worker2-gate] WORKER_URL_2 not configured — skipping Worker 2 gatekeeper checks.');
           } else {
-            log('Worker 2 trades: skipped (WORKER_MODE=1)');
+            log(`[worker2-gate] Inspecting Worker 2 at: ${WORKER_URL_2}`);
+            // 1. Live positions check on Worker 2
+            try {
+              log(`GET ${WORKER_URL_2}/json`);
+              w2StateData = await fetchRetry(`${WORKER_URL_2}/json`);
+              const rawPos2 = Array.isArray(w2StateData?.positions) ? w2StateData.positions
+                            : Array.isArray(w2StateData?.openPositions) ? w2StateData.openPositions
+                            : Array.isArray(w2StateData?.data?.positions) ? w2StateData.data.positions
+                            : [];
+              w2Positions = rawPos2.filter(p => isPositionActive(p));
+              w2OpenSyms = new Set(w2Positions.map(p => p.symbol).filter(Boolean));
+              w2HasLivePositions = w2Positions.length > 0;
+              log(`[worker2-gate] Worker 2 raw positions count = ${rawPos2.length}, active positions count = ${w2Positions.length}`);
+              if (w2HasLivePositions) {
+                log(`[worker2-gate] ⚠️ LIVE ACTIVE POSITION(S) FOUND ON WORKER 2:`);
+                for (const wp of w2Positions) {
+                  const si = posSideInfo(wp);
+                  const sz = pickNum(wp, ['size', 'positionAmt', 'qty', 'amount', 'notional']).value ?? 'n/a';
+                  log(`    - ${wp.symbol} side=${si.side || '?'} [${si.via}] size=${sz} raw=${J(wp, 250)}`);
+                }
+                log(`[worker2-gate] ⛔ GATE TRIGGERED: Worker 2 has live active position(s) -> MUST SEND NO IDEAS.`);
+              } else {
+                log(`[worker2-gate] ✅ Worker 2 has NO active live positions -> PASS (proceeding with current behavior).`);
+              }
+            } catch (e) {
+              log(`[worker2-gate] WARN: Could not fetch Worker 2 /json: ${e?.message}`);
+            }
+
+            // 2. Closed trades check on Worker 2 (identify last closed trade)
+            try {
+              log(`GET ${WORKER_URL_2}/pnl`);
+              const raw2 = await fetchRetry(`${WORKER_URL_2}/pnl`);
+              pnlData2 = Array.isArray(raw2?.trades) ? raw2.trades
+                       : (Array.isArray(raw2) ? raw2 : (raw2?.items || raw2?.data || raw2?.closedPnl || []));
+              log(`[worker2-gate] Worker 2: fetched ${pnlData2.length} closed trades`);
+              if (pnlData2.length > 0) {
+                const tradesWithTime = pnlData2.filter(t => t && t.symbol).map(t => {
+                  const ms = toMs(+t.closedAt || +t.updatedTime || +t.time || +t.timestamp || +t.exitTime || 0);
+                  return { trade: t, time: ms };
+                });
+                tradesWithTime.sort((a, b) => b.time - a.time);
+                if (tradesWithTime.length > 0) {
+                  w2LastClosedTrade = tradesWithTime[0].trade;
+                  w2LastClosedSymbol = w2LastClosedTrade.symbol;
+                  w2LastClosedTime = tradesWithTime[0].time;
+                  log(`[worker2-gate] Worker 2 LAST CLOSED trade: symbol=${w2LastClosedSymbol} closedAt=${w2LastClosedTime ? iso(w2LastClosedTime) : 'n/a'} raw=${J(w2LastClosedTrade, 300)}`);
+                }
+              } else {
+                log(`[worker2-gate] Worker 2 has no closed trades history.`);
+              }
+            } catch (e) {
+              log(`[worker2-gate] WARN: Worker 2 /pnl unreachable: ${e?.message}`);
+            }
           }
+
           const regime = stateData?.regime?.regime || 'Unknown';
           const extractOpenSyms = st => {
             const pos = Array.isArray(st?.positions)
@@ -648,7 +727,7 @@ jobs:
           let { pos: positions, syms: openSyms } = extractOpenSyms(stateData);
           const initialOpenCount = positions.length;
           log(`Regime: ${regime} | Raw positions in /json: ${Array.isArray(stateData?.positions) ? stateData.positions.length : 'n/a (no positions array)'} | Open (size!=0): ${positions.length}`);
-          log(`Open symbols: ${[...openSyms].join(', ') || '(none)'}`);
+          log(`Open symbols (W1): ${[...openSyms].join(', ') || '(none)'}`);
           step('STEP 1b: Normalize trade history');
           const bySymbol1 = (USE_W1 || LIVE_MODE) ? normalizeWorker1Trades(pnlData) : {};
           const bySymbol2 = USE_W2 ? normalizeWorker2Trades(pnlData2) : {};
@@ -925,7 +1004,7 @@ jobs:
               if (tickers[sym]) log(`  ${sym}: last=$${tickers[sym].lastPrice} bid=${tickers[sym].bid} ask=${tickers[sym].ask} vol24h=${Math.round(tickers[sym].turnover24h)}`);
               else log(`  ${sym}: ticker fetch FAILED — symbol will be skipped`);
             }
-            step(`${tag}STEP 4: Trend table (lastExit vs current)`);
+            step(`${tag}STEP 4: Trend table (lastExit vs current) + Gate Evaluations`);
             const rows = res.rows;
             const perSymbolDebug = res.perSymbolDebug;
             const candidates = res.candidates;
@@ -965,6 +1044,18 @@ jobs:
                 else if (!IS_HEDGE && cooldownBlocked(sym, side)) skip = 'cooldown';
                 log(`    open_position=${openSyms.has(sym)} cooldown(${side})=${cdText(sym, side)}${IS_ENABLE_COOLDOWN ? '' : ' [ENABLE_COOLDOWN=off: not enforced]'}`);
               }
+
+              // --- WORKER 2 GATE EVALUATIONS ---
+              if (!skip && w2HasLivePositions) {
+                skip = 'w2_live_position';
+                log(`    [worker2-gate] ⛔ SKIP: Worker 2 has active live position(s) (${[...w2OpenSyms].join(', ')}) -> send no ideas`);
+              } else if (!skip && w2LastClosedSymbol && sameSymbol(sym, w2LastClosedSymbol)) {
+                skip = 'w2_last_closed_same_sym';
+                log(`    [worker2-gate] ⛔ SKIP: Symbol ${sym} matches Worker 2's last closed trade (${w2LastClosedSymbol}) -> send nothing`);
+              } else if (w2LastClosedSymbol) {
+                log(`    [worker2-gate] ✓ Worker 2 last closed check: ${sym} != ${w2LastClosedSymbol} -> PASS (current behavior)`);
+              }
+
               log(`    -> ${skip ? `SKIPPED: ${skip}` : 'CANDIDATE'}`);
               rows.push({
                 symbol: sym,
@@ -1023,12 +1114,26 @@ jobs:
                 const st2 = await fetchRetry(`${WORKER_URL}/json`, 2, 300);
                 const x = extractOpenSyms(st2);
                 positions = x.pos; openSyms = x.syms;
-                log(`Re-checked open positions: ${positions.length} -> ${[...openSyms].join(', ') || '(none)'}`);
+                log(`Re-checked open positions (Worker 1): ${positions.length} -> ${[...openSyms].join(', ') || '(none)'}`);
               } catch (e) {
-                log('WARN: re-check of open positions failed (using earlier list):', e?.message);
+                log('WARN: re-check of Worker 1 open positions failed (using earlier list):', e?.message);
+              }
+              if (WORKER_URL_2) {
+                try {
+                  const stW2 = await fetchRetry(`${WORKER_URL_2}/json`, 2, 300);
+                  const rawPos2 = Array.isArray(stW2?.positions) ? stW2.positions
+                                : Array.isArray(stW2?.openPositions) ? stW2.openPositions
+                                : Array.isArray(stW2?.data?.positions) ? stW2.data.positions : [];
+                  w2Positions = rawPos2.filter(p => isPositionActive(p));
+                  w2OpenSyms = new Set(w2Positions.map(p => p.symbol).filter(Boolean));
+                  w2HasLivePositions = w2Positions.length > 0;
+                  log(`[worker2-gate] Re-checked Worker 2 live positions: ${w2Positions.length} active -> ${w2HasLivePositions ? '⛔ LIVE POSITION DETECTED' : '✅ clear'}`);
+                } catch (e) {
+                  log('[worker2-gate] WARN: re-check of Worker 2 open positions failed:', e?.message);
+                }
               }
             } else {
-              log(`Re-check open positions: SKIPPED (RECHECK_POSITIONS=off) -> using list from start: ${positions.length} -> ${[...openSyms].join(', ') || '(none)'}`);
+              log(`Re-check open positions: SKIPPED (RECHECK_POSITIONS=off)`);
             }
             log('Survivor filter per candidate:');
             for (const w of watch) {
@@ -1037,11 +1142,15 @@ jobs:
               if (!(w.last > 0)) reasons.push('no valid last price');
               if (LIVE_MODE && !openSyms.has(w.symbol)) reasons.push('live position closed during watch');
               if (!LIVE_MODE && openSyms.has(w.symbol)) reasons.push('position opened during watch');
+              if (w2HasLivePositions) reasons.push(`Worker 2 has live position (${[...w2OpenSyms].join(', ')})`);
+              if (w2LastClosedSymbol && sameSymbol(w.symbol, w2LastClosedSymbol)) reasons.push(`matches Worker 2 last closed trade (${w2LastClosedSymbol})`);
               log(`  ${w.symbol} ${w.side.toUpperCase()}: ${reasons.length ? `DROPPED — ${reasons.join('; ')}` : 'SURVIVES'}`);
             }
             let survivors = watch
               .filter(w => !w.eliminated && w.last > 0)
               .filter(w => LIVE_MODE ? openSyms.has(w.symbol) : !openSyms.has(w.symbol))
+              .filter(w => !w2HasLivePositions)
+              .filter(w => !(w2LastClosedSymbol && sameSymbol(w.symbol, w2LastClosedSymbol)))
               .sort((a, b) => b.score - a.score);
             res.survivors = survivors;
             log(`Survivors: ${survivors.length}`);
@@ -1185,15 +1294,29 @@ jobs:
           }
           const { commonSymbols, rows, perSymbolDebug, candidates, pool, watch, survivors, finalIdeas, watchMeta, adverseGuardDropped } = result;
           // ================================================================
-          //  REVERSE (APPLIED BEFORE WATCH — see runPass)
+          //  REVERSE
           // ================================================================
           step(`STEP 8: Reverse mode (${isReverseActive ? 'ON' : 'OFF'}${IS_ADAPTIVE_REVERSE ? ` [ADAPTIVE: L5 WR=${last5HedgeWr !== null ? last5HedgeWr.toFixed(1) + '%' : 'n/a'} threshold=${ADAPTIVE_REVERSE_THRESHOLD}% triggered=${adaptiveReverseTriggered}]` : ' [MANUAL]'})`);
           const reverseSkippedSymbols = [];
-          const pushIdeas = finalIdeas;
+          let pushIdeas = finalIdeas;
           if (isReverseActive) log('  Reverse ON: ideas were flipped before watch; no post-watch reverse/margin step.');
           else log(`  Reverse off: ${finalIdeas.length} idea(s) pass through unchanged.`);
+
+          // Final Worker 2 Gate Safety Guard
+          if (w2HasLivePositions && pushIdeas.length > 0) {
+            log(`[worker2-gate] ⛔ Worker 2 has active live position(s) (${[...w2OpenSyms].join(', ')}). Dropping all ${pushIdeas.length} idea(s) -> sending no ideas.`);
+            pushIdeas = [];
+          }
+          if (w2LastClosedSymbol && pushIdeas.length > 0) {
+            const filtered = pushIdeas.filter(i => !sameSymbol(i.symbol, w2LastClosedSymbol));
+            if (filtered.length !== pushIdeas.length) {
+              log(`[worker2-gate] ⛔ Dropped ${pushIdeas.length - filtered.length} idea(s) matching Worker 2 last closed symbol (${w2LastClosedSymbol}) -> send nothing.`);
+              pushIdeas = filtered;
+            }
+          }
+
           log('');
-          log(`Final ideas to push: ${pushIdeas.length} (before reverse: ${finalIdeas.length})${fallbackUsed ? ' (from fallback)' : ''}${LIVE_MODE ? ` [LIVE SOURCE${IS_PAIR_GATE ? ' + PAIR GATE' : ''}]` : ''}${isReverseActive ? ` [REVERSE MODE ON (${IS_ADAPTIVE_REVERSE ? 'ADAPTIVE' : 'MANUAL'}), applied before watch]` : ''}${IS_MAX_ADVERSE_GUARD ? ' [MAX-ADVERSE-GUARD ON]' : ''}`);
+          log(`Final ideas to push: ${pushIdeas.length} (before reverse/gate: ${finalIdeas.length})${fallbackUsed ? ' (from fallback)' : ''}${LIVE_MODE ? ` [LIVE SOURCE${IS_PAIR_GATE ? ' + PAIR GATE' : ''}]` : ''}${isReverseActive ? ` [REVERSE MODE ON (${IS_ADAPTIVE_REVERSE ? 'ADAPTIVE' : 'MANUAL'}), applied before watch]` : ''}${IS_MAX_ADVERSE_GUARD ? ' [MAX-ADVERSE-GUARD ON]' : ''}`);
           if (isReverseActive && reverseSkippedSymbols.length) {
             log(`Reverse-skip dropped ${reverseSkippedSymbols.length} symbol(s): ${reverseSkippedSymbols.map(s => s.symbol).join(', ')}`);
           }
@@ -1201,19 +1324,21 @@ jobs:
             log(`  #${n + 1} ${i.symbol} ${i.side.toUpperCase()} entry=${i.entry} tp=${i.tp_abs} sl=${i.sl_abs} score=${i.score_bps}bps livePnl=${i.live_pnl ?? 'n/a'} closedLegPnl=${i.closed_leg_pnl ?? 'n/a'}${i.hedge_leg ? ' (hedge leg)' : ''}`);
           });
           step('FUNNEL SUMMARY');
-          log(`  Open positions at start    : ${initialOpenCount}`);
-          log(`  Open positions after watch : ${positions.length}`);
+          log(`  Worker 2 active positions : ${w2Positions.length}${w2HasLivePositions ? ` (${[...w2OpenSyms].join(', ')}) -> GATE: BLOCKS IDEAS` : ' (none) -> PASS'}`);
+          log(`  Worker 2 last closed trade: ${w2LastClosedSymbol || 'none'}${w2LastClosedSymbol ? ` -> GATE: BLOCKS ${w2LastClosedSymbol}` : ''}`);
+          log(`  Open positions at start   : ${initialOpenCount}`);
+          log(`  Open positions after watch: ${positions.length}`);
           if (LIVE_MODE && result.live) {
-            log(`  Live positions considered  : ${result.live.considered.length}`);
+            log(`  Live positions considered : ${result.live.considered.length}`);
             log(`  Passed ${IS_PAIR_GATE ? 'pair gate' : 'side check'}${' '.repeat(IS_PAIR_GATE ? 11 : 9)}: ${result.live.selected.length}`);
           }
-          log(`  Symbols priced             : ${rows.length}`);
-          log(`  Candidates                 : ${candidates.length}`);
-          log(`  Watch pool                 : ${pool.length}`);
-          log(`  Alive after watch          : ${watch.filter(w => !w.eliminated).length}`);
-          log(`  Survivors (after checks)   : ${survivors.length}${IS_MAX_ADVERSE_GUARD ? ` (guard dropped ${adverseGuardDropped.length})` : ''}`);
-          log(`  Ideas built                : ${finalIdeas.length}`);
-          log(`  Ideas after reverse        : ${pushIdeas.length}`);
+          log(`  Symbols priced            : ${rows.length}`);
+          log(`  Candidates                : ${candidates.length}`);
+          log(`  Watch pool                : ${pool.length}`);
+          log(`  Alive after watch         : ${watch.filter(w => !w.eliminated).length}`);
+          log(`  Survivors (after checks)  : ${survivors.length}${IS_MAX_ADVERSE_GUARD ? ` (guard dropped ${adverseGuardDropped.length})` : ''}`);
+          log(`  Ideas built               : ${finalIdeas.length}`);
+          log(`  Ideas after reverse & gate: ${pushIdeas.length}`);
           step('STEP 9: Write analysis Gist');
           const pushedNext = {};
           for (const [k, ts] of Object.entries(pushedPrev)) {
@@ -1225,6 +1350,15 @@ jobs:
             version: VERSION,
             status: result.status,
             worker_mode: WORKER_MODE,
+            worker2_gate: {
+              worker2_url_configured: !!WORKER_URL_2,
+              live_positions_count: w2Positions.length,
+              has_live_positions: w2HasLivePositions,
+              live_symbols: [...w2OpenSyms],
+              last_closed_symbol: w2LastClosedSymbol,
+              last_closed_time: w2LastClosedTime ? iso(w2LastClosedTime) : null,
+              last_closed_trade: w2LastClosedTrade
+            },
             live_source: LIVE_MODE,
             pair_gate: IS_PAIR_GATE,
             live_follow: result.live,
@@ -1320,7 +1454,9 @@ jobs:
                 adaptive_reverse_triggered: adaptiveReverseTriggered,
                 last_5_hedge_wr: last5HedgeWr,
                 reverse_margin_pct: REVERSE_MARGIN_PCT,
-                max_adverse_guard: IS_MAX_ADVERSE_GUARD, fallback: fallbackUsed
+                max_adverse_guard: IS_MAX_ADVERSE_GUARD, fallback: fallbackUsed,
+                worker2_live_positions_count: w2Positions.length,
+                worker2_last_closed_symbol: w2LastClosedSymbol
               },
               top_n: pushIdeas.length,
               ideas: pushIdeas.map((idea, i) => ({
@@ -1428,7 +1564,13 @@ jobs:
             //  NO IDEAS — trigger retry workflow dispatch
             // ----------------------------------------------------------------
             step('STEP 10: Push');
-            log('No new ideas to push.');
+            if (w2HasLivePositions) {
+              log('No ideas pushed: Worker 2 has live positions active.');
+            } else if (w2LastClosedSymbol) {
+              log(`No ideas pushed: No candidates survived (or blocked by Worker 2 last closed symbol ${w2LastClosedSymbol}).`);
+            } else {
+              log('No new ideas to push.');
+            }
             await triggerRetryDispatch();
           } else {
             step('STEP 10: Push');
