@@ -139,7 +139,7 @@ jobs:
           const RETRY_DISPATCH_EVENT = process.env.RETRY_DISPATCH_EVENT || '';
           const GITHUB_REPOSITORY = process.env.GITHUB_REPOSITORY || '';
           // --- Cooldown ---
-          const TTL_SEC = 300;
+          const TTL_SEC = 3600;
           const PUSHED_KEEP_MS = Math.max(30 * 60e3, TTL_SEC * 1000 * 2);
           const sleep = ms => new Promise(r => setTimeout(r, ms));
           // ================================================================
