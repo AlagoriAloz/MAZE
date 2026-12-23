@@ -1,4 +1,4 @@
-name: Trend Analyzer (Simple Entry/Exit v4.10 - Worker 2 Gate & Full Visibility)
+name: Trend Analyzer (Simple Entry/Exit v4.11 - Favorable Cap Guard)
 on:
   repository_dispatch:
     types: [run_X]
@@ -38,6 +38,7 @@ jobs:
       ADAPTIVE_REVERSE: ${{ vars.ANALYZER_ADAPTIVE_REVERSE || vars.ADAPTIVE_REVERSE }}
       ADAPTIVE_REVERSE_THRESHOLD: ${{ vars.ANALYZER_ADAPTIVE_REVERSE_THRESHOLD || vars.ADAPTIVE_REVERSE_THRESHOLD }}
       MAX_ADVERSE_GUARD: ${{ vars.ANALYZER_MAX_ADVERSE_GUARD || vars.MAX_ADVERSE_GUARD }}
+      MAX_FAVORABLE_PCT: ${{ vars.ANALYZER_MAX_FAVORABLE_PCT || vars.MAX_FAVORABLE_PCT || '0.7' }}
       PAIR_GATE: ${{ vars.ANALYZER_PAIR_GATE || vars.PAIR_GATE }}
       LIVE_SOURCE: ${{ vars.ANALYZER_LIVE_SOURCE || vars.LIVE_SOURCE }}
       RECHECK_POSITIONS: ${{ vars.ANALYZER_RECHECK_POSITIONS || 'on' }}
@@ -67,7 +68,7 @@ jobs:
           'use strict';
           const crypto = require('crypto');
           const WebSocket = require('ws');
-          const VERSION = '4.10.0';
+          const VERSION = '4.11.0';
           const UA = `trend-analyzer/${VERSION}`;
           const log = (...a) => console.log('[analyzer]', ...a);
           const J = (o, n = 400) => { let s; try { s = JSON.stringify(o); } catch { s = String(o); } return s && s.length > n ? s.slice(0, n) + '…' : s; };
@@ -123,6 +124,7 @@ jobs:
           let last5HedgeTotal = null;
           const MAX_ADVERSE_GUARD_RAW = String(process.env.MAX_ADVERSE_GUARD || '').trim().toLowerCase();
           const IS_MAX_ADVERSE_GUARD = ['on', 'true', '1'].includes(MAX_ADVERSE_GUARD_RAW);
+          const MAX_FAVORABLE_PCT = Math.max(0, Number(process.env.MAX_FAVORABLE_PCT || '0.7'));
           // --- Live source ---
           const LIVE_SOURCE_RAW = String(process.env.LIVE_SOURCE || 'on').trim().toLowerCase();
           const LIVE_MODE = !['off', 'false', '0'].includes(LIVE_SOURCE_RAW);
@@ -281,7 +283,8 @@ jobs:
               log('Retry dispatch skipped — RETRY_DISPATCH_EVENT, GITHUB_REPOSITORY or GIST_TOKEN not set.');
               return;
             }
-            log(`No ideas found — dispatching retry workflow event: "${RETRY_DISPATCH_EVENT}" on ${GITHUB_REPOSITORY}`);
+            log(`No ideas found — waiting 30s before dispatching retry workflow event: "${RETRY_DISPATCH_EVENT}" on ${GITHUB_REPOSITORY}`);
+            await sleep(30000);
             try {
               const ac = new AbortController();
               const t = setTimeout(() => ac.abort(), 10000);
@@ -571,7 +574,7 @@ jobs:
           log(`  HEDGE              = ${IS_HEDGE ? 'ON' : 'OFF'}   (raw="${process.env.HEDGE || ''}")`);
           log(`  REVERSE (MANUAL)   = ${IS_REVERSE_MANUAL ? 'ON' : 'OFF'}   (raw="${process.env.REVERSE || ''}") marginPct=${REVERSE_MARGIN_PCT}`);
           log(`  ADAPTIVE_REVERSE   = ${IS_ADAPTIVE_REVERSE ? 'ON' : 'OFF'}   (raw="${process.env.ADAPTIVE_REVERSE || ''}") threshold=${ADAPTIVE_REVERSE_THRESHOLD}%`);
-          log(`  MAX_ADVERSE_GUARD  = ${IS_MAX_ADVERSE_GUARD ? 'ON' : 'OFF'}   (raw="${process.env.MAX_ADVERSE_GUARD || ''}")`);
+          log(`  MAX_ADVERSE_GUARD  = ${IS_MAX_ADVERSE_GUARD ? 'ON' : 'OFF'}   (raw="${process.env.MAX_ADVERSE_GUARD || ''}") cap=${MAX_FAVORABLE_PCT}%`);
           log(`  RECHECK_POSITIONS  = ${IS_RECHECK_POSITIONS ? 'ON' : 'OFF'}   (raw="${process.env.RECHECK_POSITIONS || ''}")`);
           log(`  ENABLE_COOLDOWN    = ${IS_ENABLE_COOLDOWN ? 'ON' : 'OFF'}   (raw="${process.env.ENABLE_COOLDOWN || ''}")`);
           log(`  RETRY_DISPATCH     = ${RETRY_DISPATCH_EVENT ? `"${RETRY_DISPATCH_EVENT}" on ${GITHUB_REPOSITORY}` : 'not configured'}`);
@@ -740,6 +743,17 @@ jobs:
           //  WATCH PHASE ENGINE
           // ================================================================
           async function runWatchPhase(pool, tag) {
+            if (!pool.length) { log(`${tag}Nothing to watch.`); return { watch: [], polls: 0, wsConnected: false }; }
+            if (WATCH_MIN <= 0) {
+              log(`${tag}⚡ WATCH_MIN is 0: Skipping watch phase — sending candidates instantly!`);
+              return {
+                watch: pool.map(c => ({
+                  ...c, refEntry: c.currentPrice, elimLine: c.currentPrice, last: c.currentPrice,
+                  maxAdversePct: 0, maxFavorablePct: 0, eliminated: false, wsMsgs: 0, tickLog: []
+                })),
+                polls: 0, wsConnected: false, wsRawTotal: 0
+              };
+            }
             const watch = pool.map(c => {
               const ref = c.currentPrice;
               const line = c.side === 'long'
@@ -769,7 +783,6 @@ jobs:
             for (const w of watch) {
               log(`  ${w.symbol} ${w.side.toUpperCase()} ref=${w.refEntry} elimLine=${w.elimLine} score=${w.score.toFixed(1)}bps`);
             }
-            if (!watch.length) { log(`${tag}Nothing to watch.`); return { watch, polls: 0, wsConnected: false }; }
             const byId = new Map(watch.map(w => [w.symbol, w]));
             const eliminate = (w, price, reason) => {
               w.eliminated = true;
@@ -1155,16 +1168,17 @@ jobs:
             res.survivors = survivors;
             log(`Survivors: ${survivors.length}`);
             if (IS_MAX_ADVERSE_GUARD) {
-              log('Max-adverse-guard: ON (drop if maxAdverse > maxFavorable)');
+              log(`Max-adverse-guard: ON (drop if maxFavorablePct > ${MAX_FAVORABLE_PCT}%)`);
               const kept = [];
               for (const s of survivors) {
-                const drop = s.maxAdversePct > s.maxFavorablePct;
-                log(`  ${s.symbol} ${s.side.toUpperCase()}: adverse=${s.maxAdversePct.toFixed(3)}% favorable=${s.maxFavorablePct.toFixed(3)}% -> ${drop ? 'DROPPED' : 'kept'}`);
+                const drop = s.maxFavorablePct > MAX_FAVORABLE_PCT;
+                log(`  ${s.symbol} ${s.side.toUpperCase()}: maxFavorable=${s.maxFavorablePct.toFixed(3)}% (cap=${MAX_FAVORABLE_PCT}%) maxAdverse=${s.maxAdversePct.toFixed(3)}% -> ${drop ? 'DROPPED (already moved too far)' : 'kept'}`);
                 if (drop) {
                   res.adverseGuardDropped.push({
                     symbol: s.symbol, side: s.side,
                     max_adverse_pct: +s.maxAdversePct.toFixed(3),
-                    max_favorable_pct: +s.maxFavorablePct.toFixed(3)
+                    max_favorable_pct: +s.maxFavorablePct.toFixed(3),
+                    reason: `max_favorable_exceeded_${MAX_FAVORABLE_PCT}%`
                   });
                 } else {
                   kept.push(s);
@@ -1373,6 +1387,7 @@ jobs:
             reverse_margin_pct: REVERSE_MARGIN_PCT,
             reverse_skipped_symbols: reverseSkippedSymbols,
             max_adverse_guard: IS_MAX_ADVERSE_GUARD,
+            max_favorable_pct_cap: MAX_FAVORABLE_PCT,
             recheck_positions: IS_RECHECK_POSITIONS,
             enable_cooldown: IS_ENABLE_COOLDOWN,
             fallback_used: fallbackUsed,
@@ -1429,6 +1444,7 @@ jobs:
               adaptive_reverse_threshold: ADAPTIVE_REVERSE_THRESHOLD,
               reverse_margin_pct: REVERSE_MARGIN_PCT,
               max_adverse_guard: IS_MAX_ADVERSE_GUARD,
+              max_favorable_pct: MAX_FAVORABLE_PCT,
               recheck_positions: IS_RECHECK_POSITIONS,
               enable_cooldown: IS_ENABLE_COOLDOWN,
               top_n: TOP_N, tp_bps, sl_bps, min_move_bps: MIN_MOVE_BPS, notional_usd: NOTIONAL,
@@ -1454,7 +1470,9 @@ jobs:
                 adaptive_reverse_triggered: adaptiveReverseTriggered,
                 last_5_hedge_wr: last5HedgeWr,
                 reverse_margin_pct: REVERSE_MARGIN_PCT,
-                max_adverse_guard: IS_MAX_ADVERSE_GUARD, fallback: fallbackUsed,
+                max_adverse_guard: IS_MAX_ADVERSE_GUARD,
+                max_favorable_pct_cap: MAX_FAVORABLE_PCT,
+                fallback: fallbackUsed,
                 worker2_live_positions_count: w2Positions.length,
                 worker2_last_closed_symbol: w2LastClosedSymbol
               },
