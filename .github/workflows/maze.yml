@@ -1,5 +1,4 @@
-0
-name: Trend Analyzer (Simple Entry/Exit v4.11 - Unconditional Dispatch)
+name: Trend Analyzer (Simple Entry/Exit v4.12 - Extreme Trigger)
 on:
   repository_dispatch:
     types: [run_X]
@@ -12,7 +11,7 @@ concurrency:
 jobs:
   analyze:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 30
     env:
       WORKER_URL: ${{ secrets.WORKER_URL }}
       WORKER_URL_2: ${{ secrets.WORKER_URL_2 }}
@@ -46,6 +45,10 @@ jobs:
       RECHECK_POSITIONS: ${{ vars.ANALYZER_RECHECK_POSITIONS || 'on' }}
       ENABLE_COOLDOWN: ${{ vars.ANALYZER_ENABLE_COOLDOWN || 'on' }}
       RETRY_DISPATCH_EVENT: ${{ vars.ANALYZER_RETRY_DISPATCH_EVENT || vars.RETRY_DISPATCH_EVENT || 'run_X' }}
+      EXTREME_TRIGGER: ${{ vars.ANALYZER_EXTREME_TRIGGER || vars.EXTREME_TRIGGER }}
+      EXTREME_WATCH_MIN: ${{ vars.ANALYZER_EXTREME_WATCH_MIN || vars.EXTREME_WATCH_MIN }}
+      EXTREME_LOOKBACK_MIN: ${{ vars.ANALYZER_EXTREME_LOOKBACK_MIN || vars.EXTREME_LOOKBACK_MIN }}
+      EXTREME_TOLERANCE_BPS: ${{ vars.ANALYZER_EXTREME_TOLERANCE_BPS || vars.EXTREME_TOLERANCE_BPS }}
       GITHUB_REPOSITORY: ${{ github.repository }}
     steps:
       - name: Setup Node 20
@@ -70,13 +73,12 @@ jobs:
           'use strict';
           const crypto = require('crypto');
           const WebSocket = require('ws');
-          const VERSION = '4.11.1';
+          const VERSION = '4.12.0';
           const UA = `trend-analyzer/${VERSION}`;
           const log = (...a) => console.log('[analyzer]', ...a);
           const J = (o, n = 400) => { let s; try { s = JSON.stringify(o); } catch { s = String(o); } return s && s.length > n ? s.slice(0, n) + '…' : s; };
           const step = (title) => { log(''); log(`━━━ ${title} ━━━`); };
           const iso = ms => (ms > 0 ? new Date(ms).toISOString() : 'n/a');
-
           // ================================================================
           //  CONFIGURATION
           // ================================================================
@@ -95,7 +97,6 @@ jobs:
           const BINANCE_PUBLIC = (process.env.BINANCE_BASE_URL || 'https://fapi.binance.com').replace(/\/+$/, '');
           const BINANCE_WS_BASE = (process.env.BINANCE_WS_BASE || 'wss://fstream.binance.com').replace(/\/+$/, '');
           const MIN_MOVE_BPS = Math.max(0, Number(process.env.MIN_MOVE_BPS || '5'));
-
           // --- Watch phase ---
           const WATCH_MIN = Math.max(0, Math.min(15, Number(process.env.WATCH_MIN || '3')));
           const ARTIFICIAL_SL_PCT = Math.max(0.01, Math.min(5, Number(process.env.ARTIFICIAL_SL_PCT || '0.3')));
@@ -109,20 +110,24 @@ jobs:
           const REST_FALLBACK_TICKS = 2;
           const TICKLOG_CAP = 60;
           const PNL_LIMIT = Math.max(100, Number(process.env.PNL_LIMIT || '1000'));
-
+          // --- Extreme Trigger (NEW) ---
+          const EXTREME_TRIGGER_RAW = String(process.env.EXTREME_TRIGGER || '').trim().toLowerCase();
+          const IS_EXTREME_TRIGGER = ['on', 'true', '1'].includes(EXTREME_TRIGGER_RAW);
+          const EXTREME_WATCH_MIN = Math.max(1, Math.min(30, Number(process.env.EXTREME_WATCH_MIN || '20')));
+          const EXTREME_LOOKBACK_MIN = Math.max(5, Math.min(240, Number(process.env.EXTREME_LOOKBACK_MIN || '60')));
+          const EXTREME_TOLERANCE_BPS = Math.max(0, Math.min(200, Number(process.env.EXTREME_TOLERANCE_BPS || '10')));
+          const EXTREME_POLL_MS = 5000;
           // --- Worker mode ---
           const WORKER_MODE_RAW = String(process.env.WORKER_MODE || '').trim().toLowerCase();
           const WORKER_MODE = ['1', '2', 'both'].includes(WORKER_MODE_RAW) ? WORKER_MODE_RAW : 'both';
           const USE_W1 = WORKER_MODE === '1' || WORKER_MODE === 'both';
           const USE_W2 = WORKER_MODE === '2' || WORKER_MODE === 'both';
-
           // --- Hedge / Reverse / Adaptive Reverse / Guard ---
           const HEDGE_RAW = String(process.env.HEDGE || '').trim().toLowerCase();
           const IS_HEDGE = ['on', 'true', '1'].includes(HEDGE_RAW);
           const REVERSE_RAW = String(process.env.REVERSE || '').trim().toLowerCase();
           const IS_REVERSE_MANUAL = ['on', 'true', '1'].includes(REVERSE_RAW);
           const REVERSE_MARGIN_PCT = Math.max(0, Number(process.env.REVERSE_MARGIN_PCT || '0.6'));
-
           const ADAPTIVE_REVERSE_RAW = String(process.env.ADAPTIVE_REVERSE || '').trim().toLowerCase();
           const IS_ADAPTIVE_REVERSE = ['on', 'true', '1'].includes(ADAPTIVE_REVERSE_RAW);
           const ADAPTIVE_REVERSE_THRESHOLD = Math.max(0, Math.min(100, Number(process.env.ADAPTIVE_REVERSE_THRESHOLD || '40')));
@@ -130,36 +135,28 @@ jobs:
           let adaptiveReverseTriggered = false;
           let last5HedgeWr = null;
           let last5HedgeTotal = null;
-
           const MAX_ADVERSE_GUARD_RAW = String(process.env.MAX_ADVERSE_GUARD || '').trim().toLowerCase();
           const IS_MAX_ADVERSE_GUARD = ['on', 'true', '1'].includes(MAX_ADVERSE_GUARD_RAW);
           const MAX_FAVORABLE_PCT = Math.max(0, Number(process.env.MAX_FAVORABLE_PCT || '0.7'));
-
           // --- Live source ---
           const LIVE_SOURCE_RAW = String(process.env.LIVE_SOURCE || 'on').trim().toLowerCase();
           const LIVE_MODE = !['off', 'false', '0'].includes(LIVE_SOURCE_RAW);
-
           // --- Pair gate ---
           const PAIR_GATE_RAW = String(process.env.PAIR_GATE || '').trim().toLowerCase();
           const IS_PAIR_GATE = ['on', 'true', '1'].includes(PAIR_GATE_RAW);
           const LEG_LOOKBACK_MS = 6 * 3600e3;
-
           // --- Re-check positions / Cooldown toggles (default ON) ---
           const RECHECK_POSITIONS_RAW = String(process.env.RECHECK_POSITIONS || 'on').trim().toLowerCase();
           const IS_RECHECK_POSITIONS = !['off', 'false', '0'].includes(RECHECK_POSITIONS_RAW);
           const ENABLE_COOLDOWN_RAW = String(process.env.ENABLE_COOLDOWN || 'on').trim().toLowerCase();
           const IS_ENABLE_COOLDOWN = !['off', 'false', '0'].includes(ENABLE_COOLDOWN_RAW);
-
           // --- Dispatch event settings ---
           const RETRY_DISPATCH_EVENT = process.env.RETRY_DISPATCH_EVENT || 'run_X';
           const GITHUB_REPOSITORY = process.env.GITHUB_REPOSITORY || '';
-
           // --- Cooldown ---
           const TTL_SEC = 3600;
           const PUSHED_KEEP_MS = Math.max(30 * 60e3, TTL_SEC * 1000 * 2);
-
           const sleep = ms => new Promise(r => setTimeout(r, ms));
-
           // ================================================================
           //  HTTP HELPERS
           // ================================================================
@@ -172,7 +169,6 @@ jobs:
               return await r.json();
             } finally { clearTimeout(t); }
           }
-
           async function fetchRetry(url, tries = 3, delayMs = 600) {
             for (let i = 0; i < tries; i++) {
               try { return await fetchJSON(url); }
@@ -183,7 +179,6 @@ jobs:
               }
             }
           }
-
           // ================================================================
           //  SYMBOL NORMALIZATION & ACTIVE POSITION DETECTOR
           // ================================================================
@@ -197,7 +192,6 @@ jobs:
             const b2 = s2.endsWith('USDT') ? s2.slice(0, -4) : s2;
             return b1 === b2;
           }
-
           function isPositionActive(p) {
             if (!p) return false;
             if (p.status && String(p.status).toLowerCase() === 'closed') return false;
@@ -211,7 +205,6 @@ jobs:
             if (p.symbol && (p.isOpen === true || p.status === 'open' || p.status === 'ACTIVE')) return true;
             return false;
           }
-
           // ================================================================
           //  EXCHANGE TIME SYNC
           // ================================================================
@@ -230,7 +223,6 @@ jobs:
           }
           const exchNow = () => Date.now() + serverOffsetMs;
           const exchISO = () => new Date(exchNow()).toISOString();
-
           // ================================================================
           //  GIST I/O
           // ================================================================
@@ -257,7 +249,6 @@ jobs:
               return {};
             }
           }
-
           async function writeAnalysisGist(data) {
             const body = JSON.stringify({
               files: { 'trend_analysis.json': { content: JSON.stringify(data, null, 2) } }
@@ -297,7 +288,6 @@ jobs:
             }
             return false;
           }
-
           // ================================================================
           //  UNCONDITIONAL DISPATCH HELPER
           // ================================================================
@@ -333,7 +323,6 @@ jobs:
               log('[dispatch] Error:', e?.message);
             }
           }
-
           // ================================================================
           //  BINANCE FUTURES REST
           // ================================================================
@@ -355,7 +344,6 @@ jobs:
               };
             } catch { return null; }
           }
-
           async function getAllTickersFull() {
             const [prices, books] = await Promise.all([
               fetchRetry(`${BINANCE_PUBLIC}/fapi/v1/ticker/price`, 2, 300),
@@ -375,7 +363,23 @@ jobs:
             }
             return map;
           }
-
+          async function getExtremeLevels(symbol, lookbackMin) {
+            try {
+              const klines = await fetchRetry(`${BINANCE_PUBLIC}/fapi/v1/klines?symbol=${symbol}&interval=1m&limit=${lookbackMin}`, 2, 400);
+              if (!Array.isArray(klines) || !klines.length) return null;
+              let high = 0, low = Infinity;
+              for (const k of klines) {
+                const h = +k[2]; const l = +k[3];
+                if (h > high) high = h;
+                if (l < low && l > 0) low = l;
+              }
+              if (!(high > 0 && low > 0 && low <= high)) return null;
+              return { high, low, n: klines.length };
+            } catch (e) {
+              log(`  [extreme] ${symbol} klines fetch failed: ${e?.message}`);
+              return null;
+            }
+          }
           // ================================================================
           //  CORE: direction
           // ================================================================
@@ -395,7 +399,6 @@ jobs:
             }
             return { direction: 'neutral', reason: 'too_close_to_last_exit', lastExit, moveBps };
           }
-
           // ================================================================
           //  NORMALIZE TRADES
           // ================================================================
@@ -419,7 +422,6 @@ jobs:
             log(`  W1 trades normalized: kept=${kept} dropped(no symbol)=${noSym} dropped(missing entry/exit/time)=${badFields} symbols=${Object.keys(bySymbol).length}`);
             return bySymbol;
           }
-
           function normalizeWorker2Trades(pnlData2) {
             const bySymbol = {};
             let kept = 0, noSym = 0, badFields = 0;
@@ -439,7 +441,6 @@ jobs:
             log(`  W2 trades normalized: kept=${kept} dropped(no symbol)=${noSym} dropped(missing entry/exit/time)=${badFields} symbols=${Object.keys(bySymbol).length}`);
             return bySymbol;
           }
-
           // ================================================================
           //  LIVE POSITIONS + PAIR GATE HELPERS
           // ================================================================
@@ -457,11 +458,9 @@ jobs:
             if (x === 'sell' || x === 'short') return 'short';
             return null;
           };
-
           const LIVE_PNL_KEYS = ['unrealisedPnl', 'unrealizedPnl', 'unrealizedProfit', 'unRealizedProfit', 'unrealised_pnl', 'upnl', 'uPnl', 'pnl'];
           const CLOSED_PNL_KEYS = ['closedPnl', 'realisedPnl', 'realizedPnl', 'realizedPnL', 'netPnl', 'pnl', 'profit'];
           const OPEN_TIME_KEYS = ['createdTime', 'createdAt', 'openedAt', 'openTime', 'entryTime'];
-
           function posSideInfo(p) {
             let s = sideFromText(p.side);
             if (s) return { side: s, via: `side="${p.side}"` };
@@ -472,7 +471,6 @@ jobs:
             if (a.value < 0) return { side: 'short', via: `${a.key}<0` };
             return { side: null, via: 'none' };
           }
-
           function normalizeClosedLegs(pnlData) {
             const bySymbol = {};
             let kept = 0, sideUnknown = 0, pnlUnknown = 0, sideDerived = 0;
@@ -507,9 +505,7 @@ jobs:
             log(`  Closed legs (for pair gate): kept=${kept} sideUnknown=${sideUnknown} sideDerivedFromPnl=${sideDerived} pnlUnknown=${pnlUnknown} symbols=${Object.keys(bySymbol).length}`);
             return bySymbol;
           }
-
           let closedLegs1 = {};
-
           function evalPairGate(e) {
             const opp = e.side === 'long' ? 'short' : 'long';
             const floor = e.openedAt || (exchNow() - LEG_LOOKBACK_MS);
@@ -541,7 +537,6 @@ jobs:
             log(`    gate[5] PASS: live leg is profitable AND greater than closed leg`);
             return { pass: true, reason: 'live_pnl_positive_and_greater_than_closed_leg', closedPnl: leg.pnl, closedAt: leg.closedAt };
           }
-
           function buildLiveSelection() {
             const considered = [];
             const best = new Map();
@@ -584,7 +579,6 @@ jobs:
             }
             return { gate: IS_PAIR_GATE, considered, selected: [...best.values()] };
           }
-
           const pushedPrevRef = { v: {} };
           const cooldownLeftSec = (sym, side) => {
             const ts = pushedPrevRef.v[sym + '|' + side];
@@ -594,14 +588,12 @@ jobs:
           const cooldownActive = (sym, side) => cooldownLeftSec(sym, side) > 0;
           const cooldownBlocked = (sym, side) => IS_ENABLE_COOLDOWN && cooldownActive(sym, side);
           const cdText = (sym, side) => { const s = cooldownLeftSec(sym, side); return s > 0 ? `ACTIVE (${s}s left)` : 'none'; };
-
           // ================================================================
           //  MAIN EXECUTION
           // ================================================================
           log('==================================================');
-          log(`  Simple Entry/Exit Analyzer v${VERSION}  (full visibility)`);
+          log(`  Simple Entry/Exit Analyzer v${VERSION}  (full visibility + extreme)`);
           log('==================================================');
-
           step('STEP 0: Configuration');
           log(`  WORKER_MODE        = ${WORKER_MODE}   (raw="${process.env.WORKER_MODE || ''}") useW1=${USE_W1} useW2=${USE_W2}`);
           log(`  WORKER_URL_2       = ${WORKER_URL_2 ? 'Configured' : '(none)'}`);
@@ -613,11 +605,11 @@ jobs:
           log(`  MAX_ADVERSE_GUARD  = ${IS_MAX_ADVERSE_GUARD ? 'ON' : 'OFF'}   (raw="${process.env.MAX_ADVERSE_GUARD || ''}") cap=${MAX_FAVORABLE_PCT}%`);
           log(`  RECHECK_POSITIONS  = ${IS_RECHECK_POSITIONS ? 'ON' : 'OFF'}   (raw="${process.env.RECHECK_POSITIONS || ''}")`);
           log(`  ENABLE_COOLDOWN    = ${IS_ENABLE_COOLDOWN ? 'ON' : 'OFF'}   (raw="${process.env.ENABLE_COOLDOWN || ''}")`);
+          log(`  EXTREME_TRIGGER    = ${IS_EXTREME_TRIGGER ? 'ON' : 'OFF'}   (raw="${process.env.EXTREME_TRIGGER || ''}") watchMin=${EXTREME_WATCH_MIN} lookback=${EXTREME_LOOKBACK_MIN}m tol=${EXTREME_TOLERANCE_BPS}bps`);
           log(`  DISPATCH EVENT     = "${RETRY_DISPATCH_EVENT}" on ${GITHUB_REPOSITORY}`);
           log(`  TOP_N=${TOP_N} WATCH_POOL=${WATCH_POOL} WATCH_MIN=${WATCH_MIN} ARTIFICIAL_SL_PCT=${ARTIFICIAL_SL_PCT}%`);
           log(`  TP_BPS=${TP_BPS_CFG} SL_BPS=${SL_BPS_CFG} MAX_SL_BPS=${MAX_SL_BPS} MIN_MOVE_BPS=${MIN_MOVE_BPS} NOTIONAL=${NOTIONAL}`);
-          log(`  PNL_LIMIT=${PNL_LIMIT} cooldown=${TTL_SEC}s pollMs=${POLL_MS} wsStaleMs=${WS_STALE_MS} debounceTicks=${DEBOUNCE_TICKS}`);
-
+          log(`  PNL_LIMIT=${PNL_LIMIT} cooldown=${TTL_SEC}s pollMs=${POLL_MS} extremePollMs=${EXTREME_POLL_MS} wsStaleMs=${WS_STALE_MS} debounceTicks=${DEBOUNCE_TICKS}`);
           step('STEP 0b: Exchange time sync + previous gist');
           await syncServerTime();
           const prev = await readAnalysisGist();
@@ -629,7 +621,6 @@ jobs:
             const ageS = Math.round((Date.now() - pushedPrev[k]) / 1000);
             log(`  cooldown key ${k}: pushed ${ageS}s ago -> ${ageS < TTL_SEC ? `ACTIVE (${TTL_SEC - ageS}s left)` : 'expired'}`);
           }
-
           step('STEP 1: Fetch worker 1 data');
           let pnlData = [];
           let stateData = {};
@@ -651,7 +642,6 @@ jobs:
           } else {
             log('Worker 1 trades: skipped (WORKER_MODE=2 and live source off)');
           }
-
           log(`GET ${WORKER_URL}/json`);
           try {
             stateData = await fetchRetry(`${WORKER_URL}/json`);
@@ -659,7 +649,6 @@ jobs:
           } catch (e) {
             log('WARN: Cannot reach worker state /json:', e?.message);
           }
-
           // --- ADAPTIVE REVERSE EVALUATION ---
           if (IS_ADAPTIVE_REVERSE) {
             const l5 = stateData?.winrates?.hedge?.last5;
@@ -683,7 +672,6 @@ jobs:
             isReverseActive = IS_REVERSE_MANUAL;
             log(`[adaptive-reverse] OFF -> Manual REVERSE mode active (${isReverseActive ? 'ON' : 'OFF'})`);
           }
-
           // ================================================================
           //  STEP 1c: WORKER 2 GATEKEEPER (LIVE POSITIONS & LAST CLOSED TRADE)
           // ================================================================
@@ -696,7 +684,6 @@ jobs:
           let w2LastClosedTime = null;
           let pnlData2 = [];
           let w2StateData = {};
-
           if (!WORKER_URL_2) {
             log('[worker2-gate] WORKER_URL_2 not configured — skipping Worker 2 gatekeeper checks.');
           } else {
@@ -726,7 +713,6 @@ jobs:
             } catch (e) {
               log(`[worker2-gate] WARN: Could not fetch Worker 2 /json: ${e?.message}`);
             }
-
             try {
               log(`GET ${WORKER_URL_2}/pnl`);
               const raw2 = await fetchRetry(`${WORKER_URL_2}/pnl`);
@@ -752,7 +738,6 @@ jobs:
               log(`[worker2-gate] WARN: Worker 2 /pnl unreachable: ${e?.message}`);
             }
           }
-
           const regime = stateData?.regime?.regime || 'Unknown';
           const extractOpenSyms = st => {
             const pos = Array.isArray(st?.positions)
@@ -762,19 +747,16 @@ jobs:
           let { pos: positions, syms: openSyms } = extractOpenSyms(stateData);
           const initialOpenCount = positions.length;
           log(`Regime: ${regime} | Open (size!=0): ${positions.length} | Open symbols (W1): ${[...openSyms].join(', ') || '(none)'}`);
-
           step('STEP 1b: Normalize trade history');
           const bySymbol1 = (USE_W1 || LIVE_MODE) ? normalizeWorker1Trades(pnlData) : {};
           const bySymbol2 = USE_W2 ? normalizeWorker2Trades(pnlData2) : {};
           closedLegs1 = (LIVE_MODE && IS_PAIR_GATE) ? normalizeClosedLegs(pnlData) : {};
-
           const sl_bps = Math.min(SL_BPS_CFG, MAX_SL_BPS);
           const tp_bps = TP_BPS_CFG;
           log(`Effective TP=${tp_bps}bps SL=${sl_bps}bps RRR=${(tp_bps / sl_bps).toFixed(2)}`);
           const arrow = d => d === 'long' ? '🔼 UP' : d === 'short' ? '🔽 DOWN' : d === 'n/a' ? '— N/A' : '⏸ FLAT';
-
           // ================================================================
-          //  WATCH PHASE ENGINE
+          //  WATCH PHASE ENGINE (NORMAL)
           // ================================================================
           async function runWatchPhase(pool, tag) {
             if (!pool.length) { log(`${tag}Nothing to watch.`); return { watch: [], polls: 0, wsConnected: false }; }
@@ -822,7 +804,6 @@ jobs:
               w.elimReason = reason;
               log(`  ❌ ${tag}${w.symbol} ${w.side.toUpperCase()} ELIMINATED @ ${price} reason=${reason} maxAdverse=${w.maxAdversePct.toFixed(3)}%`);
             };
-
             const streams = watch.map(w => `${w.symbol.toLowerCase()}@bookTicker`).join('/');
             const wsCandidates = [
               `${BINANCE_WS_BASE}/stream?streams=${streams}`,
@@ -831,13 +812,11 @@ jobs:
             let ws = null, wsAlive = false, pingTimer = null, wsEverConnected = false;
             let wsIdx = 0, wsRawTotal = 0, wsConnRaw = 0, wsConnClosed = false, wsStartedAt = 0;
             let wsReconnects = 0, wsNoDataWarned = false;
-
             const closeWs = () => {
               if (pingTimer) { clearInterval(pingTimer); pingTimer = null; }
               const old = ws; ws = null; wsAlive = false;
               if (old) { try { old.terminate(); } catch {} }
             };
-
             const openWs = () => {
               const url = wsCandidates[wsIdx];
               wsConnRaw = 0; wsConnClosed = false; wsAlive = false; wsStartedAt = Date.now();
@@ -893,7 +872,6 @@ jobs:
                 wsAlive = false; wsConnClosed = true;
               });
             };
-
             const maintainWs = () => {
               const idle = Date.now() - wsStartedAt;
               if (wsConnRaw === 0 && idle > WS_FIRST_MSG_TIMEOUT_MS) {
@@ -908,7 +886,6 @@ jobs:
                 closeWs(); openWs();
               }
             };
-
             openWs();
             let polls = 0;
             const endAt = Date.now() + WATCH_MIN * 60e3;
@@ -933,7 +910,6 @@ jobs:
                   const restBreach = adverseRest >= ARTIFICIAL_SL_PCT;
                   const wsAgeMs = w.wsCache ? Date.now() - w.wsCache.ts : null;
                   const wsStale = !wsAlive || !w.wsCache || (wsAgeMs > WS_STALE_MS);
-
                   w.tickLog.push({
                     t: exchISO(),
                     rest: { bid: t.bid, ask: t.ask, last: t.last, adversePct: +adverseRest.toFixed(4) },
@@ -941,7 +917,6 @@ jobs:
                     wsStale
                   });
                   if (w.tickLog.length > TICKLOG_CAP) w.tickLog.shift();
-
                   let decision = 'ok';
                   if (restBreach && w.wsBreachPending) {
                     decision = 'ELIMINATE (dual_source_confirmed)';
@@ -966,7 +941,168 @@ jobs:
             log(`${tag}Watch finished (${polls} REST confirmations, WS raw messages=${wsRawTotal})`);
             return { watch, polls, wsConnected: wsEverConnected, wsRawTotal };
           }
-
+          // ================================================================
+          //  EXTREME TRIGGER WATCH ENGINE (NEW)
+          //  SHORT -> touches 60m HIGH, LONG -> touches 60m LOW, immediate push
+          // ================================================================
+          async function runExtremeWatchPhase(pool, tag) {
+            if (!pool.length) { log(`${tag}[extreme] Nothing to watch.`); return { triggered: [], watch: [], polls: 0, wsConnected: false, wsRawTotal: 0 }; }
+            log(`${tag}[extreme] ⚡ EXTREME TRIGGER WATCH: ${pool.length} candidate(s), max ${EXTREME_WATCH_MIN} min, lookback ${EXTREME_LOOKBACK_MIN}m, tolerance ${EXTREME_TOLERANCE_BPS}bps (${(EXTREME_TOLERANCE_BPS/100).toFixed(3)}%)`);
+            log(`${tag}[extreme] Rule: SHORT needs price >= HIGH60*(1-tol), LONG needs price <= LOW60*(1+tol) -> IMMEDIATE PUSH`);
+            const watch = [];
+            for (const c of pool) {
+              const lv = await getExtremeLevels(c.symbol, EXTREME_LOOKBACK_MIN);
+              await sleep(120);
+              if (!lv) {
+                log(`  [extreme] ${c.symbol}: ❌ no levels (klines failed) -> excluded`);
+                continue;
+              }
+              const extremeRef = c.side === 'short' ? lv.high : lv.low;
+              const tolFrac = EXTREME_TOLERANCE_BPS / 10000;
+              const triggerLine = c.side === 'short' ? extremeRef * (1 - tolFrac) : extremeRef * (1 + tolFrac);
+              const distBps0 = Math.abs(c.currentPrice - extremeRef) / extremeRef * 10000;
+              log(`  [extreme] ${c.symbol} ${c.side.toUpperCase()}: High${EXTREME_LOOKBACK_MIN}=${lv.high} Low${EXTREME_LOOKBACK_MIN}=${lv.low} Ref=${c.side === 'short' ? 'HIGH' : 'LOW'}=${extremeRef} TriggerLine=${+triggerLine.toPrecision(7)} Current=${c.currentPrice} Dist=${distBps0.toFixed(1)}bps (need<=${EXTREME_TOLERANCE_BPS})`);
+              watch.push({
+                ...c,
+                extremeHigh: lv.high,
+                extremeLow: lv.low,
+                extremeRef,
+                triggerLine,
+                refEntry: c.currentPrice,
+                last: c.currentPrice,
+                maxAdversePct: 0,
+                maxFavorablePct: 0,
+                triggered: false,
+                triggerPrice: null,
+                triggerAt: null,
+                triggerDistanceBps: null,
+                triggerSrc: null,
+                wsMsgs: 0,
+                tickLog: []
+              });
+            }
+            if (!watch.length) return { triggered: [], watch, polls: 0, wsConnected: false, wsRawTotal: 0 };
+            const byId = new Map(watch.map(w => [w.symbol, w]));
+            const markTriggered = (w, price, src) => {
+              if (w.triggered) return;
+              const distBps = Math.abs(price - w.extremeRef) / w.extremeRef * 10000;
+              w.triggered = true;
+              w.triggerPrice = +price;
+              w.last = +price;
+              w.triggerAt = exchISO();
+              w.triggerSrc = src;
+              w.triggerDistanceBps = +distBps.toFixed(2);
+              log(`  [extreme] ⚡ TRIGGERED ${w.symbol} ${w.side.toUpperCase()} @ ${price} via ${src} | ref=${w.extremeRef} dist=${distBps.toFixed(2)}bps tol=${EXTREME_TOLERANCE_BPS}bps`);
+            };
+            const checkTrigger = (w, price) => {
+              if (!(price > 0)) return false;
+              if (w.side === 'short') return price >= w.triggerLine;
+              else return price <= w.triggerLine;
+            };
+            for (const w of watch) {
+              if (checkTrigger(w, w.last)) markTriggered(w, w.last, 'instant_t0');
+            }
+            let instantHit = watch.filter(w => w.triggered);
+            if (instantHit.length) {
+              log(`${tag}[extreme] ✅ ${instantHit.length} instant trigger(s) — IMMEDIATE PUSH, no waiting.`);
+              return { triggered: instantHit, watch, polls: 0, wsConnected: false, wsRawTotal: 0, earlyExit: true };
+            }
+            const streams = watch.map(w => `${w.symbol.toLowerCase()}@bookTicker`).join('/');
+            const wsCandidates = [
+              `${BINANCE_WS_BASE}/stream?streams=${streams}`,
+              `${BINANCE_WS_BASE}/public/stream?streams=${streams}`
+            ];
+            let ws = null, wsAlive = false, pingTimer = null, wsEverConnected = false;
+            let wsIdx = 0, wsRawTotal = 0, wsConnRaw = 0, wsConnClosed = false, wsStartedAt = 0;
+            let wsReconnects = 0, wsNoDataWarned = false;
+            const closeWs = () => {
+              if (pingTimer) { clearInterval(pingTimer); pingTimer = null; }
+              const old = ws; ws = null; wsAlive = false;
+              if (old) { try { old.terminate(); } catch {} }
+            };
+            const openWs = () => {
+              const url = wsCandidates[wsIdx];
+              wsConnRaw = 0; wsConnClosed = false; wsAlive = false; wsStartedAt = Date.now();
+              log(`  ${tag}[extreme] WS connecting: ${url.replace(/\?.*$/, '')}?streams=<${watch.length} bookTicker>`);
+              let mine;
+              try { mine = new WebSocket(url); }
+              catch (e) { log(`  ${tag}[extreme] WS setup failed:`, e?.message); wsConnClosed = true; return; }
+              ws = mine;
+              mine.on('open', () => {
+                if (mine !== ws) return;
+                wsAlive = true; wsEverConnected = true;
+                log(`  ${tag}[extreme] WS connected, live touch detection active`);
+                pingTimer = setInterval(() => { try { mine.ping(); } catch {} }, 20000);
+              });
+              mine.on('message', (raw) => {
+                if (mine !== ws) return;
+                wsRawTotal++; wsConnRaw++;
+                let msg; try { msg = JSON.parse(raw.toString()); } catch { return; }
+                const d = (msg && msg.data) ? msg.data : msg;
+                if (!d || !d.s) return;
+                const w = byId.get(d.s);
+                if (!w || w.triggered) return;
+                w.wsMsgs++;
+                const bid = +d.b || 0, ask = +d.a || 0, last = +d.c || 0;
+                const px = w.side === 'long' ? (ask || last || bid) : (bid || last || ask);
+                if (checkTrigger(w, px)) markTriggered(w, px, 'ws_tick');
+              });
+              mine.on('error', () => { if (mine !== ws) return; wsAlive = false; });
+              mine.on('close', () => { if (mine !== ws) return; wsAlive = false; wsConnClosed = true; });
+            };
+            const maintainWs = () => {
+              const idle = Date.now() - wsStartedAt;
+              if (wsConnRaw === 0 && idle > WS_FIRST_MSG_TIMEOUT_MS) {
+                if (wsIdx < wsCandidates.length - 1) { closeWs(); wsIdx++; openWs(); }
+                else if (!wsNoDataWarned) { wsNoDataWarned = true; log(`  ${tag}[extreme] WS: NO DATA — continuing REST-only`); }
+              } else if (wsConnClosed && wsReconnects < WS_MAX_RECONNECTS && idle > 3000) {
+                wsReconnects++; closeWs(); openWs();
+              }
+            };
+            openWs();
+            let polls = 0;
+            const endAt = Date.now() + EXTREME_WATCH_MIN * 60e3;
+            while (true) {
+              const wsHits = watch.filter(w => w.triggered);
+              if (wsHits.length) {
+                log(`  ${tag}[extreme] ✅ WS trigger detected (${wsHits.length}) — IMMEDIATE PUSH, breaking watch early.`);
+                break;
+              }
+              let full = null;
+              try { full = await getAllTickersFull(); } catch (e) { log(`  ${tag}[extreme] REST poll warn:`, e?.message); }
+              if (full) {
+                polls++;
+                const remainingS = Math.max(0, Math.round((endAt - Date.now()) / 1000));
+                for (const w of watch) {
+                  if (w.triggered) continue;
+                  const t = full[w.symbol];
+                  if (!t) continue;
+                  const restPx = w.side === 'long' ? (t.ask || t.last) : (t.bid || t.last);
+                  if (!(restPx > 0)) continue;
+                  w.last = t.last || restPx;
+                  const distBps = Math.abs(restPx - w.extremeRef) / w.extremeRef * 10000;
+                  log(`  [extreme][poll ${polls} T-${remainingS}s] ${w.symbol} ${w.side.toUpperCase()} px=${restPx} ref=${w.extremeRef} line=${+w.triggerLine.toPrecision(7)} dist=${distBps.toFixed(1)}bps ${checkTrigger(w, restPx) ? '→ TOUCH!' : ''}`);
+                  if (checkTrigger(w, restPx)) markTriggered(w, restPx, 'rest_poll');
+                }
+                const hits = watch.filter(w => w.triggered);
+                if (hits.length) {
+                  log(`${tag}[extreme] ✅ ${hits.length} trigger(s) confirmed — IMMEDIATE PUSH.`);
+                  break;
+                }
+              }
+              maintainWs();
+              const remaining = endAt - Date.now();
+              if (remaining <= 0) {
+                log(`${tag}[extreme] ⏰ Timeout after ${EXTREME_WATCH_MIN} min with 0 triggers — no push.`);
+                break;
+              }
+              await sleep(Math.min(EXTREME_POLL_MS, remaining));
+            }
+            closeWs();
+            const triggered = watch.filter(w => w.triggered).sort((a, b) => b.score - a.score);
+            log(`${tag}[extreme] Watch finished (polls=${polls}, WS raw=${wsRawTotal}, triggered=${triggered.length}/${watch.length})`);
+            return { triggered, watch, polls, wsConnected: wsEverConnected, wsRawTotal };
+          }
           // ================================================================
           //  ONE FULL PASS
           // ================================================================
@@ -982,7 +1118,6 @@ jobs:
               adverseGuardDropped: [],
               live: null
             };
-
             let commonSymbols;
             let liveMap = null;
             if (LIVE_MODE) {
@@ -1010,19 +1145,16 @@ jobs:
               }
             }
             res.commonSymbols = commonSymbols;
-
             step(`${tag}STEP 3: Fetch current prices`);
             const tickers = {};
             for (const sym of commonSymbols) {
               tickers[sym] = await getBinanceTicker(sym);
               await sleep(100);
             }
-
             step(`${tag}STEP 4: Trend table + Gate Evaluations`);
             const rows = res.rows;
             const perSymbolDebug = res.perSymbolDebug;
             const candidates = res.candidates;
-
             for (const sym of commonSymbols) {
               const ticker = tickers[sym];
               if (!ticker || !(ticker.lastPrice > 0)) continue;
@@ -1034,7 +1166,6 @@ jobs:
               let primarySide = null;
               const score = used.length ? used.reduce((s, d) => s + Math.abs(d.moveBps), 0) / used.length : 0;
               const live = LIVE_MODE ? liveMap.get(sym) : null;
-
               if (LIVE_MODE) {
                 primarySide = live.side;
                 side = isReverseActive ? flipSide(primarySide) : primarySide;
@@ -1048,7 +1179,6 @@ jobs:
                 else if (openSyms.has(sym)) skip = 'open_position';
                 else if (!IS_HEDGE && cooldownBlocked(sym, side)) skip = 'cooldown';
               }
-
               // --- WORKER 2 GATE EVALUATIONS ---
               if (!skip && w2HasLivePositions) {
                 skip = 'w2_live_position';
@@ -1059,7 +1189,6 @@ jobs:
               } else if (w2LastClosedSymbol) {
                 log(`    [worker2-gate] ✓ Worker 2 last closed check: ${sym} != ${w2LastClosedSymbol} -> PASS (current behavior)`);
               }
-
               log(`    ${sym} -> ${skip ? `SKIPPED: ${skip}` : 'CANDIDATE'}`);
               rows.push({
                 symbol: sym, side, current: currentPrice, score_bps: +score.toFixed(1),
@@ -1069,19 +1198,58 @@ jobs:
               if (skip) continue;
               candidates.push({ symbol: sym, side, primarySide, score, currentPrice, ticker, live });
             }
-
             step(`${tag}STEP 5: Score + rank candidates`);
             candidates.sort((a, b) => b.score - a.score);
             const pool = candidates.slice(0, WATCH_POOL);
             res.pool = pool;
-
-            step(`${tag}STEP 6: Watch phase`);
-            const { watch, polls, wsConnected, wsRawTotal } = await runWatchPhase(pool, tag);
-            res.watch = watch;
-            res.watchMeta = { polls, wsConnected, wsRawTotal: wsRawTotal || 0 };
-
-            step(`${tag}STEP 7: Select top N from survivors`);
-            if (IS_RECHECK_POSITIONS) {
+            log(`${tag}Pool: ${pool.map(c => `${c.symbol}:${c.side}`).join(', ') || '(empty)'}`);
+            // ---- shared idea builder ----
+            const createIdea = (c, side) => {
+              const entry = +c.last.toPrecision(7);
+              let tp_abs, sl_abs;
+              if (side === 'long') {
+                tp_abs = +(entry * (1 + tp_bps / 10000)).toPrecision(7);
+                sl_abs = +(entry * (1 - sl_bps / 10000)).toPrecision(7);
+              } else {
+                tp_abs = +(entry * (1 - tp_bps / 10000)).toPrecision(7);
+                sl_abs = +(entry * (1 + sl_bps / 10000)).toPrecision(7);
+              }
+              const rrr = +(tp_bps / sl_bps).toFixed(2);
+              const isPrimary = side === c.side;
+              const live = c.live || null;
+              return {
+                symbol: c.symbol,
+                base: c.symbol.replace('USDT', ''),
+                quote: 'USDT',
+                side: side,
+                entry, tp_abs, sl_abs, tp_bps, sl_bps, rrr,
+                ref_entry: c.refEntry,
+                score_bps: +c.score.toFixed(1),
+                fallback: isFallback,
+                hedged: IS_HEDGE,
+                hedge_leg: !isPrimary,
+                watched_side: c.side,
+                watch_max_adverse_pct: +(c.maxAdversePct || 0).toFixed(3),
+                watch_max_favorable_pct: +(c.maxFavorablePct || 0).toFixed(3),
+                extreme_trigger: IS_EXTREME_TRIGGER,
+                extreme_high: c.extremeHigh || null,
+                extreme_low: c.extremeLow || null,
+                extreme_ref: c.extremeRef || null,
+                trigger_price: c.triggerPrice || null,
+                trigger_distance_bps: c.triggerDistanceBps ?? null,
+                trigger_src: c.triggerSrc || null,
+                trigger_at: c.triggerAt || null,
+                live_follow: !!live,
+                live_pnl: live ? live.livePnl : null,
+                closed_leg_pnl: (live && live.gate) ? live.gate.closedPnl : null,
+                funding_rate: c.ticker?.fundingRate || 0,
+                volume_24h: c.ticker?.turnover24h || 0,
+                reasons: IS_EXTREME_TRIGGER ? [`Extreme touch ${c.side.toUpperCase()} ref=${c.extremeRef} dist=${c.triggerDistanceBps}bps`, `Score = ${c.score.toFixed(1)}bps`] : [`Score = ${c.score.toFixed(1)}bps`],
+                generated_at: new Date().toISOString()
+              };
+            };
+            const doRecheck = async () => {
+              if (!IS_RECHECK_POSITIONS) return;
               try {
                 const st2 = await fetchRetry(`${WORKER_URL}/json`, 2, 300);
                 const x = extractOpenSyms(st2);
@@ -1098,15 +1266,58 @@ jobs:
                   w2HasLivePositions = w2Positions.length > 0;
                 } catch {}
               }
+            };
+            // ================= EXTREME PATH =================
+            if (IS_EXTREME_TRIGGER) {
+              step(`${tag}STEP 6: Extreme Trigger Watch phase (max ${EXTREME_WATCH_MIN} min)`);
+              const extRes = await runExtremeWatchPhase(pool, tag);
+              res.watch = extRes.watch;
+              res.watchMeta = { polls: extRes.polls, wsConnected: extRes.wsConnected, wsRawTotal: extRes.wsRawTotal || 0, extreme: true, triggered: extRes.triggered.length };
+              step(`${tag}STEP 7: Select top N from extreme triggers (immediate push)`);
+              await doRecheck();
+              let survivors = extRes.triggered
+                .filter(w => w.last > 0)
+                .filter(w => LIVE_MODE ? openSyms.has(w.symbol) : !openSyms.has(w.symbol))
+                .filter(w => !w2HasLivePositions)
+                .filter(w => !(w2LastClosedSymbol && sameSymbol(w.symbol, w2LastClosedSymbol)))
+                .sort((a, b) => b.score - a.score);
+              log(`Extreme survivors after recheck: ${survivors.length}/${extRes.triggered.length}`);
+              for (const s of survivors) log(`  ✅ ${s.symbol} ${s.side.toUpperCase()} triggerPx=${s.triggerPrice} ref=${s.extremeRef} dist=${s.triggerDistanceBps}bps src=${s.triggerSrc}`);
+              if (IS_MAX_ADVERSE_GUARD) log(`Max-adverse-guard: skipped for extreme triggers (immediate push mode)`);
+              res.survivors = survivors;
+              let eligible = IS_ENABLE_COOLDOWN
+                ? survivors.filter(c => {
+                    const sides = IS_HEDGE ? ['long', 'short'] : [c.side];
+                    return sides.some(s => !cooldownBlocked(c.symbol, s));
+                  })
+                : survivors.slice();
+              const top = eligible.slice(0, TOP_N);
+              log(`Eligible=${eligible.length} Top=${top.map(c => c.symbol).join(', ') || '(none)'}`);
+              const finalIdeas = [];
+              for (const c of top) {
+                const sides = IS_HEDGE ? ['long', 'short'] : [c.side];
+                for (const s of sides) {
+                  if (cooldownBlocked(c.symbol, s)) continue;
+                  finalIdeas.push(createIdea(c, s));
+                }
+              }
+              res.finalIdeas = finalIdeas;
+              if (!finalIdeas.length) res.status = extRes.triggered.length === 0 ? 'extreme_no_touch_timeout' : 'extreme_filtered_after_trigger';
+              return res;
             }
-
+            // ================= NORMAL PATH =================
+            step(`${tag}STEP 6: Watch phase`);
+            const { watch, polls, wsConnected, wsRawTotal } = await runWatchPhase(pool, tag);
+            res.watch = watch;
+            res.watchMeta = { polls, wsConnected, wsRawTotal: wsRawTotal || 0 };
+            step(`${tag}STEP 7: Select top N from survivors`);
+            await doRecheck();
             let survivors = watch
               .filter(w => !w.eliminated && w.last > 0)
               .filter(w => LIVE_MODE ? openSyms.has(w.symbol) : !openSyms.has(w.symbol))
               .filter(w => !w2HasLivePositions)
               .filter(w => !(w2LastClosedSymbol && sameSymbol(w.symbol, w2LastClosedSymbol)))
               .sort((a, b) => b.score - a.score);
-
             if (IS_MAX_ADVERSE_GUARD) {
               log(`Max-adverse-guard: ON (drop if maxFavorablePct > ${MAX_FAVORABLE_PCT}%)`);
               const kept = [];
@@ -1127,54 +1338,13 @@ jobs:
               survivors = kept;
             }
             res.survivors = survivors;
-
             let eligible = IS_ENABLE_COOLDOWN
               ? survivors.filter(c => {
                   const sides = IS_HEDGE ? ['long', 'short'] : [c.side];
                   return sides.some(s => !cooldownBlocked(c.symbol, s));
                 })
               : survivors.slice();
-
             const top = eligible.slice(0, TOP_N);
-
-            const createIdea = (c, side) => {
-              const entry = +c.last.toPrecision(7);
-              let tp_abs, sl_abs;
-              if (side === 'long') {
-                tp_abs = +(entry * (1 + tp_bps / 10000)).toPrecision(7);
-                sl_abs = +(entry * (1 - sl_bps / 10000)).toPrecision(7);
-              } else {
-                tp_abs = +(entry * (1 - tp_bps / 10000)).toPrecision(7);
-                sl_abs = +(entry * (1 + sl_bps / 10000)).toPrecision(7);
-              }
-              const rrr = +(tp_bps / sl_bps).toFixed(2);
-              const isPrimary = side === c.side;
-              const live = c.live || null;
-              const origSide = c.primarySide || c.side;
-              return {
-                symbol: c.symbol,
-                base: c.symbol.replace('USDT', ''),
-                quote: 'USDT',
-                side: side,
-                entry, tp_abs, sl_abs, tp_bps, sl_bps, rrr,
-                ref_entry: c.refEntry,
-                score_bps: +c.score.toFixed(1),
-                fallback: isFallback,
-                hedged: IS_HEDGE,
-                hedge_leg: !isPrimary,
-                watched_side: c.side,
-                watch_max_adverse_pct: +c.maxAdversePct.toFixed(3),
-                watch_max_favorable_pct: +c.maxFavorablePct.toFixed(3),
-                live_follow: !!live,
-                live_pnl: live ? live.livePnl : null,
-                closed_leg_pnl: (live && live.gate) ? live.gate.closedPnl : null,
-                funding_rate: c.ticker?.fundingRate || 0,
-                volume_24h: c.ticker?.turnover24h || 0,
-                reasons: [`Score = ${c.score.toFixed(1)}bps`],
-                generated_at: new Date().toISOString()
-              };
-            };
-
             const finalIdeas = [];
             for (const c of top) {
               const sides = IS_HEDGE ? ['long', 'short'] : [c.side];
@@ -1186,20 +1356,17 @@ jobs:
             res.finalIdeas = finalIdeas;
             return res;
           }
-
           // ---- Run primary pass ----
           let result = await runPass(WORKER_MODE, false);
           let fallbackUsed = false;
-          if (result.finalIdeas.length === 0 && WORKER_MODE === 'both' && !LIVE_MODE && pnlData.length) {
+          if (result.finalIdeas.length === 0 && WORKER_MODE === 'both' && !LIVE_MODE && !IS_EXTREME_TRIGGER && pnlData.length) {
             fallbackUsed = true;
             result = await runPass('1', true);
           }
-
           const { commonSymbols, rows, perSymbolDebug, candidates, pool, watch, survivors, finalIdeas, watchMeta, adverseGuardDropped } = result;
-
-          step(`STEP 8: Reverse mode & Worker 2 Gates`);
+          step(`STEP 8: Reverse mode & Worker 2 Gates & Extreme summary`);
+          log(`Extreme: enabled=${IS_EXTREME_TRIGGER} watchMin=${EXTREME_WATCH_MIN} lookback=${EXTREME_LOOKBACK_MIN}m tol=${EXTREME_TOLERANCE_BPS}bps polls=${watchMeta.polls} triggered=${watchMeta.triggered ?? survivors.length}`);
           let pushIdeas = finalIdeas;
-
           if (w2HasLivePositions && pushIdeas.length > 0) {
             log(`[worker2-gate] ⛔ Worker 2 has active live position(s). Dropping all ${pushIdeas.length} idea(s).`);
             pushIdeas = [];
@@ -1211,17 +1378,28 @@ jobs:
               pushIdeas = filtered;
             }
           }
-
+          if (IS_EXTREME_TRIGGER && pushIdeas.length > 0) {
+            log(`[extreme] ⚡ IMMEDIATE PUSH: ${pushIdeas.length} idea(s) touched extreme within ${EXTREME_WATCH_MIN}min:`);
+            for (const i of pushIdeas) log(`  -> ${i.symbol} ${i.side.toUpperCase()} entry=${i.entry} ref=${i.extreme_ref} dist=${i.trigger_distance_bps}bps src=${i.trigger_src}`);
+          }
           step('STEP 9: Write analysis Gist');
           const pushedNext = {};
           for (const [k, ts] of Object.entries(pushedPrev)) {
             if (Date.now() - ts < PUSHED_KEEP_MS) pushedNext[k] = ts;
           }
-
           const output = {
             ts: new Date().toISOString(),
             version: VERSION,
             status: result.status,
+            extreme_trigger: {
+              enabled: IS_EXTREME_TRIGGER,
+              watch_min: EXTREME_WATCH_MIN,
+              lookback_min: EXTREME_LOOKBACK_MIN,
+              tolerance_bps: EXTREME_TOLERANCE_BPS,
+              polls: watchMeta.polls,
+              ws_connected: watchMeta.wsConnected,
+              triggered: watchMeta.triggered ?? null
+            },
             worker2_gate: {
               live_positions_count: w2Positions.length,
               has_live_positions: w2HasLivePositions,
@@ -1232,10 +1410,8 @@ jobs:
             ideas: pushIdeas,
             pushed: pushedNext
           };
-
           let gistOk = await writeAnalysisGist(output);
           log(gistOk ? 'Analysis Gist written.' : '⚠ Analysis Gist NOT written.');
-
           // ================================================================
           //  STEP 10: PUSH TO WORKER
           // ================================================================
@@ -1243,7 +1419,7 @@ jobs:
             step('STEP 10: Push ideas to worker & confirm receipt');
             const pushPayload = {
               ts: new Date().toISOString(),
-              mode: 'normal',
+              mode: IS_EXTREME_TRIGGER ? 'extreme_trigger' : 'normal',
               source: 'simple_entry_exit_analyzer',
               top_n: pushIdeas.length,
               ideas: pushIdeas.map((idea, i) => ({
@@ -1267,11 +1443,14 @@ jobs:
                 hedge_leg: idea.hedge_leg,
                 live_follow: idea.live_follow,
                 score_bps: idea.score_bps,
+                extreme_trigger: idea.extreme_trigger,
+                extreme_high: idea.extreme_high,
+                extreme_low: idea.extreme_low,
+                trigger_price: idea.trigger_price,
                 reasons: idea.reasons.map(r => ({ factor: 'trend', value: r, contribution: 0 })),
                 reasons_text: idea.reasons
               }))
             };
-
             try {
               const ac = new AbortController();
               const t = setTimeout(() => ac.abort(), 15000);
@@ -1298,23 +1477,23 @@ jobs:
           } else {
             step('STEP 10: Push');
             if (pushIdeas.length === 0) {
-              log(w2HasLivePositions ? 'No ideas pushed: Worker 2 has live positions active.' : 'No new ideas to push.');
+              log(IS_EXTREME_TRIGGER ? `No ideas pushed: No extreme touch within ${EXTREME_WATCH_MIN}min (timeout).` : (w2HasLivePositions ? 'No ideas pushed: Worker 2 has live positions active.' : 'No new ideas to push.'));
             } else {
               log('Push skipped (no WORKER_PUSH_URL or PUSH_TOKEN).');
             }
           }
-
           // ================================================================
           //  STEP 11: UNCONDITIONAL REPOSITORY DISPATCH (REGARDLESS OF OUTCOME)
           // ================================================================
           step('STEP 11: Trigger repository dispatch (unconditional)');
           const dispatchReason = pushIdeas.length > 0
-            ? `${pushIdeas.length} idea(s) pushed`
-            : w2HasLivePositions
-              ? 'blocked by Worker 2 live position'
-              : '0 ideas generated';
+            ? `${pushIdeas.length} idea(s) pushed${IS_EXTREME_TRIGGER ? ' (extreme)' : ''}`
+            : IS_EXTREME_TRIGGER
+              ? `extreme timeout 0/${pool.length} touched`
+              : w2HasLivePositions
+                ? 'blocked by Worker 2 live position'
+                : '0 ideas generated';
           await triggerRetryDispatch(dispatchReason);
-
           log('');
           log(`═══ Analysis complete (exitCode=${process.exitCode || 0}, gistOk=${gistOk}) ═══`);
           })().catch(e => { console.error('[analyzer] FATAL', e); process.exit(1); });
