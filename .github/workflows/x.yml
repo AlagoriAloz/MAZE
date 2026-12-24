@@ -1,5 +1,4 @@
-0
-name: Ideas Pusher v6 (Extreme Entry Only · 60m Low/High · 2h Mover Filter · RR 3:1 · Hedge + W2 Check)
+name: Ideas Pusher v4 (Auto Long/Short · Scored Reversal Tilt · 60m Extreme Entry · RR 3:1 · Hedge + W2 Check)
 on:
   repository_dispatch:
     types: [run_X]
@@ -8,7 +7,7 @@ permissions:
   contents: write
   actions: write
 concurrency:
-  group: ideas-extreme-v6
+  group: ideas-reversal-tilt-v4
   cancel-in-progress: false
 jobs:
   push:
@@ -41,21 +40,12 @@ jobs:
       RR_TARGET:                  "3"
       MIN_TRADES_3M:              "25"
       KILL_SWITCH_ENABLED:        "true"
-      NO_SIGNAL_DELAY_MS:         ${{ vars.NO_SIGNAL_DELAY_MS || '60000' }}   # 60s wait before rerun (repo var overrides)
-      SIGNAL_TTL_MIN:             "60"    # extreme trades need time for 3R
-      # ── Entry mode ──
-      ENTRY_MODE:                 "extreme_only"  # extreme_only | mixed
-      EXT_CAND_BPS:               "90"    # structure candidate band around 60m extreme (tape decides final ≤ tolerance)
-      # ── 2h Mover Filter ──
-      MIN_CHANGE_PCT:             "2"     # min absolute % move over window (2 = 2%)
-      CHANGE_WINDOW_MIN:          "120"   # lookback window in minutes (2 hours)
-      UNIVERSE_POOL:              "120"   # top N by 24h turnover to scan before change filter
-      UNIVERSE_SIZE:              "60"    # max coins kept after change filter
+      NO_SIGNAL_DELAY_MS:         "300000"
       # ── 60m Best Entry (Extreme) ──
       BEST_ENTRY_WINDOW_MIN:      "60"    # lookback for 60m high (short) / 60m low (long)
       BEST_ENTRY_TOLERANCE_BPS:   "30"    # max distance from extreme to count as "at extreme"
       BEST_ENTRY_FORCE_QUALIFY:   "true"  # extreme hits push immediately (bypass MIN_SCORE_THRESHOLD)
-      BEST_ENTRY_MIN_SCORE:       "50"    # floor score required for extreme push
+      BEST_ENTRY_MIN_SCORE:       "50"    # floor score required for forced extreme push
     steps:
       - name: Setup Node 20
         uses: actions/setup-node@v4
@@ -78,7 +68,7 @@ jobs:
           const env  = (k, d) => { const v = (process.env[k] ?? '').trim(); return v === '' ? d : v; };
           const num  = (k, d) => { const v = Number(env(k, String(d))); return Number.isFinite(v) ? v : d; };
           const flag = (k, d) => ['1','true','yes','on'].includes(env(k, d ? 'true' : 'false').toLowerCase());
-          const UA            = 'gh-actions-sniper/6.0.0';
+          const UA            = 'gh-actions-sniper/4.0.0';
           const BYBIT_PROXY   = env('BYBIT_PROXY', '').replace(/\/+$/, '');
           const BINANCE_PROXY = env('BINANCE_PROXY', '').replace(/\/+$/, '');
           const PUSH_URL      = env('WORKER_PUSH_URL', '');
@@ -96,14 +86,8 @@ jobs:
             enableRunX:           flag('ENABLE_RUN_X', true),
             checkLivePositions:   flag('CHECK_LIVE_POSITIONS', true),
             checkPositionsWaitMs: num('CHECK_POSITIONS_TIMEOUT_MS', 120000),
-            entryMode:            env('ENTRY_MODE', 'extreme_only').toLowerCase(),
-            extremeOnly:          env('ENTRY_MODE', 'extreme_only').toLowerCase() === 'extreme_only',
-            extCandBps:           num('EXT_CAND_BPS', 90),
             universeSize:         num('UNIVERSE_SIZE', 60),
-            universePool:         num('UNIVERSE_POOL', 120),
             minTurnover:          num('MIN_TURNOVER_24H', 2000000),
-            minChangePct:         num('MIN_CHANGE_PCT', 2),
-            changeWindowMin:      num('CHANGE_WINDOW_MIN', 120),
             binanceCheck:         flag('BINANCE_CROSSCHECK', true),
             preBars:              num('PRE_BARS', 45),
             stabBars:             num('STAB_BARS', 5),
@@ -118,7 +102,7 @@ jobs:
             maxRiskPct:           num('MAX_RISK_PCT', 2.0),
             costPct:              num('COST_PCT', 0.12),
             stopAtrBuffer:        num('STOP_ATR_BUFFER', 0.3),
-            ttlMin:               num('SIGNAL_TTL_MIN', 60),
+            ttlMin:               num('SIGNAL_TTL_MIN', 30),
             minScore:             num('MIN_SCORE_THRESHOLD', 65),
             tiltRampLo:           num('TILT_RAMP_LO', 48),
             tiltFullLo:           num('TILT_FULL_LO', 53),
@@ -128,7 +112,7 @@ jobs:
             maxOpen:              num('MAX_OPEN_SIGNALS', 3),
             killEnabled:          flag('KILL_SWITCH_ENABLED', true),
             killMinSample:        num('KILL_MIN_SAMPLE', 30),
-            noSignalDelayMs:      num('NO_SIGNAL_DELAY_MS', 60000),
+            noSignalDelayMs:      num('NO_SIGNAL_DELAY_MS', 300000),
             bestWindowMin:        num('BEST_ENTRY_WINDOW_MIN', 60),
             bestTolBps:           num('BEST_ENTRY_TOLERANCE_BPS', 30),
             bestForce:            flag('BEST_ENTRY_FORCE_QUALIFY', true),
@@ -200,21 +184,9 @@ jobs:
             const pc = bars[i].c;
             return Math.max(b.h - b.l, Math.abs(b.h - pc), Math.abs(b.l - pc));
           });
-          /* ───────── 2h MOVER CHANGE ─────────
-             % move from the open of the first bar in the window
-             to the close of the last closed bar.                 */
-          function changePctOf(bars, windowMin) {
-            if (bars.length < windowMin) return null;
-            const start = bars[bars.length - windowMin];
-            const last  = bars[bars.length - 1];
-            if (!(start.o > 0)) return null;
-            return ((last.c - start.o) / start.o) * 100;
-          }
           /* ───────── 60m EXTREME REFERENCE ─────────
              short → highest high of last N min
-             long  → lowest low of last N min
-             distance is measured from the last closed bar (candidate filter only;
-             the final "at extreme" decision is made on the live tape price)   */
+             long  → lowest low of last N min        */
           function extremeRef(bars, side) {
             if (bars.length < C.bestWindowMin) return null;
             const win  = bars.slice(-C.bestWindowMin);
@@ -223,7 +195,7 @@ jobs:
               ? Math.min(...win.map(b => b.l))
               : Math.max(...win.map(b => b.h));
             const distBps = Math.abs((side === 'long' ? last.c - ref : ref - last.c) / ref) * 10000;
-            return { ref, win, distBps };
+            return { ref, win, distBps, hit: distBps <= C.bestTolBps };
           }
           /* ═══════════════════════════════════════════════════════════════
              WORKER 2 POSITION CHECKER & DISPATCH TRIGGER
@@ -339,9 +311,7 @@ jobs:
             }
             return false;
           }
-          /* ───────── PHASE 1: structure ─────────
-             extreme-only: setups are built only from the 60m extreme impulse
-             mixed:        standard reversal first, then 60m extreme            */
+          /* ───────── PHASE 1: structure (standard + 60m extreme) ───────── */
           function detectSetup(bars, side) {
             const S = C.stabBars, P = C.preBars, N = bars.length;
             if (N < P + S + 5) return null;
@@ -352,10 +322,10 @@ jobs:
             if (!(atrPct > 0)) return null;
             const ext = extremeRef(bars, side);
             if (!ext) return null;
-            const extNear = ext.distBps <= C.extCandBps;
             const stabHi = Math.max(...stab.map(b => b.h));
             const stabLo = Math.min(...stab.map(b => b.l));
             const compression = avg(trueRanges(stab)) / Math.max(avg(trueRanges(pre)), 1e-12);
+            // Build setup from a (hi, lo) impulse pair
             const build = (hi, lo, viaExt) => {
               if (!viaExt) {
                 if (side === 'long'  && stabLo <= lo) return null;
@@ -399,11 +369,9 @@ jobs:
                 ? { hi: Math.max(...before.map(b => b.h)), lo: ext.ref }
                 : { hi: ext.ref, lo: Math.min(...before.map(b => b.l)) };
             })();
-            if (C.entryMode === 'mixed' && stdStruct) {
-              const std = build(stdStruct.hi, stdStruct.lo, false);
-              if (std) return std;
-            }
-            if (extNear && extStruct) return build(extStruct.hi, extStruct.lo, true);
+            const std = stdStruct ? build(stdStruct.hi, stdStruct.lo, false) : null;
+            if (std) return std;
+            if (ext.hit && extStruct) return build(extStruct.hi, extStruct.lo, true);
             return null;
           }
           /* ───────── PHASE 2: tape flow ───────── */
@@ -450,8 +418,7 @@ jobs:
               spanSec:      +spanSec.toFixed(0),
             };
           }
-          /* ───────── PHASE 3: score ─────────
-             "at extreme" is decided here on the live tape price (single source of truth) */
+          /* ───────── PHASE 3: score ───────── */
           function evaluate(setup, tape) {
             const L          = setup.side === 'long';
             const sideIncl   = L ? tape.tiltIncl : 100 - tape.tiltIncl;
@@ -460,26 +427,17 @@ jobs:
             const ref        = setup.extremeRef;
             const extDistBps = Math.abs((L ? entry - ref : ref - entry) / ref) * 10000;
             const atExtreme  = extDistBps <= C.bestTolBps;
-            if (C.extremeOnly && !atExtreme) return { reject: 'not_extreme_now' };
             if (setup.extremePath && !atExtreme) return { reject: 'extreme_lost' };
             if (!atExtreme && (L ? entry < setup.stabLo : entry > setup.stabHi)) return { reject: 'hold_broken' };
-            // At 60m extreme → invalidation = 60m extreme; otherwise stab range
+            // At 60m extreme → invalidation = 60m extreme (tight stop); otherwise stab range
             const stopRef = atExtreme ? ref : (L ? setup.stabLo : setup.stabHi);
             const buffer  = Math.max(0.10, C.stopAtrBuffer * setup.atrPct) / 100;
-            let stop      = L ? stopRef * (1 - buffer) : stopRef * (1 + buffer);
-            if (!(L ? entry > stop : entry < stop)) return { reject: 'invalid_stop' };
-            let riskAbs = Math.abs(entry - stop);
-            let riskPct = (riskAbs / entry) * 100;
-            // Extreme: cost-only floor, widen the stop to the floor instead of rejecting
-            const minRisk = atExtreme ? C.costPct * 2 : Math.max(C.minRiskPct, C.costPct * 2.5);
-            if (riskPct < minRisk) {
-              if (!atExtreme) return { reject: 'risk_range' };
-              stop    = L ? Math.min(stop, entry * (1 - minRisk / 100))
-                          : Math.max(stop, entry * (1 + minRisk / 100));
-              riskAbs = Math.abs(entry - stop);
-              riskPct = (riskAbs / entry) * 100;
-            }
-            if (riskPct > C.maxRiskPct) return { reject: 'risk_range' };
+            const stop    = L ? stopRef * (1 - buffer) : stopRef * (1 + buffer);
+            if (!(L ? entry > stop : entry < stop))             return { reject: 'invalid_stop' };
+            const riskAbs  = Math.abs(entry - stop);
+            const riskPct  = (riskAbs / entry) * 100;
+            const minRisk  = Math.max(C.minRiskPct, C.costPct * 2.5);
+            if (riskPct < minRisk || riskPct > C.maxRiskPct)   return { reject: 'risk_range' };
             const rewardPct = riskPct * C.rrTarget;
             const tp        = L ? entry * (1 + rewardPct / 100) : entry * (1 - rewardPct / 100);
             const roomR     = L ? (setup.hi - entry) / riskAbs : (entry - setup.lo) / riskAbs;
@@ -537,20 +495,18 @@ jobs:
               }, 10000);
             } catch (e) { log('⚠️ State save failed:', e?.message || e); }
           }
-          // Only finite R values count (fixes avgR NaN)
           function stats(closed) {
-            const rows   = closed.filter(c => Number.isFinite(c.r));
-            const n      = rows.length;
-            const wins   = rows.filter(c => c.result === 'win').length;
-            const losses = rows.filter(c => c.result === 'loss').length;
-            const avgR   = n ? rows.reduce((a, c) => a + c.r, 0) / n : 0;
+            const n       = closed.length;
+            const wins    = closed.filter(c => c.result === 'win').length;
+            const losses  = closed.filter(c => c.result === 'loss').length;
+            const avgR    = n ? closed.reduce((a, c) => a + c.r, 0) / n : 0;
             return { n, wins, losses, timeouts: n - wins - losses,
-                     wr: n ? (wins / n) * 100 : 0, avgR, invalid: closed.length - n };
+                     wr: n ? (wins / n) * 100 : 0, avgR };
           }
           function bucketStats(closed) {
             const m = {};
             for (const c of closed) {
-              if (c.score == null || !Number.isFinite(c.r)) continue;
+              if (c.score == null) continue;
               const k = bucketLabel(c.score);
               m[k] = m[k] || { n: 0, w: 0, r: 0 };
               m[k].n++; if (c.result === 'win') m[k].w++; m[k].r += c.r;
@@ -579,13 +535,13 @@ jobs:
                 if (b.t > sig.expires_at) break;
                 const hitStop = L ? b.l <= sig.stop : b.h >= sig.stop;
                 const hitTp   = L ? b.h >= sig.tp   : b.l <= sig.tp;
-                if (hitStop) { out = { result: 'loss', r: -1,         exit: sig.stop, at: b.t }; break; }
-                if (hitTp)   { out = { result: 'win',  r: C.rrTarget, exit: sig.tp,   at: b.t }; break; }
+                if (hitStop) { out = { result: 'loss', r: -1,          exit: sig.stop, at: b.t }; break; }
+                if (hitTp)   { out = { result: 'win',  r: C.rrTarget,  exit: sig.tp,   at: b.t }; break; }
               }
               if (!out && now >= sig.expires_at) {
                 const exit = bars.filter(b => b.t >= sig.opened_at && b.t <= sig.expires_at).at(-1)?.c ?? sig.entry;
-                const r    = risk > 0 ? (L ? exit - sig.entry : sig.entry - exit) / risk : 0;
-                out = { result: 'timeout', r: Number.isFinite(r) ? r : 0, exit, at: now };
+                const r    = (L ? exit - sig.entry : sig.entry - exit) / risk;
+                out = { result: 'timeout', r, exit, at: now };
               }
               if (out) st.closed.push({ id: sig.id, symbol: sig.symbol_full, side: sig.side,
                                         score: sig.score ?? null, extreme: sig.extreme ?? false,
@@ -594,39 +550,16 @@ jobs:
             }
             st.open = stillOpen;
           }
-          /* ───────── UNIVERSE (2h mover filter) ─────────
-             1. top UNIVERSE_POOL by 24h turnover
-             2. fetch 1m bars, keep coins with |2h change| >= MIN_CHANGE_PCT
-             3. sort by |2h change| desc, cap at UNIVERSE_SIZE
-             bars of kept coins are cached to avoid refetching in pass 1 */
-          async function fetchUniverse(barsCache) {
+          /* ───────── UNIVERSE ───────── */
+          async function fetchUniverse() {
             const t = await bybit('/v5/market/tickers?category=linear');
             if (!Array.isArray(t?.list)) return [];
             const bin = C.binanceCheck ? await binanceSymbols() : null;
-            const pool = t.list
+            return t.list
               .filter(x => x.symbol.endsWith('USDT') && (!bin || bin.has(x.symbol)))
               .map(x => ({ symbol: x.symbol, last: +x.lastPrice || 0, turnover: +x.turnover24h || 0 }))
               .filter(x => x.last > 0 && x.turnover >= C.minTurnover)
               .sort((a, b) => b.turnover - a.turnover)
-              .slice(0, C.universePool);
-            log(`🔭 Pool ${pool.length} (top by 24h turnover) → checking ${C.changeWindowMin}m change ≥ ${C.minChangePct}%`);
-            const moved = [];
-            for (let i = 0; i < pool.length; i += 10) {
-              const nowMs = Date.now();
-              const res = await Promise.all(pool.slice(i, i + 10).map(async x => {
-                const bars = ((await klines1m(x.symbol, 200)) || []).filter(b => b.t + 60000 <= nowMs);
-                return { ...x, bars, changePct: changePctOf(bars, C.changeWindowMin) };
-              }));
-              for (const r of res) {
-                if (r.changePct == null) continue;
-                if (Math.abs(r.changePct) < C.minChangePct) continue;
-                barsCache.set(r.symbol, r.bars);
-                moved.push({ symbol: r.symbol, last: r.last, turnover: r.turnover, changePct: r.changePct });
-              }
-              await sleep(150);
-            }
-            return moved
-              .sort((a, b) => Math.abs(b.changePct) - Math.abs(a.changePct))
               .slice(0, C.universeSize);
           }
           async function dispatchNextRun() {
@@ -651,16 +584,13 @@ jobs:
           ═══════════════════════════════════════════════════════════════ */
           async function main() {
             const now = Date.now();
-            log(`⚙️ Config: Mode=${C.entryMode} | Hedge=${C.enableHedge} | Run_X=${C.enableRunX} | CheckLivePositions=${C.checkLivePositions} | ` +
-                `Mover ${C.changeWindowMin}m ≥${C.minChangePct}% | ` +
-                `Extreme ${C.bestWindowMin}m tol=${C.bestTolBps}bps cand≤${C.extCandBps}bps min=${C.bestMinScore} | ` +
-                `NoSignalDelay=${Math.round(C.noSignalDelayMs / 1000)}s`);
+            log(`⚙️ Config: Hedge=${C.enableHedge} | Run_X=${C.enableRunX} | CheckLivePositions=${C.checkLivePositions} | ` +
+                `60m-Extreme window=${C.bestWindowMin}m tol=${C.bestTolBps}bps force=${C.bestForce} (min ${C.bestMinScore})`);
             const st  = await loadState();
             await resolveOpen(st, now);
             const live = stats(st.closed);
             log(`📒 Live record: ${live.n} resolved | WR ${live.wr.toFixed(1)}% | ` +
-                `W ${live.wins} / L ${live.losses} / T ${live.timeouts} | avgR ${live.avgR.toFixed(2)} | ` +
-                `open ${st.open.length}${live.invalid ? ` | invalid ${live.invalid}` : ''}`);
+                `W ${live.wins} / L ${live.losses} / T ${live.timeouts} | avgR ${live.avgR.toFixed(2)} | open ${st.open.length}`);
             for (const line of bucketStats(st.closed)) log(`   by score ${line}`);
             for (const line of extremeSplit(st.closed)) log(`   ${line}`);
             if (C.killEnabled && live.n >= C.killMinSample && live.avgR < 0) {
@@ -668,32 +598,31 @@ jobs:
               await saveState(st);
               return 'killed';
             }
-            const barsCache = new Map();
-            const universe  = await fetchUniverse(barsCache);
-            const openSyms  = new Set(st.open.map(o => o.symbol_full));
-            const cdMs      = C.cooldownMin * 60000;
-            const cands     = universe.filter(c =>
+            const universe = await fetchUniverse();
+            const openSyms = new Set(st.open.map(o => o.symbol_full));
+            const cdMs     = C.cooldownMin * 60000;
+            const cands    = universe.filter(c =>
               !openSyms.has(c.symbol) && now - (st.cooldown[c.symbol] || 0) >= cdMs);
-            log(`🌐 Movers ≥${C.minChangePct}% (${C.changeWindowMin}m): ${universe.length} | candidates ${cands.length}`);
-            if (universe.length) {
-              log(`   top movers: ${universe.slice(0, 5).map(u => `${u.symbol} ${u.changePct >= 0 ? '+' : ''}${u.changePct.toFixed(2)}%`).join(', ')}`);
-            }
-            /* ── Pass 1: structure ── */
+            log(`🌐 Universe ${universe.length} | candidates ${cands.length}`);
+            /* ── Pass 1: structure, both directions ── */
             const setups = [];
-            for (const c of cands) {
-              const bars = barsCache.get(c.symbol) ?? ((await klines1m(c.symbol, 200)) || [])
-                .filter(b => b.t + 60000 <= Date.now());
-              const res = ['long', 'short']
-                .map(side => detectSetup(bars, side))
-                .filter(Boolean)
-                .map(s => ({ symbol: c.symbol, change2h: c.changePct, ...s }));
-              setups.push(...res);
+            for (let i = 0; i < cands.length; i += 10) {
+              const nowMs = Date.now();
+              const res = await Promise.all(cands.slice(i, i + 10).map(async c => {
+                const bars = ((await klines1m(c.symbol, 200)) || []).filter(b => b.t + 60000 <= nowMs);
+                return ['long', 'short']
+                  .map(side => detectSetup(bars, side))
+                  .filter(Boolean)
+                  .map(s => ({ symbol: c.symbol, ...s }));
+              }));
+              for (const r of res) setups.push(...r);
+              await sleep(150);
             }
-            // Closest-to-60m-extreme first so the fast-path triggers earliest
+            // Closest-to-60m-extreme first so the immediate fast-path triggers earliest
             setups.sort((a, b) => a.extDistBps - b.extDistBps);
             const nearExt = setups.filter(s => s.extDistBps <= C.bestTolBps).length;
             log(`📐 Pass 1: ${setups.length} structures | at 60m extreme (≤${C.bestTolBps}bps): ${nearExt}`);
-            /* ── Pass 2: tape + score (decision on live tape price) ── */
+            /* ── Pass 2: tape + score (with immediate extreme fast-path) ── */
             const tapeCache = new Map();
             const getTape   = sym => {
               if (!tapeCache.has(sym)) tapeCache.set(sym, tapeFlow(sym, Date.now()));
@@ -709,7 +638,7 @@ jobs:
                 if (tape.reject) { bump(`${s.side}:${tape.reject}`); return null; }
                 const ev = evaluate(s, tape);
                 if (ev.reject) { bump(`${s.side}:${ev.reject}`); return null; }
-                return { ...ev, change2h: s.change2h };
+                return ev;
               }));
               for (const r of res) {
                 if (!r) continue;
@@ -718,7 +647,7 @@ jobs:
                 const bucket = scoredPerSym.get(r.symbol);
                 if (!bucket[r.side] || r.score > bucket[r.side].score) bucket[r.side] = r;
               }
-              if (C.bestForce || C.extremeOnly) {
+              if (C.bestForce) {
                 const hit = scoredAll.filter(r => r.extreme && r.score >= C.bestMinScore);
                 if (hit.length) {
                   const best = hit.reduce((a, b) => (b.score > a.score ? b : a));
@@ -740,67 +669,60 @@ jobs:
                 : (b.long || b.short))
               .filter(Boolean)
               .sort((a, b) => b.score - a.score);
-            log(`🏆 Top candidates (mode ${C.entryMode}, extreme floor ${C.bestMinScore}):`);
+            log(`🏆 Top candidates (threshold ${C.minScore}, extreme floor ${C.bestMinScore}):`);
             bestPerSym.slice(0, 10).forEach((r, i) => log(
               `  ${i+1}. ${r.symbol} ${r.side.toUpperCase()}${r.extreme ? ' ⚡EXTREME' : ''} | score ${r.score.toFixed(1)} | ` +
-              `2h ${r.change2h >= 0 ? '+' : ''}${r.change2h.toFixed(2)}% | dist60m ${r.extDistBps.toFixed(1)}bps | ` +
-              `tilt ${r.sideIncl.toFixed(1)}% | accel ${r.accelSide.toFixed(2)} | ` +
+              `dist60m ${r.extDistBps.toFixed(1)}bps | tilt ${r.sideIncl.toFixed(1)}% | accel ${r.accelSide.toFixed(2)} | ` +
               `impulse ${r.setup.impulseAtr.toFixed(1)} ATR | hold ${r.setup.holdAtr.toFixed(2)} ATR | ` +
               `room ${r.roomR.toFixed(1)}R | risk ${r.riskPct.toFixed(2)}%`));
-            const qualifies = r => C.extremeOnly
-              ? (r.extreme && r.score >= C.bestMinScore)
-              : (r.score >= C.minScore || (C.bestForce && r.extreme && r.score >= C.bestMinScore));
             const qualified = bestPerSym
-              .filter(qualifies)
+              .filter(r => r.score >= C.minScore || (C.bestForce && r.extreme && r.score >= C.bestMinScore))
               .sort((a, b) => (Number(b.extreme) - Number(a.extreme)) || (b.score - a.score));
-            const slots = Math.max(0, Math.min(TOP_N, C.maxOpen - st.open.length));
+            const slots     = Math.max(0, Math.min(TOP_N, C.maxOpen - st.open.length));
             if (slots === 0) {
               log(`⏸ Max open signals reached (${st.open.length}). Not re-dispatching.`);
               await saveState(st);
               return 'busy';
             }
             if (qualified.length === 0) {
-              log(`🛑 No ${C.extremeOnly ? 'extreme' : 'setup'} ≥ ${C.extremeOnly ? C.bestMinScore : C.minScore}. ` +
-                  `Best: ${bestPerSym[0] ? bestPerSym[0].score.toFixed(1) : 'n/a'}`);
+              log(`🛑 No setup ≥ ${C.minScore} (or extreme ≥ ${C.bestMinScore}). Best: ${bestPerSym[0] ? bestPerSym[0].score.toFixed(1) : 'n/a'}`);
               await saveState(st);
               return 'none';
             }
-            /* ── Build Ideas: primary + optional hedge ──
-               hedge off: primary only (unchanged behavior)
-               hedge on : primary + opposite side on the same coin:
-                 - real qualifying opposite setup if one exists
-                 - otherwise a mirror flip (same entry, same risk distance, same RR) */
+            /* ── Build Ideas: One-sided vs Hedge (Configurable) ── */
             const selectedBase = qualified.slice(0, slots);
             const finalPicks   = [];
             for (const primary of selectedBase) {
+              // Primary side
               finalPicks.push({ ...primary, flipped: false });
-              if (!C.enableHedge) continue;
-
-              const oppSide = primary.side === 'long' ? 'short' : 'long';
-              const opp     = scoredPerSym.get(primary.symbol)?.[oppSide];
-              const oppOk   = opp && (!C.extremeOnly || qualifies(opp));
-
-              if (oppOk) {
-                finalPicks.push({ ...opp, flipped: false });
-              } else {
-                const isLongOpp = oppSide === 'long';
-                const entry     = primary.entry;
-                const riskPct   = primary.riskPct;
-                const riskAbs   = entry * riskPct / 100;
-                const rewardPct = riskPct * C.rrTarget;
-                finalPicks.push({
-                  ...primary,
-                  side:        oppSide,
-                  stop:        isLongOpp ? entry - riskAbs : entry + riskAbs,
-                  tp:          isLongOpp ? entry * (1 + rewardPct / 100) : entry * (1 - rewardPct / 100),
-                  riskPct,
-                  rewardPct,
-                  sideIncl:    100 - primary.sideIncl,
-                  accelSide:   -primary.accelSide,
-                  extreme:     false,
-                  extDistBps:  null,
-                  flipped:     true,
-                });
+              // If Hedge enabled, also push opposite side
+              if (C.enableHedge) {
+                const sym     = primary.symbol;
+                const bucket  = scoredPerSym.get(sym);
+                const oppSide = primary.side === 'long' ? 'short' : 'long';
+                const opp     = bucket?.[oppSide];
+                if (opp) {
+                  finalPicks.push({ ...opp, flipped: false });
+                } else {
+                  // Mirror flip (opposite side is not 60m-extreme by construction)
+                  const buffer   = Math.max(0.10, C.stopAtrBuffer * primary.setup.atrPct) / 100;
+                  const entry    = primary.entry;
+                  const flipStop = oppSide === 'long' ? entry * (1 - buffer) : entry * (1 + buffer);
+                  const flipTp   = oppSide === 'long'
+                    ? entry * (1 + (primary.rewardPct / 100))
+                    : entry * (1 - (primary.rewardPct / 100));
+                  finalPicks.push({
+                    ...primary,
+                    side:        oppSide,
+                    stop:        flipStop,
+                    tp:          flipTp,
+                    sideIncl:    100 - primary.sideIncl,
+                    accelSide:   -primary.accelSide,
+                    extreme:     false,
+                    extDistBps:  null,
+                    flipped:     true,
+                  });
+                }
               }
             }
             /* ── Build idea objects ── */
@@ -839,7 +761,6 @@ jobs:
                 flipped:         r.flipped || false,
                 best_entry_extreme: !!r.extreme,
                 extreme_dist_bps:   dist,
-                change_2h_pct:      +(r.change2h ?? 0).toFixed(2),
                 score_breakdown: r.parts
                   ? Object.fromEntries(Object.entries(r.parts).map(([k, v]) => [k, +v.toFixed(2)]))
                   : {},
@@ -861,14 +782,12 @@ jobs:
                   tape_span_sec:    r.tape?.spanSec   ?? 0,
                   extreme_ref:      r.extremeRef != null ? +r.extremeRef.toFixed(8) : null,
                   extreme_dist_bps: dist,
-                  change_2h_pct:    +(r.change2h ?? 0).toFixed(2),
                 },
                 reasons_text: [
                   `Impulse ${r.side === 'long' ? 'DOWN' : 'UP'} ${(r.setup?.impulsePct ?? 0).toFixed(2)}% (${(r.setup?.impulseAtr ?? 0).toFixed(1)}x ATR)`,
                   `Hold: ${(r.setup?.holdAtr ?? 0).toFixed(2)} ATR, range ${(r.setup?.stabRangeAtr ?? 0).toFixed(2)} ATR, compression ${(r.setup?.compression ?? 0).toFixed(2)}`,
                   `Tape: ${(r.sideIncl ?? 0).toFixed(1)}% ${r.side === 'long' ? 'buy' : 'sell'} incline, accel ${(r.accelSide ?? 0).toFixed(2)}`,
                   `${C.bestWindowMin}m ${r.side === 'long' ? 'low' : 'high'} ${r.extreme ? `AT extreme (${dist} bps)` : `not at extreme (${dist ?? 'n/a'} bps)`}`,
-                  `${C.changeWindowMin}m move ${(r.change2h ?? 0) >= 0 ? '+' : ''}${(r.change2h ?? 0).toFixed(2)}%`,
                   `Score ${r.score.toFixed(1)} | room ${(r.roomR ?? 0).toFixed(1)}R | risk ${r.riskPct.toFixed(2)}% | ${C.rrTarget}R target${r.flipped ? ' [HEDGE-FLIP]' : ''}`,
                 ],
               };
@@ -879,22 +798,14 @@ jobs:
               source: 'external_pusher',
               meta: {
                 origin:           'github_actions',
-                strategy:         C.extremeOnly ? 'extreme-entry-v6-only'
-                                  : (C.enableHedge ? 'reversal-tilt-v6-mixed-hedge' : 'reversal-tilt-v6-mixed-directional'),
+                strategy:         C.enableHedge ? 'reversal-tilt-v4-extreme-hedge' : 'reversal-tilt-v4-extreme-directional',
                 exchange:         'bybit_linear',
                 direction_policy: C.enableHedge ? 'auto_long_short_hedge' : 'auto_directional_single',
-                entry_mode:       C.entryMode,
                 rr_target:        C.rrTarget,
                 min_score:        C.minScore,
-                mover_filter: {
-                  window_min:     C.changeWindowMin,
-                  min_change_pct: C.minChangePct,
-                  pool_size:      C.universePool,
-                },
                 best_entry: {
                   window_min:     C.bestWindowMin,
                   tolerance_bps:  C.bestTolBps,
-                  cand_bps:       C.extCandBps,
                   force_qualify:  C.bestForce,
                   min_score:      C.bestMinScore,
                 },
@@ -905,7 +816,7 @@ jobs:
               ideas,
             };
             log(`📤 Pushing ${ideas.length} ideas (${selectedBase.length} symbol(s), hedge=${C.enableHedge}):`);
-            log(`   ${ideas.map(i => `${i.symbol} ${i.side.toUpperCase()}${i.flipped ? '↔' : ''}${i.best_entry_extreme ? '⚡' : ''} (${i.confidence}, 2h ${i.change_2h_pct >= 0 ? '+' : ''}${i.change_2h_pct}%)`).join(', ')}`);
+            log(`   ${ideas.map(i => `${i.symbol} ${i.side.toUpperCase()}${i.flipped ? '↔' : ''}${i.best_entry_extreme ? '⚡' : ''} (${i.confidence})`).join(', ')}`);
             const resp = await fetchT(PUSH_URL, {
               method: 'POST',
               headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${PUSH_TOKEN}` },
@@ -957,15 +868,8 @@ jobs:
             const outcome = await main();
             log(`🏁 Outcome: ${outcome}`);
             if (outcome === 'none') {
-              const delayMs = Math.max(0, C.noSignalDelayMs);
-              if (!C.enableRunX) {
-                log('ℹ️ No idea pushed. Rerun disabled (ENABLE_RUN_X is false), no wait.');
-              } else {
-                log(`⏳ No idea pushed. Waiting ${Math.round(delayMs / 1000)}s before next run_X dispatch... (started ${new Date().toISOString()})`);
-                await sleep(delayMs);
-                log(`⏰ Delay finished at ${new Date().toISOString()}`);
-                await dispatchNextRun();
-              }
+              await sleep(C.noSignalDelayMs);
+              await dispatchNextRun();
             }
           } catch (e) {
             log('❌ Execution error:', e?.message || e);
