@@ -1,3 +1,4 @@
+
 name: Trend Analyzer (Simple Entry/Exit v4.11 - Unconditional Dispatch)
 on:
   repository_dispatch:
@@ -513,7 +514,6 @@ jobs:
             const considered = [];
             const best = new Map();
             let idx = 0;
-            log(`  PNL FILTER: ${isReverseActive ? 'REVERSE ON -> only livePnl < 0' : 'REVERSE OFF -> only livePnl > 0'}`);
             for (const p of positions) {
               idx++;
               log(`  [pos ${idx}/${positions.length}] raw=${J(p, 500)}`);
@@ -530,14 +530,6 @@ jobs:
                 gate: null, passed: true
               };
               log(`    ${e.symbol}: side=${e.side.toUpperCase()} [via ${si.via}] livePnl=${e.livePnl ?? 'n/a'}${pp.key ? ` (field "${pp.key}")` : ' (NO pnl field matched)'} openedAt=${openedAt ? iso(openedAt) : 'n/a'}${ot.key ? ` (field "${ot.key}")` : ' (NO open-time field matched)'}`);
-              // --- PNL DIRECTION FILTER ---
-              // No reverse: only positive livePnl
-              // Reverse (adaptive or manual): only negative livePnl
-              const pnlOk = e.livePnl !== null && (isReverseActive ? e.livePnl < 0 : e.livePnl > 0);
-              if (!pnlOk) {
-                log(`    PNL FILTER: skipped (livePnl=${e.livePnl ?? 'n/a'}, required ${isReverseActive ? '< 0 (REVERSE)' : '> 0 (NORMAL)'})`);
-                continue;
-              }
               if (IS_PAIR_GATE) {
                 log(`    pair gate: ON — evaluating`);
                 e.gate = evalPairGate(e); e.passed = e.gate.pass;
