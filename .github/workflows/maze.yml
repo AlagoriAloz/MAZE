@@ -509,11 +509,42 @@ jobs:
             log(`    gate[5] PASS: live leg is profitable AND greater than closed leg`);
             return { pass: true, reason: 'live_pnl_positive_and_greater_than_closed_leg', closedPnl: leg.pnl, closedAt: leg.closedAt };
           }
+          // --- WR-BAND PNL RULE ---
+          // Band "mid":  WR = 20, 40 or 60 (20 <= WR <= 60)
+          //   no reverse -> negative livePnl | reverse -> positive livePnl
+          // Band "high": WR = 0, 80 or 100 (WR === 0 or WR >= 80)
+          //   no reverse -> positive livePnl | reverse -> negative livePnl
+          // Band "gap":  any other WR (e.g. 0 < WR < 20 or 60 < WR < 80) -> nothing selected
+          // No WR available (adaptive off or last5 missing) -> "mid" rule
+          function getPnlRule() {
+            let band = 'mid';
+            let source = 'no WR available (adaptive off or last5 missing) -> mid rule';
+            if (IS_ADAPTIVE_REVERSE && last5HedgeWr !== null) {
+              const wr = last5HedgeWr;
+              source = `WR=${wr.toFixed(1)}%`;
+              if (wr === 0 || wr >= 80) band = 'high';
+              else if (wr >= 20 && wr <= 60) band = 'mid';
+              else band = 'gap';
+            }
+            if (band === 'gap') {
+              return { band, need: null, text: `${source} is in an unspecified band (0 < WR < 20 or 60 < WR < 80) -> no live positions selected` };
+            }
+            const needPos = band === 'high' ? !isReverseActive : isReverseActive;
+            const need = needPos ? 'pos' : 'neg';
+            return {
+              band, need,
+              text: `${source}, band=${band}, ${isReverseActive ? 'REVERSE ON' : 'REVERSE OFF'} -> only livePnl ${needPos ? '> 0' : '< 0'}`
+            };
+          }
           function buildLiveSelection() {
             const considered = [];
             const best = new Map();
             let idx = 0;
-            log(`  PNL FILTER: ${isReverseActive ? 'REVERSE ON -> only livePnl > 0' : 'REVERSE OFF -> only livePnl < 0'}`);
+            const pnlRule = getPnlRule();
+            log(`  PNL RULE: ${pnlRule.text}`);
+            if (pnlRule.need === null) {
+              return { gate: IS_PAIR_GATE, considered, selected: [] };
+            }
             for (const p of positions) {
               idx++;
               log(`  [pos ${idx}/${positions.length}] raw=${J(p, 500)}`);
@@ -530,12 +561,10 @@ jobs:
                 gate: null, passed: true
               };
               log(`    ${e.symbol}: side=${e.side.toUpperCase()} [via ${si.via}] livePnl=${e.livePnl ?? 'n/a'}${pp.key ? ` (field "${pp.key}")` : ' (NO pnl field matched)'} openedAt=${openedAt ? iso(openedAt) : 'n/a'}${ot.key ? ` (field "${ot.key}")` : ' (NO open-time field matched)'}`);
-              // --- PNL DIRECTION FILTER ---
-              // No reverse: only negative livePnl
-              // Reverse (adaptive or manual): only positive livePnl
-              const pnlOk = e.livePnl !== null && (isReverseActive ? e.livePnl > 0 : e.livePnl < 0);
+              // --- PNL DIRECTION FILTER (WR-band rule) ---
+              const pnlOk = e.livePnl !== null && (pnlRule.need === 'pos' ? e.livePnl > 0 : e.livePnl < 0);
               if (!pnlOk) {
-                log(`    PNL FILTER: skipped (livePnl=${e.livePnl ?? 'n/a'}, required ${isReverseActive ? '> 0 (REVERSE)' : '< 0 (NORMAL)'})`);
+                log(`    PNL FILTER: skipped (livePnl=${e.livePnl ?? 'n/a'}, required ${pnlRule.need === 'pos' ? '> 0' : '< 0'})`);
                 continue;
               }
               if (IS_PAIR_GATE) {
