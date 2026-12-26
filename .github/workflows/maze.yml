@@ -1,3 +1,4 @@
+0
 name: Trend Analyzer (Simple Entry/Exit v4.12 - PnL Sign Recheck)
 on:
   repository_dispatch:
