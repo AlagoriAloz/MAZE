@@ -1,4 +1,4 @@
-name: Trend Analyzer (Simple Entry/Exit v4.11 - Unconditional Dispatch)
+name: Trend Analyzer (Simple Entry/Exit v4.12 - PnL Sign Recheck)
 on:
   repository_dispatch:
     types: [run_X]
@@ -43,6 +43,7 @@ jobs:
       PAIR_GATE: ${{ vars.ANALYZER_PAIR_GATE || vars.PAIR_GATE }}
       LIVE_SOURCE: ${{ vars.ANALYZER_LIVE_SOURCE || vars.LIVE_SOURCE }}
       RECHECK_POSITIONS: ${{ vars.ANALYZER_RECHECK_POSITIONS || 'on' }}
+      RECHECK_PNL_SIGN: ${{ vars.ANALYZER_RECHECK_PNL_SIGN || 'on' }}
       ENABLE_COOLDOWN: ${{ vars.ANALYZER_ENABLE_COOLDOWN || 'on' }}
       RETRY_DISPATCH_EVENT: ${{ vars.ANALYZER_RETRY_DISPATCH_EVENT || vars.RETRY_DISPATCH_EVENT || 'run_X' }}
       GITHUB_REPOSITORY: ${{ github.repository }}
@@ -69,7 +70,7 @@ jobs:
           'use strict';
           const crypto = require('crypto');
           const WebSocket = require('ws');
-          const VERSION = '4.11.1';
+          const VERSION = '4.12.0';
           const UA = `trend-analyzer/${VERSION}`;
           const log = (...a) => console.log('[analyzer]', ...a);
           const J = (o, n = 400) => { let s; try { s = JSON.stringify(o); } catch { s = String(o); } return s && s.length > n ? s.slice(0, n) + '…' : s; };
@@ -137,6 +138,9 @@ jobs:
           // --- Re-check positions / Cooldown toggles (default ON) ---
           const RECHECK_POSITIONS_RAW = String(process.env.RECHECK_POSITIONS || 'on').trim().toLowerCase();
           const IS_RECHECK_POSITIONS = !['off', 'false', '0'].includes(RECHECK_POSITIONS_RAW);
+          // --- PnL sign recheck after watch (default ON) ---
+          const RECHECK_PNL_SIGN_RAW = String(process.env.RECHECK_PNL_SIGN || 'on').trim().toLowerCase();
+          const IS_PNL_SIGN_RECHECK = !['off', 'false', '0'].includes(RECHECK_PNL_SIGN_RAW);
           const ENABLE_COOLDOWN_RAW = String(process.env.ENABLE_COOLDOWN || 'on').trim().toLowerCase();
           const IS_ENABLE_COOLDOWN = !['off', 'false', '0'].includes(ENABLE_COOLDOWN_RAW);
           // --- Dispatch event settings ---
@@ -509,42 +513,11 @@ jobs:
             log(`    gate[5] PASS: live leg is profitable AND greater than closed leg`);
             return { pass: true, reason: 'live_pnl_positive_and_greater_than_closed_leg', closedPnl: leg.pnl, closedAt: leg.closedAt };
           }
-          // --- WR-BAND PNL RULE ---
-          // Band "mid":  WR = 20, 40 or 60 (20 <= WR <= 60)
-          //   no reverse -> negative livePnl | reverse -> positive livePnl
-          // Band "high": WR = 0, 80 or 100 (WR === 0 or WR >= 80)
-          //   no reverse -> positive livePnl | reverse -> negative livePnl
-          // Band "gap":  any other WR (e.g. 0 < WR < 20 or 60 < WR < 80) -> nothing selected
-          // No WR available (adaptive off or last5 missing) -> "mid" rule
-          function getPnlRule() {
-            let band = 'mid';
-            let source = 'no WR available (adaptive off or last5 missing) -> mid rule';
-            if (IS_ADAPTIVE_REVERSE && last5HedgeWr !== null) {
-              const wr = last5HedgeWr;
-              source = `WR=${wr.toFixed(1)}%`;
-              if (wr === 0 || wr >= 80) band = 'high';
-              else if (wr >= 20 && wr <= 60) band = 'mid';
-              else band = 'gap';
-            }
-            if (band === 'gap') {
-              return { band, need: null, text: `${source} is in an unspecified band (0 < WR < 20 or 60 < WR < 80) -> no live positions selected` };
-            }
-            const needPos = band === 'high' ? !isReverseActive : isReverseActive;
-            const need = needPos ? 'pos' : 'neg';
-            return {
-              band, need,
-              text: `${source}, band=${band}, ${isReverseActive ? 'REVERSE ON' : 'REVERSE OFF'} -> only livePnl ${needPos ? '> 0' : '< 0'}`
-            };
-          }
           function buildLiveSelection() {
             const considered = [];
             const best = new Map();
             let idx = 0;
-            const pnlRule = getPnlRule();
-            log(`  PNL RULE: ${pnlRule.text}`);
-            if (pnlRule.need === null) {
-              return { gate: IS_PAIR_GATE, considered, selected: [] };
-            }
+            log(`  PNL FILTER: ${isReverseActive ? 'REVERSE ON -> only livePnl < 0' : 'REVERSE OFF -> only livePnl > 0'}`);
             for (const p of positions) {
               idx++;
               log(`  [pos ${idx}/${positions.length}] raw=${J(p, 500)}`);
@@ -561,10 +534,12 @@ jobs:
                 gate: null, passed: true
               };
               log(`    ${e.symbol}: side=${e.side.toUpperCase()} [via ${si.via}] livePnl=${e.livePnl ?? 'n/a'}${pp.key ? ` (field "${pp.key}")` : ' (NO pnl field matched)'} openedAt=${openedAt ? iso(openedAt) : 'n/a'}${ot.key ? ` (field "${ot.key}")` : ' (NO open-time field matched)'}`);
-              // --- PNL DIRECTION FILTER (WR-band rule) ---
-              const pnlOk = e.livePnl !== null && (pnlRule.need === 'pos' ? e.livePnl > 0 : e.livePnl < 0);
+              // --- PNL DIRECTION FILTER ---
+              // No reverse: only positive livePnl
+              // Reverse (adaptive or manual): only negative livePnl
+              const pnlOk = e.livePnl !== null && (isReverseActive ? e.livePnl < 0 : e.livePnl > 0);
               if (!pnlOk) {
-                log(`    PNL FILTER: skipped (livePnl=${e.livePnl ?? 'n/a'}, required ${pnlRule.need === 'pos' ? '> 0' : '< 0'})`);
+                log(`    PNL FILTER: skipped (livePnl=${e.livePnl ?? 'n/a'}, required ${isReverseActive ? '< 0 (REVERSE)' : '> 0 (NORMAL)'})`);
                 continue;
               }
               if (IS_PAIR_GATE) {
@@ -614,6 +589,7 @@ jobs:
           log(`  ADAPTIVE_REVERSE   = ${IS_ADAPTIVE_REVERSE ? 'ON' : 'OFF'}   (raw="${process.env.ADAPTIVE_REVERSE || ''}") threshold=${ADAPTIVE_REVERSE_THRESHOLD}%`);
           log(`  MAX_ADVERSE_GUARD  = ${IS_MAX_ADVERSE_GUARD ? 'ON' : 'OFF'}   (raw="${process.env.MAX_ADVERSE_GUARD || ''}") cap=${MAX_FAVORABLE_PCT}%`);
           log(`  RECHECK_POSITIONS  = ${IS_RECHECK_POSITIONS ? 'ON' : 'OFF'}   (raw="${process.env.RECHECK_POSITIONS || ''}")`);
+          log(`  RECHECK_PNL_SIGN   = ${IS_PNL_SIGN_RECHECK ? 'ON' : 'OFF'}   (raw="${process.env.RECHECK_PNL_SIGN || ''}")`);
           log(`  ENABLE_COOLDOWN    = ${IS_ENABLE_COOLDOWN ? 'ON' : 'OFF'}   (raw="${process.env.ENABLE_COOLDOWN || ''}")`);
           log(`  DISPATCH EVENT     = "${RETRY_DISPATCH_EVENT}" on ${GITHUB_REPOSITORY}`);
           log(`  TOP_N=${TOP_N} WATCH_POOL=${WATCH_POOL} WATCH_MIN=${WATCH_MIN} ARTIFICIAL_SL_PCT=${ARTIFICIAL_SL_PCT}%`);
@@ -951,6 +927,42 @@ jobs:
             return { watch, polls, wsConnected: wsEverConnected, wsRawTotal };
           }
           // ================================================================
+          //  PNL SIGN RECHECK HELPERS
+          // ================================================================
+          // Fetches Worker 1 open positions fresh (independent of RECHECK_POSITIONS).
+          // Returns null if the fetch fails, so the caller can fail closed.
+          async function fetchFreshOpenPositionsW1() {
+            try {
+              const st = await fetchRetry(`${WORKER_URL}/json`, 2, 300);
+              return extractOpenSyms(st).pos;
+            } catch (e) {
+              log(`  [pnl-recheck] fresh Worker 1 /json fetch failed: ${e?.message}`);
+              return null;
+            }
+          }
+          // Keeps a survivor only if its live PnL has the same sign now as it had at
+          // the start of the watch phase. Matches on symbol AND side.
+          async function applyPnlSignRecheck(survivors, tag) {
+            if (!survivors.length) return survivors;
+            const freshPos = await fetchFreshOpenPositionsW1();
+            if (!freshPos) {
+              log(`${tag}[pnl-recheck] Worker 1 positions unavailable -> dropping all ${survivors.length} survivor(s) (fail-closed)`);
+              return [];
+            }
+            return survivors.filter(w => {
+              const wantSide = w.live?.side ?? null;
+              const match = freshPos.find(p =>
+                sameSymbol(p.symbol, w.symbol) && posSideInfo(p).side === wantSide
+              );
+              const nowPnl = match ? pickNum(match, LIVE_PNL_KEYS).value : null;
+              const wasPnl = w.live?.livePnl ?? null;
+              const pass = nowPnl !== null && wasPnl !== null && nowPnl !== 0 && wasPnl !== 0 &&
+                           Math.sign(nowPnl) === Math.sign(wasPnl);
+              log(`  ${tag}[pnl-recheck] ${w.symbol} ${wantSide ? wantSide.toUpperCase() : '?'}: before=${wasPnl ?? 'n/a'} now=${nowPnl ?? (match ? 'n/a' : 'position not found')} -> ${pass ? 'PASS (same sign)' : 'DROP (sign changed or missing)'}`);
+              return pass;
+            });
+          }
+          // ================================================================
           //  ONE FULL PASS
           // ================================================================
           async function runPass(passMode, isFallback) {
@@ -1078,6 +1090,12 @@ jobs:
               .filter(w => !w2HasLivePositions)
               .filter(w => !(w2LastClosedSymbol && sameSymbol(w.symbol, w2LastClosedSymbol)))
               .sort((a, b) => b.score - a.score);
+            // --- PNL SIGN RECHECK (after watch): same sign as at start? ---
+            if (LIVE_MODE && IS_PNL_SIGN_RECHECK) {
+              log(`${tag}PnL sign recheck: ${survivors.length} survivor(s) before check`);
+              survivors = await applyPnlSignRecheck(survivors, tag);
+              log(`${tag}PnL sign recheck: ${survivors.length} survivor(s) after check`);
+            }
             if (IS_MAX_ADVERSE_GUARD) {
               log(`Max-adverse-guard: ON (drop if maxFavorablePct > ${MAX_FAVORABLE_PCT}%)`);
               const kept = [];
