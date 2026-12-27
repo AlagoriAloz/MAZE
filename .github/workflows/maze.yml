@@ -46,7 +46,6 @@ jobs:
       RECHECK_PNL_SIGN: ${{ vars.ANALYZER_RECHECK_PNL_SIGN || 'on' }}
       ENABLE_COOLDOWN: ${{ vars.ANALYZER_ENABLE_COOLDOWN || 'on' }}
       RETRY_DISPATCH_EVENT: ${{ vars.ANALYZER_RETRY_DISPATCH_EVENT || vars.RETRY_DISPATCH_EVENT || 'run_X' }}
-      W1_PNL_IDEAS_ONLY: ${{ vars.ANALYZER_W1_PNL_IDEAS_ONLY || vars.W1_PNL_IDEAS_ONLY }}
       GITHUB_REPOSITORY: ${{ github.repository }}
     steps:
       - name: Setup Node 20
@@ -144,9 +143,6 @@ jobs:
           const IS_PNL_SIGN_RECHECK = !['off', 'false', '0'].includes(RECHECK_PNL_SIGN_RAW);
           const ENABLE_COOLDOWN_RAW = String(process.env.ENABLE_COOLDOWN || 'on').trim().toLowerCase();
           const IS_ENABLE_COOLDOWN = !['off', 'false', '0'].includes(ENABLE_COOLDOWN_RAW);
-          // --- W1 PnL ideas only (default OFF) ---
-          const W1_PNL_IDEAS_ONLY_RAW = String(process.env.W1_PNL_IDEAS_ONLY || '').trim().toLowerCase();
-          const IS_W1_PNL_IDEAS_ONLY = ['on', 'true', '1'].includes(W1_PNL_IDEAS_ONLY_RAW);
           // --- Dispatch event settings ---
           const RETRY_DISPATCH_EVENT = process.env.RETRY_DISPATCH_EVENT || 'run_X';
           const GITHUB_REPOSITORY = process.env.GITHUB_REPOSITORY || '';
@@ -393,7 +389,7 @@ jobs:
               const closedAt   = ms(+t.closedAt || +t.updatedTime || 0);
               if (!(entryPrice > 0 && exitPrice > 0 && closedAt > 0)) { badFields++; continue; }
               if (!bySymbol[t.symbol]) bySymbol[t.symbol] = [];
-              bySymbol[t.symbol].push({ entryPrice, exitPrice, closedAt, pnl: pickNum(t, CLOSED_PNL_KEYS).value });
+              bySymbol[t.symbol].push({ entryPrice, exitPrice, closedAt });
               kept++;
             }
             for (const sym of Object.keys(bySymbol)) {
@@ -595,7 +591,6 @@ jobs:
           log(`  RECHECK_POSITIONS  = ${IS_RECHECK_POSITIONS ? 'ON' : 'OFF'}   (raw="${process.env.RECHECK_POSITIONS || ''}")`);
           log(`  RECHECK_PNL_SIGN   = ${IS_PNL_SIGN_RECHECK ? 'ON' : 'OFF'}   (raw="${process.env.RECHECK_PNL_SIGN || ''}")`);
           log(`  ENABLE_COOLDOWN    = ${IS_ENABLE_COOLDOWN ? 'ON' : 'OFF'}   (raw="${process.env.ENABLE_COOLDOWN || ''}")`);
-          log(`  W1_PNL_IDEAS_ONLY  = ${IS_W1_PNL_IDEAS_ONLY ? 'ON' : 'OFF'}   (raw="${process.env.W1_PNL_IDEAS_ONLY || ''}")`);
           log(`  DISPATCH EVENT     = "${RETRY_DISPATCH_EVENT}" on ${GITHUB_REPOSITORY}`);
           log(`  TOP_N=${TOP_N} WATCH_POOL=${WATCH_POOL} WATCH_MIN=${WATCH_MIN} ARTIFICIAL_SL_PCT=${ARTIFICIAL_SL_PCT}%`);
           log(`  TP_BPS=${TP_BPS_CFG} SL_BPS=${SL_BPS_CFG} MAX_SL_BPS=${MAX_SL_BPS} MIN_MOVE_BPS=${MIN_MOVE_BPS} NOTIONAL=${NOTIONAL}`);
@@ -934,6 +929,8 @@ jobs:
           // ================================================================
           //  PNL SIGN RECHECK HELPERS
           // ================================================================
+          // Fetches Worker 1 open positions fresh (independent of RECHECK_POSITIONS).
+          // Returns null if the fetch fails, so the caller can fail closed.
           async function fetchFreshOpenPositionsW1() {
             try {
               const st = await fetchRetry(`${WORKER_URL}/json`, 2, 300);
@@ -943,6 +940,8 @@ jobs:
               return null;
             }
           }
+          // Keeps a survivor only if its live PnL has the same sign now as it had at
+          // the start of the watch phase. Matches on symbol AND side.
           async function applyPnlSignRecheck(survivors, tag) {
             if (!survivors.length) return survivors;
             const freshPos = await fetchFreshOpenPositionsW1();
@@ -1019,17 +1018,6 @@ jobs:
               const ticker = tickers[sym];
               if (!ticker || !(ticker.lastPrice > 0)) continue;
               const currentPrice = ticker.lastPrice;
-              // --- W1 PNL IDEAS ONLY FILTER ---
-              if (IS_W1_PNL_IDEAS_ONLY) {
-                const trades = bySymbol1[sym];
-                const lastPnl = trades?.length ? trades.at(-1).pnl : null;
-                if (!(lastPnl > 0)) {
-                  log(`    ${sym} -> SKIPPED: W1_PNL_IDEAS_ONLY on, last W1 pnl=${lastPnl ?? 'n/a'} (not > 0)`);
-                  rows.push({ symbol: sym, side: null, current: currentPrice, score_bps: 0, agree: false, skip: 'w1_pnl_not_positive', live_side: null, live_pnl: null });
-                  continue;
-                }
-                log(`    ${sym}: W1_PNL_IDEAS_ONLY check PASS (last pnl=${lastPnl})`);
-              }
               const d1 = (LIVE_MODE || useW1) ? computeDirection(bySymbol1[sym], currentPrice) : null;
               const d2 = useW2 ? computeDirection(bySymbol2[sym], currentPrice) : null;
               const used = LIVE_MODE ? [d1].filter(Boolean) : [d1, d2].filter(Boolean);
