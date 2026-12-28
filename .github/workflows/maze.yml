@@ -1,3 +1,4 @@
+0
 name: Trend Analyzer (Simple Entry/Exit v4.11 - Unconditional Dispatch)
 on:
   repository_dispatch:
