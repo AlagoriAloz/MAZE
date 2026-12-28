@@ -38,6 +38,8 @@ jobs:
       REVERSE_MARGIN_PCT: ${{ vars.ANALYZER_REVERSE_MARGIN_PCT || vars.REVERSE_MARGIN_PCT }}
       ADAPTIVE_REVERSE: ${{ vars.ANALYZER_ADAPTIVE_REVERSE || vars.ADAPTIVE_REVERSE }}
       ADAPTIVE_REVERSE_THRESHOLD: ${{ vars.ANALYZER_ADAPTIVE_REVERSE_THRESHOLD || vars.ADAPTIVE_REVERSE_THRESHOLD }}
+      # ★ NEW
+      REVERSE_NEGATIVE_ONLY: ${{ vars.ANALYZER_REVERSE_NEGATIVE_ONLY || vars.REVERSE_NEGATIVE_ONLY }}
       MAX_ADVERSE_GUARD: ${{ vars.ANALYZER_MAX_ADVERSE_GUARD || vars.MAX_ADVERSE_GUARD }}
       MAX_FAVORABLE_PCT: ${{ vars.ANALYZER_MAX_FAVORABLE_PCT || vars.MAX_FAVORABLE_PCT || '0.7' }}
       PAIR_GATE: ${{ vars.ANALYZER_PAIR_GATE || vars.PAIR_GATE }}
@@ -120,6 +122,9 @@ jobs:
           const ADAPTIVE_REVERSE_RAW = String(process.env.ADAPTIVE_REVERSE || '').trim().toLowerCase();
           const IS_ADAPTIVE_REVERSE = ['on', 'true', '1'].includes(ADAPTIVE_REVERSE_RAW);
           const ADAPTIVE_REVERSE_THRESHOLD = Math.max(0, Math.min(100, Number(process.env.ADAPTIVE_REVERSE_THRESHOLD || '40')));
+          // ★ NEW — reverse only negative-PNL W1 symbols (overrides adaptive-reverse)
+          const REVERSE_NEGATIVE_ONLY_RAW = String(process.env.REVERSE_NEGATIVE_ONLY || '').trim().toLowerCase();
+          const IS_REVERSE_NEGATIVE_ONLY = ['on', 'true', '1'].includes(REVERSE_NEGATIVE_ONLY_RAW);
           let isReverseActive = IS_REVERSE_MANUAL;
           let adaptiveReverseTriggered = false;
           let last5HedgeWr = null;
@@ -513,7 +518,6 @@ jobs:
             const considered = [];
             const best = new Map();
             let idx = 0;
-            log(`  PNL FILTER: ${isReverseActive ? 'REVERSE ON -> only livePnl < 0' : 'REVERSE OFF -> only livePnl > 0'}`);
             for (const p of positions) {
               idx++;
               log(`  [pos ${idx}/${positions.length}] raw=${J(p, 500)}`);
@@ -530,14 +534,6 @@ jobs:
                 gate: null, passed: true
               };
               log(`    ${e.symbol}: side=${e.side.toUpperCase()} [via ${si.via}] livePnl=${e.livePnl ?? 'n/a'}${pp.key ? ` (field "${pp.key}")` : ' (NO pnl field matched)'} openedAt=${openedAt ? iso(openedAt) : 'n/a'}${ot.key ? ` (field "${ot.key}")` : ' (NO open-time field matched)'}`);
-              // --- PNL DIRECTION FILTER ---
-              // No reverse: only positive livePnl
-              // Reverse (adaptive or manual): only negative livePnl
-              const pnlOk = e.livePnl !== null && (isReverseActive ? e.livePnl < 0 : e.livePnl > 0);
-              if (!pnlOk) {
-                log(`    PNL FILTER: skipped (livePnl=${e.livePnl ?? 'n/a'}, required ${isReverseActive ? '< 0 (REVERSE)' : '> 0 (NORMAL)'})`);
-                continue;
-              }
               if (IS_PAIR_GATE) {
                 log(`    pair gate: ON — evaluating`);
                 e.gate = evalPairGate(e); e.passed = e.gate.pass;
@@ -570,6 +566,33 @@ jobs:
           const cooldownBlocked = (sym, side) => IS_ENABLE_COOLDOWN && cooldownActive(sym, side);
           const cdText = (sym, side) => { const s = cooldownLeftSec(sym, side); return s > 0 ? `ACTIVE (${s}s left)` : 'none'; };
           // ================================================================
+          //  ★ NEW — W1 LAST-PNL MAP BUILDER
+          //  Builds { [symbol]: { pnl, closedAt } } from raw Worker 1 PNL data.
+          //  Used by REVERSE_NEGATIVE_ONLY to decide per-symbol reversal.
+          // ================================================================
+          function buildW1LastPnlMap(raw) {
+            const PNL_KEYS = ['closedPnl','realisedPnl','realizedPnl','realizedPnL','netPnl','pnl','profit'];
+            const map = {};
+            for (const t of (Array.isArray(raw) ? raw : [])) {
+              if (!t || !t.symbol) continue;
+              const toMs2 = v => (v > 0 && v < 1e11) ? v * 1000 : v;
+              const closedAt = toMs2(+t.closedAt || +t.updatedTime || +t.time || +t.timestamp || 0);
+              if (!closedAt) continue;
+              let pnl = null;
+              for (const k of PNL_KEYS) {
+                const v = t[k];
+                if (v !== undefined && v !== null && v !== '' && Number.isFinite(+v)) { pnl = +v; break; }
+              }
+              if (pnl === null) continue;
+              if (!map[t.symbol] || closedAt > map[t.symbol].closedAt) {
+                map[t.symbol] = { pnl, closedAt };
+              }
+            }
+            const syms = Object.keys(map).length;
+            log(`  W1 last-PNL map built: ${syms} symbol(s) with readable PNL`);
+            return map;
+          }
+          // ================================================================
           //  MAIN EXECUTION
           // ================================================================
           log('==================================================');
@@ -583,6 +606,8 @@ jobs:
           log(`  HEDGE              = ${IS_HEDGE ? 'ON' : 'OFF'}   (raw="${process.env.HEDGE || ''}")`);
           log(`  REVERSE (MANUAL)   = ${IS_REVERSE_MANUAL ? 'ON' : 'OFF'}   (raw="${process.env.REVERSE || ''}") marginPct=${REVERSE_MARGIN_PCT}`);
           log(`  ADAPTIVE_REVERSE   = ${IS_ADAPTIVE_REVERSE ? 'ON' : 'OFF'}   (raw="${process.env.ADAPTIVE_REVERSE || ''}") threshold=${ADAPTIVE_REVERSE_THRESHOLD}%`);
+          // ★ NEW log line
+          log(`  REVERSE_NEGATIVE_ONLY= ${IS_REVERSE_NEGATIVE_ONLY ? 'ON  ← overrides adaptive-reverse; reverses only negative-PNL W1 symbols' : 'OFF'}   (raw="${process.env.REVERSE_NEGATIVE_ONLY || ''}")`);
           log(`  MAX_ADVERSE_GUARD  = ${IS_MAX_ADVERSE_GUARD ? 'ON' : 'OFF'}   (raw="${process.env.MAX_ADVERSE_GUARD || ''}") cap=${MAX_FAVORABLE_PCT}%`);
           log(`  RECHECK_POSITIONS  = ${IS_RECHECK_POSITIONS ? 'ON' : 'OFF'}   (raw="${process.env.RECHECK_POSITIONS || ''}")`);
           log(`  ENABLE_COOLDOWN    = ${IS_ENABLE_COOLDOWN ? 'ON' : 'OFF'}   (raw="${process.env.ENABLE_COOLDOWN || ''}")`);
@@ -629,8 +654,14 @@ jobs:
           } catch (e) {
             log('WARN: Cannot reach worker state /json:', e?.message);
           }
-          // --- ADAPTIVE REVERSE EVALUATION ---
-          if (IS_ADAPTIVE_REVERSE) {
+          // ★ --- ADAPTIVE REVERSE / REVERSE_NEGATIVE_ONLY EVALUATION ---
+          if (IS_REVERSE_NEGATIVE_ONLY) {
+            // Takes full precedence: skip adaptive-reverse, global flag stays OFF,
+            // per-symbol reversal is handled inside runPass().
+            isReverseActive = false;
+            adaptiveReverseTriggered = false;
+            log(`[reverse-negative-only] ON — adaptive-reverse OVERRIDDEN. Reversal decided per-symbol from W1 last-trade PNL.`);
+          } else if (IS_ADAPTIVE_REVERSE) {
             const l5 = stateData?.winrates?.hedge?.last5;
             if (l5 && typeof l5 === 'object') {
               last5HedgeTotal = Number(l5.total ?? 0);
@@ -652,6 +683,8 @@ jobs:
             isReverseActive = IS_REVERSE_MANUAL;
             log(`[adaptive-reverse] OFF -> Manual REVERSE mode active (${isReverseActive ? 'ON' : 'OFF'})`);
           }
+          // ★ Build per-symbol last-PNL map (only costs a loop when flag is ON)
+          const w1LastPnlMap = IS_REVERSE_NEGATIVE_ONLY ? buildW1LastPnlMap(pnlData) : {};
           // ================================================================
           //  STEP 1c: WORKER 2 GATEKEEPER (LIVE POSITIONS & LAST CLOSED TRADE)
           // ================================================================
@@ -984,15 +1017,24 @@ jobs:
               let primarySide = null;
               const score = used.length ? used.reduce((s, d) => s + Math.abs(d.moveBps), 0) / used.length : 0;
               const live = LIVE_MODE ? liveMap.get(sym) : null;
+              // ★ Per-symbol reverse decision
+              let shouldReverse;
+              if (IS_REVERSE_NEGATIVE_ONLY) {
+                const lastW1 = w1LastPnlMap[sym];
+                shouldReverse = !!(lastW1 && lastW1.pnl < 0);
+                log(`    [rev-neg-only] ${sym}: lastW1Pnl=${lastW1 ? lastW1.pnl.toFixed(4) : 'n/a (no PNL field)'} closedAt=${lastW1 ? iso(lastW1.closedAt) : 'n/a'} -> ${shouldReverse ? '⚡ REVERSE' : '✓ normal'}`);
+              } else {
+                shouldReverse = isReverseActive;
+              }
               if (LIVE_MODE) {
                 primarySide = live.side;
-                side = isReverseActive ? flipSide(primarySide) : primarySide;
+                side = shouldReverse ? flipSide(primarySide) : primarySide;
                 agree = true;
                 if (!IS_HEDGE && cooldownBlocked(sym, side)) skip = 'cooldown';
               } else {
                 primarySide = used[0].direction;
                 agree = primarySide !== 'neutral' && used.every(d => d.direction === primarySide);
-                side = (isReverseActive && primarySide !== 'neutral') ? flipSide(primarySide) : primarySide;
+                side = (shouldReverse && primarySide !== 'neutral') ? flipSide(primarySide) : primarySide;
                 if (!agree) skip = 'no_agreement';
                 else if (openSyms.has(sym)) skip = 'open_position';
                 else if (!IS_HEDGE && cooldownBlocked(sym, side)) skip = 'cooldown';
