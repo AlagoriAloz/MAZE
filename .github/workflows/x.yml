@@ -45,6 +45,7 @@ jobs:
       NOTIONAL_USD:               ${{ vars.NOTIONAL_USD || '300' }}
       ACCOUNT_EQUITY_USD:         ${{ vars.ACCOUNT_EQUITY_USD }}
       MAX_NOTIONAL_USD:           ${{ vars.MAX_NOTIONAL_USD || '500' }}
+      MAX_STOP_PCT:               ${{ vars.MAX_STOP_PCT || '2.5' }}
       # ── Symbol Filter (blacklist | whitelist) ──
       SYMBOL_MODE:                ${{ vars.SYMBOL_MODE || 'blacklist' }}
       SYMBOL_LIST:                ${{ vars.SYMBOL_LIST || 'BTCUSDT,ETHUSDT,BNBUSDT,SOLUSDT,DOGEUSDT,USDCUSDT' }}
@@ -107,7 +108,7 @@ jobs:
             rr:              num('RR_TARGET', 3),
             cost:            0.12,
             minStop:         0.40,
-            maxStop:         2.50,
+            maxStop:         num('MAX_STOP_PCT', 2.5),
             maxSpread:       0.20,
             minRoomR:        1.0,
             entryTtlMin:     10,
@@ -647,6 +648,7 @@ jobs:
             const tp = snap(entry + r.dir * C.rr * risk, Math.round);
             if (!(tp > 0 && (L ? tp > entry : tp < entry))) return no('invalid target after rounding');
             const riskPct = risk / entry * 100;
+            if (riskPct > C.maxStop + 1e-9) return no(`stop ${riskPct.toFixed(2)}% > max ${C.maxStop}%`);
             const rawNotional = C.equity > 0
               ? (C.equity * C.riskPct * mult / riskPct)
               : (C.notionalUsd * mult);
@@ -836,7 +838,7 @@ jobs:
             log(`mode=${C.dry ? 'DRY RUN' : 'LIVE'} | minScore=${C.minScore} (extreme=${C.bestMinScore}) | ` +
                 `hedge=${C.enableHedge} | runX=${C.enableRunX} | checkPos=${C.checkPositions}`);
             log(`sizing=${C.equity > 0 ? `equity $${C.equity} (${C.riskPct}% risk)` : `fixed $${C.notionalUsd}`} | ` +
-                `maxNotional=$${C.maxNotional} | topN=${C.topN} | maxOpen=${C.maxOpenLive}`);
+                `maxNotional=$${C.maxNotional} | maxStop=${C.maxStop}% | topN=${C.topN} | maxOpen=${C.maxOpenLive}`);
             log(`symbolFilter (${C.symbolMode}): ${[...SYMBOL_SET].join(', ')}`);
             endGroup();
             group('Whiteboard state & resolved trades');
