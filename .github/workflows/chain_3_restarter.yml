@@ -213,8 +213,8 @@ jobs:
           const EXCHANGE=(process.env.EXCHANGE||"bybit").toLowerCase();
           const BYBIT_API_KEY = process.env.BYBIT_API_KEY || "";
           const BYBIT_SECRET_KEY = process.env.BYBIT_SECRET_KEY || "";
-          const BYBIT_API = process.env.BYBIT_BASE || "https://lonely-manya-mazetofutures-c11b521d.koyeb.app";
-          const BYBIT_SPOT = process.env.BYBIT_BASE || "https://lonely-manya-mazetofutures-c11b521d.koyeb.app";
+          const BYBIT_API = process.env.BYBIT_BASE || "https://6uavkdheat.apps.bot-hosting.cloud";
+          const BYBIT_SPOT = process.env.BYBIT_BASE || "https://6uavkdheat.apps.bot-hosting.cloud";
           const BINANCE_TESTNET_BASE = process.env.BINANCE_TESTNET_BASE || "https://lonely-manya-mazetofutures-c11b521d.koyeb.app";
           log(`🔗 Bybit proxy   : ${BYBIT_API}`);
           log(`🔗 Binance testnet: ${BINANCE_TESTNET_BASE}`);
