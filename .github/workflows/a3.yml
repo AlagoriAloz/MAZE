@@ -36,26 +36,85 @@ jobs:
             }
             core.setOutput('skip', 'true');
             await github.rest.actions.cancelWorkflowRun({ owner, repo, run_id: myRunId });
+
       - name: 🚀 A3 Work
         if: steps.guard.outputs.skip != 'true'
         run: |
           echo "⏳ A3 started at $(date)"
-          sleep 120  # 20 minutes
+          sleep 1200  # 20 minutes
           echo "✅ A3 done at $(date)"
+
       - name: 🔁 Trigger X and Restart Loop (A1)
         if: steps.guard.outputs.skip != 'true'
+        env:
+          WORKER_URL_2: ${{ secrets.WORKER_URL_2 }}
         uses: actions/github-script@v7
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           script: |
-            // 1. Trigger X (Ideas Pusher)
-            await github.rest.repos.createDispatchEvent({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              event_type: 'run_X'
-            });
-            console.log('✅ Dispatched run_X');
-            // 2. Trigger A1 (Restart the loop)
+            const WORKER_URL_2 = (process.env.WORKER_URL_2 || '').replace(/\/+$/, '');
+
+            // ── Helper: check if a position is active ──
+            function isPositionActive(p) {
+              if (!p) return false;
+              if (p.status && String(p.status).toLowerCase() === 'closed') return false;
+              const numKeys = ['size', 'positionAmt', 'qty', 'amount', 'notional', 'contracts'];
+              for (const k of numKeys) {
+                const v = p[k];
+                if (v !== undefined && v !== null && v !== '' && Number.isFinite(+v)) {
+                  if (Math.abs(+v) > 0) return true;
+                }
+              }
+              if (p.symbol && (p.isOpen === true || p.status === 'open' || p.status === 'ACTIVE')) return true;
+              return false;
+            }
+
+            // ── Check Worker 2 for live positions ──
+            let w2HasLivePositions = false;
+
+            if (!WORKER_URL_2) {
+              console.log('[worker2-gate] WORKER_URL_2 not configured — skipping check.');
+            } else {
+              console.log(`[worker2-gate] Fetching ${WORKER_URL_2}/json ...`);
+              try {
+                const res = await fetch(`${WORKER_URL_2}/json`, {
+                  headers: { 'User-Agent': 'a3-workflow' }
+                });
+                if (!res.ok) throw new Error(`HTTP ${res.status}`);
+                const stateData = await res.json();
+                const rawPos = Array.isArray(stateData?.positions)       ? stateData.positions
+                             : Array.isArray(stateData?.openPositions)   ? stateData.openPositions
+                             : Array.isArray(stateData?.data?.positions) ? stateData.data.positions
+                             : [];
+                const activePos = rawPos.filter(p => isPositionActive(p));
+                w2HasLivePositions = activePos.length > 0;
+                if (w2HasLivePositions) {
+                  console.log(`[worker2-gate] ⚠️ LIVE ACTIVE POSITION(S) FOUND (${activePos.length}) → will skip run_X`);
+                  for (const p of activePos) {
+                    console.log(`    - symbol=${p.symbol ?? '?'} size=${p.size ?? p.positionAmt ?? p.qty ?? 'n/a'}`);
+                  }
+                } else {
+                  console.log('[worker2-gate] ✅ No active live positions on Worker 2 → will dispatch run_X');
+                }
+              } catch (e) {
+                console.log(`[worker2-gate] WARN: Could not fetch Worker 2 /json: ${e?.message} — defaulting to NO live positions`);
+              }
+            }
+
+            // ── Dispatch logic ──
+            if (!w2HasLivePositions) {
+              // No live positions → trigger both X and A1
+              await github.rest.repos.createDispatchEvent({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                event_type: 'run_X'
+              });
+              console.log('✅ Dispatched run_X');
+            } else {
+              console.log('⛔ Skipped run_X — Worker 2 has live active position(s)');
+            }
+
+            // Always trigger A1
             await github.rest.repos.createDispatchEvent({
               owner: context.repo.owner,
               repo: context.repo.repo,
