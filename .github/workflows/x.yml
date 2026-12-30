@@ -12,7 +12,7 @@ concurrency:
 jobs:
   push:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 12
     env:
       # ── Worker & Dispatch ──
       WORKER_URL:                 ${{ secrets.WORKER_URL }}
@@ -31,12 +31,6 @@ jobs:
       ENABLE_RUN_X:               ${{ vars.ENABLE_RUN_X || 'true' }}
       CHECK_LIVE_POSITIONS:       ${{ vars.CHECK_LIVE_POSITIONS || 'true' }}
       CHECK_POSITIONS_TIMEOUT_MS: "120000"
-      # ── Live Watch (before push) ──
-      ENABLE_LIVE_WATCH:          "true"
-      WATCH_SEC:                  "120"
-      WATCH_CANDIDATES:           "6"
-      WATCH_MAX_ADJUST:           "20"
-      WATCH_REQUIRE_RIGHT:        "false"   # true = push only RIGHT coins
       # ── Tuning ──
       TOP_N:                      ${{ vars.TOP_N }}
       NOTIONAL_USD:               ${{ vars.NOTIONAL_USD }}
@@ -48,10 +42,10 @@ jobs:
       KILL_SWITCH_ENABLED:        "true"
       NO_SIGNAL_DELAY_MS:         "300000"
       # ── 60m Best Entry (Extreme) ──
-      BEST_ENTRY_WINDOW_MIN:      "60"    # lookback for 60m high (short) / 60m low (long)
-      BEST_ENTRY_TOLERANCE_BPS:   "30"    # max distance from extreme to count as "at extreme"
-      BEST_ENTRY_FORCE_QUALIFY:   "true"  # extreme setups qualify below MIN_SCORE_THRESHOLD
-      BEST_ENTRY_MIN_SCORE:       "50"    # floor score for extreme push and for watch shortlist
+      BEST_ENTRY_WINDOW_MIN:      "60"
+      BEST_ENTRY_TOLERANCE_BPS:   "30"
+      BEST_ENTRY_FORCE_QUALIFY:   "true"
+      BEST_ENTRY_MIN_SCORE:       "50"
     steps:
       - name: Setup Node 20
         uses: actions/setup-node@v4
@@ -74,7 +68,7 @@ jobs:
           const env  = (k, d) => { const v = (process.env[k] ?? '').trim(); return v === '' ? d : v; };
           const num  = (k, d) => { const v = Number(env(k, String(d))); return Number.isFinite(v) ? v : d; };
           const flag = (k, d) => ['1','true','yes','on'].includes(env(k, d ? 'true' : 'false').toLowerCase());
-          const UA            = 'gh-actions-sniper/4.1.0';
+          const UA            = 'gh-actions-sniper/4.0.0';
           const BYBIT_PROXY   = env('BYBIT_PROXY', '').replace(/\/+$/, '');
           const BINANCE_PROXY = env('BINANCE_PROXY', '').replace(/\/+$/, '');
           const PUSH_URL      = env('WORKER_PUSH_URL', '');
@@ -92,11 +86,6 @@ jobs:
             enableRunX:           flag('ENABLE_RUN_X', true),
             checkLivePositions:   flag('CHECK_LIVE_POSITIONS', true),
             checkPositionsWaitMs: num('CHECK_POSITIONS_TIMEOUT_MS', 120000),
-            liveWatch:            flag('ENABLE_LIVE_WATCH', true),
-            watchSec:             num('WATCH_SEC', 120),
-            watchCandidates:      num('WATCH_CANDIDATES', 6),
-            watchMaxAdj:          num('WATCH_MAX_ADJUST', 20),
-            watchRequireRight:    flag('WATCH_REQUIRE_RIGHT', false),
             universeSize:         num('UNIVERSE_SIZE', 60),
             minTurnover:          num('MIN_TURNOVER_24H', 2000000),
             binanceCheck:         flag('BINANCE_CROSSCHECK', true),
@@ -128,6 +117,13 @@ jobs:
             bestTolBps:           num('BEST_ENTRY_TOLERANCE_BPS', 30),
             bestForce:            flag('BEST_ENTRY_FORCE_QUALIFY', true),
             bestMinScore:         num('BEST_ENTRY_MIN_SCORE', 50),
+            /* ── 2-minute live tape watch ── */
+            watchMs:              120000,   // observation window
+            watchCandidates:      6,        // top-N fed into the watch
+            watchMinTrades:       20,       // drop if fewer live trades collected
+            watchMaxRunR:         0.75,     // drop if price already ran this many R toward TP
+            watchAutoFailR:       0.50,     // instant −20 if price moved this many R against
+            watchAdjMax:          20,       // maximum absolute score adjustment (±)
           };
           const W = {
             impulse: 9, hold: 9, tight: 9, compression: 7, location: 8, proximity: 8,
@@ -207,6 +203,154 @@ jobs:
               : Math.max(...win.map(b => b.h));
             const distBps = Math.abs((side === 'long' ? last.c - ref : ref - last.c) / ref) * 10000;
             return { ref, win, distBps, hit: distBps <= C.bestTolBps };
+          }
+          /* ═══════════════════════════════════════════════════════════════
+             2-MINUTE LIVE TAPE WATCH  (Pass 2.5)
+             ─────────────────────────────────────────────────────────────
+             Takes up to C.watchCandidates scored results with score ≥
+             C.bestMinScore, polls Bybit every 15 s for C.watchMs ms,
+             and returns a Map<"SYMBOL:side", WatchResult> where:
+               adjustment  ∈ [−20, +20]
+               verdict     ∈ 'RIGHT' | 'NEUTRAL' | 'WRONG'
+               dropped     boolean
+               reason      string | null
+             Four components (weights sum to 1.0):
+               priceMov   0.40  – did price move in trade direction?
+               orderFlow  0.25  – did buying (long) / selling (short) dominate?
+               timeProfit 0.20  – fraction of trades on the right side of startPrice
+               favVsAdv   0.15  – max favourable move vs max adverse move
+             Each component is normalised to [−1, +1]; composite × 20 = adj.
+          ═══════════════════════════════════════════════════════════════ */
+          function computeWatchResult(r, startPrice, trades) {
+            const L        = r.side === 'long';
+            const riskAbs  = Math.abs(r.entry - r.stop);
+            const dirSign  = L ? 1 : -1;
+            /* ── not enough data ── */
+            if (trades.length < C.watchMinTrades) {
+              return { adjustment: 0, verdict: 'NEUTRAL', dropped: true, reason: 'few_watch_trades' };
+            }
+            const sorted    = [...trades].sort((a, b) => a.t - b.t);
+            const finalPrice = sorted[sorted.length - 1].p;
+            /* ── auto-fail: stop broken ── */
+            if (L ? finalPrice <= r.stop : finalPrice >= r.stop) {
+              return { adjustment: -C.watchAdjMax, verdict: 'WRONG', dropped: true, reason: 'stop_broken' };
+            }
+            /* ── auto-fail: 0.5 R adverse move ── */
+            const adverseAbs = Math.max(0, (L ? startPrice - finalPrice : finalPrice - startPrice));
+            if (adverseAbs >= C.watchAutoFailR * riskAbs) {
+              return { adjustment: -C.watchAdjMax, verdict: 'WRONG', dropped: true, reason: `adverse_${C.watchAutoFailR}R` };
+            }
+            /* ── max favourable and adverse across every trade ── */
+            let maxFav = 0, maxAdv = 0;
+            for (const t of sorted) {
+              const mov = (t.p - startPrice) * dirSign;
+              if (mov > 0) maxFav = Math.max(maxFav, mov);
+              else         maxAdv = Math.max(maxAdv, -mov);
+            }
+            /* ── 1. price movement (40 %) ── */
+            // Normalise against 1 R; clamp to [−1, +1]
+            const priceDeltaR = ((finalPrice - startPrice) * dirSign) / riskAbs;
+            const priceSig    = clamp(priceDeltaR, -1, 1);
+            /* ── 2. order flow (25 %) ── */
+            let buyVol = 0, sellVol = 0;
+            for (const t of sorted) {
+              const vol = t.p * t.q;
+              if (t.buy) buyVol += vol; else sellVol += vol;
+            }
+            const totalVol  = buyVol + sellVol;
+            const flowRatio = totalVol > 0 ? (L ? buyVol / totalVol : sellVol / totalVol) : 0.5;
+            // 50 % → 0, 75 % → +1, 25 % → −1
+            const flowSig = clamp((flowRatio - 0.5) * 4, -1, 1);
+            /* ── 3. time in profit (20 %) ── */
+            const inProfit  = sorted.filter(t => (L ? t.p > startPrice : t.p < startPrice)).length;
+            const timeSig   = clamp((inProfit / sorted.length - 0.5) * 4, -1, 1);
+            /* ── 4. favourable vs adverse (15 %) ── */
+            const favVsAdv = maxFav + maxAdv > 0 ? maxFav / (maxFav + maxAdv) : 0.5;
+            const favSig   = clamp((favVsAdv - 0.5) * 4, -1, 1);
+            /* ── composite ── */
+            const composite  = priceSig * 0.40 + flowSig * 0.25 + timeSig * 0.20 + favSig * 0.15;
+            const adjustment = +((composite * C.watchAdjMax).toFixed(1));
+            const verdict    = adjustment >= 5 ? 'RIGHT' : adjustment <= -5 ? 'WRONG' : 'NEUTRAL';
+            /* ── drop: WRONG verdict ── */
+            if (verdict === 'WRONG') {
+              return { adjustment, verdict, dropped: true, reason: 'watch_wrong' };
+            }
+            /* ── drop: price already ran 0.75 R toward TP ── */
+            const favorableAbs = Math.max(0, (L ? finalPrice - startPrice : startPrice - finalPrice));
+            if (favorableAbs >= C.watchMaxRunR * riskAbs) {
+              return { adjustment, verdict, dropped: true, reason: `ran_${C.watchMaxRunR}R` };
+            }
+            /* ── drop: post-watch stop distance out of risk range ── */
+            const newRiskPct = (Math.abs(finalPrice - r.stop) / finalPrice) * 100;
+            const minRisk    = Math.max(C.minRiskPct, C.costPct * 2.5);
+            if (newRiskPct < minRisk || newRiskPct > C.maxRiskPct) {
+              return { adjustment, verdict, dropped: true, reason: 'risk_range_post_watch' };
+            }
+            return {
+              adjustment,
+              verdict,
+              dropped: false,
+              reason: null,
+              /* detail for logs / idea payload */
+              detail: {
+                n:         sorted.length,
+                priceSig:  +priceSig.toFixed(3),
+                flowSig:   +flowSig.toFixed(3),
+                timeSig:   +timeSig.toFixed(3),
+                favSig:    +favSig.toFixed(3),
+                flowRatio: +flowRatio.toFixed(3),
+                maxFavR:   +(maxFav / riskAbs).toFixed(3),
+                maxAdvR:   +(maxAdv / riskAbs).toFixed(3),
+              },
+            };
+          }
+          async function watchLiveTape(candidates) {
+            const watchMs      = C.watchMs;
+            const pollInterval = 15000;
+            const startTime    = Date.now();
+            /* ── initialise per-candidate state ── */
+            const trackers = new Map();
+            for (const r of candidates) {
+              const key        = `${r.symbol}:${r.side}`;
+              const startPrice = r.tape?.lastPrice ?? r.entry;
+              trackers.set(key, { r, startPrice, trades: [], seen: new Set() });
+            }
+            const syms = candidates.map(r => r.symbol);
+            log(`👁 watch: ${syms.join(', ')} for ${watchMs / 1000}s`);
+            /* ── polling loop ── */
+            while (Date.now() - startTime < watchMs) {
+              const remaining = watchMs - (Date.now() - startTime);
+              await sleep(Math.min(pollInterval, remaining));
+              await Promise.all([...trackers.values()].map(async trk => {
+                const raw = await bybit(
+                  `/v5/market/recent-trade?category=linear&symbol=${trk.r.symbol}&limit=1000`
+                );
+                if (!Array.isArray(raw?.list)) return;
+                for (const t of raw.list) {
+                  if (+t.time < startTime) continue;
+                  /* deduplicate: execId when present, otherwise composite key */
+                  const id = t.execId || `${t.time}|${t.price}|${t.size}|${t.side}`;
+                  if (trk.seen.has(id)) continue;
+                  trk.seen.add(id);
+                  trk.trades.push({
+                    p:   +t.price,
+                    q:   +t.size || 0,
+                    buy: String(t.side).toLowerCase() === 'buy',
+                    t:   +t.time,
+                  });
+                }
+              }));
+              const elapsed = ((Date.now() - startTime) / 1000).toFixed(0);
+              const counts  = [...trackers.values()].map(trk =>
+                `${trk.r.symbol}:${trk.trades.length}`).join(' ');
+              log(`👁 [${elapsed}s] trade counts — ${counts}`);
+            }
+            /* ── compute results ── */
+            const results = new Map();
+            for (const [key, trk] of trackers) {
+              results.set(key, computeWatchResult(trk.r, trk.startPrice, trk.trades));
+            }
+            return results;
           }
           /* ═══════════════════════════════════════════════════════════════
              WORKER 2 POSITION CHECKER & DISPATCH TRIGGER
@@ -301,7 +445,7 @@ jobs:
                   const key      = `${tgt.symbolFull}|${tgt.side}`;
                   const isOpened = openPositions.some(p => {
                     const sym = String(p.symbol || p.symbol_full || p.symbolFull || '').toUpperCase();
-                    if (sym !== tgt.symbolFull && sym !== tgt.base) return false;
+                    if (!(sym === tgt.symbolFull || sym === tgt.base || sym.startsWith(tgt.base))) return false;
                     const amt      = Number(p.positionAmt || p.size || 0);
                     const rawSide  = String(p.side || p.positionSide || (amt > 0 ? 'long' : amt < 0 ? 'short' : '')).toLowerCase();
                     const normSide = rawSide === 'buy' ? 'long' : rawSide === 'sell' ? 'short' : rawSide;
@@ -336,7 +480,6 @@ jobs:
             const stabHi = Math.max(...stab.map(b => b.h));
             const stabLo = Math.min(...stab.map(b => b.l));
             const compression = avg(trueRanges(stab)) / Math.max(avg(trueRanges(pre)), 1e-12);
-            // Build setup from a (hi, lo) impulse pair
             const build = (hi, lo, viaExt) => {
               if (!viaExt) {
                 if (side === 'long'  && stabLo <= lo) return null;
@@ -355,7 +498,6 @@ jobs:
                        stabRangeAtr, holdAtr, compression, retrace,
                        extremeRef: ext.ref, extDistBps: ext.distBps, extremePath: viaExt };
             };
-            // Standard reversal structure (impulse → pullback inside pre-window)
             const stdStruct = (() => {
               let hi, lo, hiI, loI;
               if (side === 'long') {
@@ -371,7 +513,6 @@ jobs:
               for (let i = loI; i < pre.length; i++) if (pre[i].h > hi) { hi = pre[i].h; hiI = i; }
               return hiI > loI ? { hi, lo } : null;
             })();
-            // 60m extreme structure (impulse leading into the 60m extreme)
             const extStruct = (() => {
               const idx = ext.win.findIndex(b => (side === 'long' ? b.l === ext.ref : b.h === ext.ref));
               if (idx <= 0) return null;
@@ -440,7 +581,6 @@ jobs:
             const atExtreme  = extDistBps <= C.bestTolBps;
             if (setup.extremePath && !atExtreme) return { reject: 'extreme_lost' };
             if (!atExtreme && (L ? entry < setup.stabLo : entry > setup.stabHi)) return { reject: 'hold_broken' };
-            // At 60m extreme → invalidation = 60m extreme (tight stop); otherwise stab range
             const stopRef = atExtreme ? ref : (L ? setup.stabLo : setup.stabHi);
             const buffer  = Math.max(0.10, C.stopAtrBuffer * setup.atrPct) / 100;
             const stop    = L ? stopRef * (1 - buffer) : stopRef * (1 + buffer);
@@ -475,87 +615,6 @@ jobs:
             return { symbol: setup.symbol, side: setup.side, setup, tape,
                      entry, stop, tp, riskPct, rewardPct, sideIncl, accelSide, roomR, f, parts, score,
                      extreme: atExtreme, extDistBps, extremeRef: ref };
-          }
-          /* ───────── LIVE WATCH + RESCORE ───────── */
-          async function collectTape(symbols, windowMs) {
-            const start = Date.now();
-            const tape  = new Map(symbols.map(s => [s, new Map()]));
-            while (true) {
-              await Promise.all(symbols.map(async sym => {
-                const r = await bybit(`/v5/market/recent-trade?category=linear&symbol=${sym}&limit=1000`);
-                for (const t of r?.list || []) {
-                  if (+t.time < start || +t.time > start + windowMs) continue;
-                  tape.get(sym).set(t.execId, { p: +t.price, q: +t.size, buy: t.side === 'Buy', t: +t.time });
-                }
-              }));
-              const left = start + windowMs - Date.now();
-              if (left <= 0) break;
-              await sleep(Math.min(5000, left));
-            }
-            return tape;
-          }
-          function rescore(c, trades) {
-            if (trades.length < 20) {
-              return { ...c, baseScore: c.score, planOk: false, rejected: 'no_data',
-                       watch: { status: 'NO_DATA', adj: 0, move: 0 } };
-            }
-            const L     = c.side === 'long';
-            const p0    = trades[0].p;
-            const last  = trades[trades.length - 1].p;
-            const risk  = c.entry * c.riskPct / 100;
-            const rs    = trades.map(t => (L ? t.p - p0 : p0 - t.p) / risk);
-            const move  = rs[rs.length - 1];
-            const mfe   = rs.reduce((m, r) => Math.max(m, r), 0);
-            const mae   = rs.reduce((m, r) => Math.max(m, -r), 0);
-            const share = rs.filter(r => r > 0).length / rs.length;
-            const incl  = inclineOf(trades).incl;
-            const flow  = L ? incl : 100 - incl;
-            // level that must hold (5 bps allowance for noise)
-            const level = c.extreme ? c.extremeRef : (L ? c.setup.stabLo : c.setup.stabHi);
-            const limit = L ? level * 0.9995 : level * 1.0005;
-            const broke = trades.some(t => L ? t.p < limit : t.p > limit);
-            const unit  = v => clamp(v, -1, 1);
-            const quality = 0.40 * unit(move / 0.3)
-                          + 0.25 * unit((flow - 50) / 8)
-                          + 0.20 * unit((share - 0.5) * 2.5)
-                          + 0.15 * unit((mfe - mae) / 0.3);
-            const failed = broke || mae >= 0.5;
-            const adj    = failed ? -C.watchMaxAdj : quality * C.watchMaxAdj;
-            const status = failed || adj <= -5 ? 'WRONG' : adj >= 5 ? 'RIGHT' : 'NEUTRAL';
-            // refresh the trade plan at the current price, keeping the same stop
-            const riskPct = ((L ? last - c.stop : c.stop - last) / last) * 100;
-            const planOk  = riskPct >= Math.max(C.minRiskPct, C.costPct * 2.5) && riskPct <= C.maxRiskPct;
-            const plan = planOk ? {
-              entry:      last,
-              riskPct,
-              rewardPct:  riskPct * C.rrTarget,
-              tp:         last * (1 + (L ? 1 : -1) * riskPct * C.rrTarget / 100),
-              roomR:      (L ? c.setup.hi - last : last - c.setup.lo) / (last * riskPct / 100),
-              extDistBps: Math.abs(last - c.extremeRef) / c.extremeRef * 10000,
-            } : {};
-            const rejected = status === 'WRONG' ? 'wrong'
-                           : move > 0.75 ? 'ran_too_far'
-                           : !planOk ? 'risk_range' : null;
-            return { ...c, ...plan, planOk, rejected, baseScore: c.score,
-                     score: clamp(c.score + adj, 0, 100),
-                     watch: { status, adj: +adj.toFixed(1), move: +move.toFixed(2),
-                              mfe: +mfe.toFixed(2), mae: +mae.toFixed(2),
-                              flow: +flow.toFixed(1), broke } };
-          }
-          async function liveWatch(shortlist, scoredPerSym) {
-            log(`👀 Watching ${shortlist.map(c => c.symbol).join(', ')} for ${C.watchSec}s...`);
-            const tape = await collectTape(shortlist.map(c => c.symbol), C.watchSec * 1000);
-            return shortlist.map(c => {
-              const trades = [...tape.get(c.symbol).values()].sort((a, b) => a.t - b.t);
-              const bucket = scoredPerSym.get(c.symbol);
-              const opp    = bucket[c.side === 'long' ? 'short' : 'long'];
-              if (opp) bucket[opp.side] = rescore(opp, trades);
-              const r = rescore(c, trades);
-              log(`   ${r.symbol} ${r.side.toUpperCase()} ${r.watch.status} | ` +
-                  `${r.baseScore.toFixed(1)} → ${r.score.toFixed(1)} | move ${r.watch.move}R | ` +
-                  `trades ${trades.length}` + (r.rejected ? ` | dropped: ${r.rejected}` : ''));
-              return r;
-            });
           }
           /* ───────── STATE (Gist) ───────── */
           async function loadState() {
@@ -611,9 +670,20 @@ jobs:
             return [
               `60m-extreme: ${fmt(closed.filter(c => c.extreme))}`,
               `standard:    ${fmt(closed.filter(c => !c.extreme))}`,
-              `watch RIGHT:   ${fmt(closed.filter(c => c.watch === 'RIGHT'))}`,
-              `watch NEUTRAL: ${fmt(closed.filter(c => c.watch === 'NEUTRAL'))}`,
-              `watch WRONG:   ${fmt(closed.filter(c => c.watch === 'WRONG'))}`,
+            ];
+          }
+          /* ── watch-verdict split (RIGHT / NEUTRAL / WRONG) ── */
+          function watchSplit(closed) {
+            const fmt = arr => { const s = stats(arr); return `n${s.n} WR ${s.wr.toFixed(0)}% avgR ${s.avgR.toFixed(2)}`; };
+            const right   = closed.filter(c => c.watchVerdict === 'RIGHT');
+            const neutral = closed.filter(c => c.watchVerdict === 'NEUTRAL');
+            const wrong   = closed.filter(c => c.watchVerdict === 'WRONG');
+            const none    = closed.filter(c => !c.watchVerdict);
+            return [
+              `watch RIGHT:   ${fmt(right)}`,
+              `watch NEUTRAL: ${fmt(neutral)}`,
+              `watch WRONG:   ${fmt(wrong)}`,
+              `watch none:    ${fmt(none)}`,
             ];
           }
           /* ───────── RESOLVE OPEN SIGNALS ───────── */
@@ -640,7 +710,7 @@ jobs:
               }
               if (out) st.closed.push({ id: sig.id, symbol: sig.symbol_full, side: sig.side,
                                         score: sig.score ?? null, extreme: sig.extreme ?? false,
-                                        watch: sig.watch ?? null,
+                                        watchVerdict: sig.watchVerdict ?? null,
                                         opened_at: sig.opened_at, closed_at: out.at, ...out });
               else stillOpen.push(sig);
             }
@@ -681,25 +751,20 @@ jobs:
           async function main() {
             const now = Date.now();
             log(`⚙️ Config: Hedge=${C.enableHedge} | Run_X=${C.enableRunX} | CheckLivePositions=${C.checkLivePositions} | ` +
-                `LiveWatch=${C.liveWatch} (${C.watchSec}s) | ` +
-                `60m-Extreme window=${C.bestWindowMin}m tol=${C.bestTolBps}bps force=${C.bestForce} (min ${C.bestMinScore})`);
+                `60m-Extreme window=${C.bestWindowMin}m tol=${C.bestTolBps}bps force=${C.bestForce} (min ${C.bestMinScore}) | ` +
+                `watch=${C.watchMs/1000}s top${C.watchCandidates} floor${C.bestMinScore}`);
             const st  = await loadState();
             await resolveOpen(st, now);
             const live = stats(st.closed);
             log(`📒 Live record: ${live.n} resolved | WR ${live.wr.toFixed(1)}% | ` +
                 `W ${live.wins} / L ${live.losses} / T ${live.timeouts} | avgR ${live.avgR.toFixed(2)} | open ${st.open.length}`);
-            for (const line of bucketStats(st.closed)) log(`   by score ${line}`);
-            for (const line of extremeSplit(st.closed)) log(`   ${line}`);
+            for (const line of bucketStats(st.closed))  log(`   by score ${line}`);
+            for (const line of extremeSplit(st.closed))  log(`   ${line}`);
+            for (const line of watchSplit(st.closed))    log(`   ${line}`);
             if (C.killEnabled && live.n >= C.killMinSample && live.avgR < 0) {
               log(`🧯 KILL SWITCH: negative expectancy (avgR ${live.avgR.toFixed(2)}). Not pushing.`);
               await saveState(st);
               return 'killed';
-            }
-            const slots = Math.max(0, Math.min(TOP_N, C.maxOpen - st.open.length));
-            if (slots === 0) {
-              log(`⏸ Max open signals reached (${st.open.length}). Not re-dispatching.`);
-              await saveState(st);
-              return 'busy';
             }
             const universe = await fetchUniverse();
             const openSyms = new Set(st.open.map(o => o.symbol_full));
@@ -724,7 +789,7 @@ jobs:
             setups.sort((a, b) => a.extDistBps - b.extDistBps);
             const nearExt = setups.filter(s => s.extDistBps <= C.bestTolBps).length;
             log(`📐 Pass 1: ${setups.length} structures | at 60m extreme (≤${C.bestTolBps}bps): ${nearExt}`);
-            /* ── Pass 2: tape + score (full scan) ── */
+            /* ── Pass 2: tape + score (with immediate extreme fast-path) ── */
             const tapeCache = new Map();
             const getTape   = sym => {
               if (!tapeCache.has(sym)) tapeCache.set(sym, tapeFlow(sym, Date.now()));
@@ -749,13 +814,60 @@ jobs:
                 const bucket = scoredPerSym.get(r.symbol);
                 if (!bucket[r.side] || r.score > bucket[r.side].score) bucket[r.side] = r;
               }
+              if (C.bestForce) {
+                const hit = scoredAll.filter(r => r.extreme && r.score >= C.bestMinScore);
+                if (hit.length) {
+                  const best = hit.reduce((a, b) => (b.score > a.score ? b : a));
+                  log(`⚡ 60m-extreme fast-path: ${best.symbol} ${best.side.toUpperCase()} ` +
+                      `score ${best.score.toFixed(1)} dist ${best.extDistBps.toFixed(1)}bps — pushing without scanning the rest.`);
+                  break;
+                }
+              }
               await sleep(150);
             }
             const hist = {};
             for (const r of scoredAll) { const k = bucketLabel(r.score); hist[k] = (hist[k] || 0) + 1; }
             log(`🔎 Hard rejects: ${JSON.stringify(rejects)}`);
             log(`📊 Scored ${scoredAll.length} | distribution: ${JSON.stringify(hist)}`);
-            /* ── Rank by best side score ── */
+            /* ══════════════════════════════════════════════════════════
+               Pass 2.5: 2-minute live tape watch
+               ─────────────────────────────────────────────────────────
+               Take top C.watchCandidates with score ≥ C.bestMinScore,
+               observe real trades for C.watchMs ms, then:
+                 • adjust score by up to ±C.watchAdjMax
+                 • mark r.watchDropped on coins that fail gate checks
+            ══════════════════════════════════════════════════════════ */
+            const watchPool = [...scoredAll]
+              .filter(r => r.score >= C.bestMinScore)
+              .sort((a, b) => b.score - a.score)
+              .slice(0, C.watchCandidates);
+            if (watchPool.length > 0) {
+              log(`\n🔭 Pass 2.5 — live tape watch: ${watchPool.length} coin(s) for ${C.watchMs / 1000}s`);
+              log(`   ${watchPool.map(r => `${r.symbol} ${r.side.toUpperCase()} (${r.score.toFixed(1)})`).join(', ')}`);
+              const watchMap = await watchLiveTape(watchPool);
+              log('📋 Watch results:');
+              /* Apply adjustments back to every entry in scoredAll and scoredPerSym */
+              for (const r of scoredAll) {
+                const wr = watchMap.get(`${r.symbol}:${r.side}`);
+                if (!wr) continue;                               // not in watch pool
+                const scoreBefore = r.score;
+                r.score        += wr.adjustment;
+                r.watchVerdict  = wr.verdict;
+                r.watchAdj      = wr.adjustment;
+                r.watchDropped  = wr.dropped;
+                r.watchReason   = wr.reason;
+                r.watchDetail   = wr.detail ?? null;
+                const adjStr  = `${wr.adjustment >= 0 ? '+' : ''}${wr.adjustment.toFixed(1)}`;
+                const dropStr = wr.dropped ? ` → DROPPED (${wr.reason})` : '';
+                log(`   ${r.symbol} ${r.side.toUpperCase()} | ` +
+                    `${scoreBefore.toFixed(1)} → ${r.score.toFixed(1)} (${adjStr}) | ` +
+                    `${wr.verdict}${dropStr}`);
+              }
+              log('');
+            } else {
+              log('🔭 Pass 2.5: no candidates reached the watch floor — skipping live tape watch.');
+            }
+            /* ── Rank by best side score (post-watch) ── */
             const bestPerSym = [...scoredPerSym.values()]
               .map(b => b.long && b.short
                 ? (b.long.score >= b.short.score ? b.long : b.short)
@@ -764,28 +876,28 @@ jobs:
               .sort((a, b) => b.score - a.score);
             log(`🏆 Top candidates (threshold ${C.minScore}, extreme floor ${C.bestMinScore}):`);
             bestPerSym.slice(0, 10).forEach((r, i) => log(
-              `  ${i+1}. ${r.symbol} ${r.side.toUpperCase()}${r.extreme ? ' ⚡EXTREME' : ''} | score ${r.score.toFixed(1)} | ` +
+              `  ${i+1}. ${r.symbol} ${r.side.toUpperCase()}` +
+              `${r.extreme ? ' ⚡EXTREME' : ''}` +
+              `${r.watchVerdict ? ` 👁${r.watchVerdict}` : ''}` +
+              `${r.watchDropped ? ' ❌DROPPED' : ''} | ` +
+              `score ${r.score.toFixed(1)}${r.watchAdj != null ? ` (watch ${r.watchAdj >= 0 ? '+' : ''}${r.watchAdj})` : ''} | ` +
               `dist60m ${r.extDistBps.toFixed(1)}bps | tilt ${r.sideIncl.toFixed(1)}% | accel ${r.accelSide.toFixed(2)} | ` +
               `impulse ${r.setup.impulseAtr.toFixed(1)} ATR | hold ${r.setup.holdAtr.toFixed(2)} ATR | ` +
               `room ${r.roomR.toFixed(1)}R | risk ${r.riskPct.toFixed(2)}%`));
-            /* ── Live watch: shortlist → watch → rescore ── */
-            let pool = bestPerSym;
-            if (C.liveWatch) {
-              const shortlist = bestPerSym
-                .filter(r => r.score >= C.bestMinScore)
-                .slice(0, Math.max(C.watchCandidates, slots));
-              pool = shortlist.length ? await liveWatch(shortlist, scoredPerSym) : [];
+            const qualified = bestPerSym
+              .filter(r =>
+                !r.watchDropped &&
+                (r.score >= C.minScore || (C.bestForce && r.extreme && r.score >= C.bestMinScore)))
+              .sort((a, b) => (Number(b.extreme) - Number(a.extreme)) || (b.score - a.score));
+            const slots     = Math.max(0, Math.min(TOP_N, C.maxOpen - st.open.length));
+            if (slots === 0) {
+              log(`⏸ Max open signals reached (${st.open.length}). Not re-dispatching.`);
+              await saveState(st);
+              return 'busy';
             }
-            const qualified = pool
-              .filter(r => !r.rejected)
-              .filter(r => !C.liveWatch || !C.watchRequireRight || r.watch?.status === 'RIGHT')
-              .filter(r => r.score >= C.minScore || (C.bestForce && r.extreme && r.score >= C.bestMinScore))
-              .sort((a, b) => C.liveWatch
-                ? b.score - a.score
-                : (Number(b.extreme) - Number(a.extreme)) || (b.score - a.score));
             if (qualified.length === 0) {
-              const top = pool.length ? Math.max(...pool.map(r => r.score)).toFixed(1) : 'n/a';
-              log(`🛑 No setup passed (score ≥ ${C.minScore} or extreme ≥ ${C.bestMinScore}). Best: ${top}`);
+              log(`🛑 No setup ≥ ${C.minScore} (or extreme ≥ ${C.bestMinScore}) after watch filter. ` +
+                  `Best: ${bestPerSym[0] ? bestPerSym[0].score.toFixed(1) : 'n/a'}`);
               await saveState(st);
               return 'none';
             }
@@ -793,37 +905,36 @@ jobs:
             const selectedBase = qualified.slice(0, slots);
             const finalPicks   = [];
             for (const primary of selectedBase) {
-              // Primary side
               finalPicks.push({ ...primary, flipped: false });
-              // If Hedge enabled, also push opposite side
               if (C.enableHedge) {
                 const sym     = primary.symbol;
                 const bucket  = scoredPerSym.get(sym);
                 const oppSide = primary.side === 'long' ? 'short' : 'long';
                 const opp     = bucket?.[oppSide];
-                if (opp && opp.planOk !== false) {
+                if (opp) {
                   finalPicks.push({ ...opp, flipped: false });
                 } else {
-                  // Mirror flip: same % risk and reward as the primary, opposite direction
-                  const dir   = oppSide === 'long' ? 1 : -1;
-                  const entry = primary.entry;
+                  const buffer   = Math.max(0.10, C.stopAtrBuffer * primary.setup.atrPct) / 100;
+                  const entry    = primary.entry;
+                  const flipStop = oppSide === 'long' ? entry * (1 - buffer) : entry * (1 + buffer);
+                  const flipTp   = oppSide === 'long'
+                    ? entry * (1 + (primary.rewardPct / 100))
+                    : entry * (1 - (primary.rewardPct / 100));
                   finalPicks.push({
                     ...primary,
                     side:        oppSide,
-                    stop:        entry * (1 - dir * primary.riskPct / 100),
-                    tp:          entry * (1 + dir * primary.rewardPct / 100),
+                    stop:        flipStop,
+                    tp:          flipTp,
                     sideIncl:    100 - primary.sideIncl,
                     accelSide:   -primary.accelSide,
-                    score:       clamp((primary.baseScore ?? primary.score) - (primary.watch?.adj ?? 0), 0, 100),
-                    baseScore:   null,
-                    watch:       null,
-                    parts:       null,
-                    f:           null,
-                    roomR:       null,
                     extreme:     false,
-                    extremeRef:  null,
                     extDistBps:  null,
                     flipped:     true,
+                    /* hedge-flipped legs carry no independent watch verdict */
+                    watchVerdict: primary.watchVerdict ? `FLIP:${primary.watchVerdict}` : null,
+                    watchAdj:     null,
+                    watchDropped: false,
+                    watchDetail:  null,
                   });
                 }
               }
@@ -857,8 +968,6 @@ jobs:
                 size_bps:        50,
                 notional_usd:    NOTIONAL,
                 confidence:      Math.round(r.score),
-                base_score:      r.baseScore != null ? Math.round(r.baseScore) : null,
-                live_watch:      r.watch ?? null,
                 p_win:           live.n >= 10 ? +(live.wr / 100).toFixed(3) : null,
                 regime:          r.extreme ? `extreme_${C.bestWindowMin}m_reversal`
                                  : (C.enableHedge ? 'reversal_accumulation_hedge' : 'reversal_accumulation'),
@@ -866,6 +975,11 @@ jobs:
                 flipped:         r.flipped || false,
                 best_entry_extreme: !!r.extreme,
                 extreme_dist_bps:   dist,
+                /* ── watch fields ── */
+                watch_verdict:   r.watchVerdict  ?? null,
+                watch_adj:       r.watchAdj      ?? null,
+                watch_dropped:   r.watchDropped  ?? false,
+                watch_detail:    r.watchDetail   ?? null,
                 score_breakdown: r.parts
                   ? Object.fromEntries(Object.entries(r.parts).map(([k, v]) => [k, +v.toFixed(2)]))
                   : {},
@@ -892,9 +1006,11 @@ jobs:
                   `Impulse ${r.side === 'long' ? 'DOWN' : 'UP'} ${(r.setup?.impulsePct ?? 0).toFixed(2)}% (${(r.setup?.impulseAtr ?? 0).toFixed(1)}x ATR)`,
                   `Hold: ${(r.setup?.holdAtr ?? 0).toFixed(2)} ATR, range ${(r.setup?.stabRangeAtr ?? 0).toFixed(2)} ATR, compression ${(r.setup?.compression ?? 0).toFixed(2)}`,
                   `Tape: ${(r.sideIncl ?? 0).toFixed(1)}% ${r.side === 'long' ? 'buy' : 'sell'} incline, accel ${(r.accelSide ?? 0).toFixed(2)}`,
-                  `${C.bestWindowMin}m ${r.side === 'long' ? 'low' : 'high'} ${r.extreme ? 'extreme setup' : 'standard setup'} (distance ${dist ?? 'n/a'} bps)`,
-                  `Live watch: ${r.watch?.status ?? 'n/a'} (adjust ${r.watch?.adj ?? 0})`,
+                  `${C.bestWindowMin}m ${r.side === 'long' ? 'low' : 'high'} ${r.extreme ? `AT extreme (${dist} bps)` : `not at extreme (${dist ?? 'n/a'} bps)`}`,
                   `Score ${r.score.toFixed(1)} | room ${(r.roomR ?? 0).toFixed(1)}R | risk ${r.riskPct.toFixed(2)}% | ${C.rrTarget}R target${r.flipped ? ' [HEDGE-FLIP]' : ''}`,
+                  r.watchVerdict
+                    ? `Watch ${r.watchVerdict} (adj ${r.watchAdj >= 0 ? '+' : ''}${r.watchAdj ?? 0})`
+                    : 'Watch: not observed',
                 ],
               };
             });
@@ -915,10 +1031,13 @@ jobs:
                   force_qualify:  C.bestForce,
                   min_score:      C.bestMinScore,
                 },
-                live_watch: {
-                  enabled:        C.liveWatch,
-                  seconds:        C.watchSec,
-                  require_right:  C.watchRequireRight,
+                watch: {
+                  window_sec:     C.watchMs / 1000,
+                  candidates:     C.watchCandidates,
+                  min_trades:     C.watchMinTrades,
+                  auto_fail_r:    C.watchAutoFailR,
+                  max_run_r:      C.watchMaxRunR,
+                  adj_max:        C.watchAdjMax,
                 },
                 live_record:      { n: live.n, wr_pct: +live.wr.toFixed(1), avg_r: +live.avgR.toFixed(2) },
                 ideas_count:      ideas.length,
@@ -927,7 +1046,13 @@ jobs:
               ideas,
             };
             log(`📤 Pushing ${ideas.length} ideas (${selectedBase.length} symbol(s), hedge=${C.enableHedge}):`);
-            log(`   ${ideas.map(i => `${i.symbol} ${i.side.toUpperCase()}${i.flipped ? '↔' : ''}${i.best_entry_extreme ? '⚡' : ''} (${i.confidence})`).join(', ')}`);
+            log(`   ${ideas.map(i =>
+              `${i.symbol} ${i.side.toUpperCase()}` +
+              `${i.flipped ? '↔' : ''}` +
+              `${i.best_entry_extreme ? '⚡' : ''}` +
+              `${i.watch_verdict ? ` 👁${i.watch_verdict}` : ''}` +
+              ` (${i.confidence})`
+            ).join(', ')}`);
             const resp = await fetchT(PUSH_URL, {
               method: 'POST',
               headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${PUSH_TOKEN}` },
@@ -946,17 +1071,17 @@ jobs:
             /* ── Update state ── */
             for (const idea of ideas) {
               st.open.push({
-                id:          crypto.randomUUID(),
-                symbol_full: idea.symbol_full,
-                side:        idea.side,
-                entry:       idea.entry_mid,
-                stop:        idea.sl_abs,
-                tp:          idea.tp_abs,
-                score:       idea.confidence,
-                extreme:     idea.best_entry_extreme,
-                watch:       idea.live_watch?.status ?? null,
-                opened_at:   ts,
-                expires_at:  ts + C.ttlMin * 60000
+                id:           crypto.randomUUID(),
+                symbol_full:  idea.symbol_full,
+                side:         idea.side,
+                entry:        idea.entry_mid,
+                stop:         idea.sl_abs,
+                tp:           idea.tp_abs,
+                score:        idea.confidence,
+                extreme:      idea.best_entry_extreme,
+                watchVerdict: idea.watch_verdict ?? null,
+                opened_at:    ts,
+                expires_at:   ts + C.ttlMin * 60000
               });
               st.cooldown[idea.symbol_full] = ts;
             }
