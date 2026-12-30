@@ -1,4 +1,4 @@
-name: Ideas Pusher v5 (4H Origin Zone · Instant Push)
+name: Ideas Pusher v5 (4H Origin Zone · Instant Push · Confirmed)
 on:
   repository_dispatch:
     types: [run_X]
@@ -110,7 +110,7 @@ jobs:
             Math.max(b.h - b.l, Math.abs(b.h - bars[i].c), Math.abs(b.l - bars[i].c)));
           const mirror = bars => bars.map(b => ({ t: b.t, o: -b.o, h: -b.l, l: -b.h, c: -b.c, v: b.v }));
 
-          /* runs of at least 3 same-colour candles */
+          /* Phase 1: moves of at least 3 candles */
           function candleRuns(b) {
             const out = [];
             let start = 0;
@@ -123,7 +123,7 @@ jobs:
             return out;
           }
 
-          /* impulse → 3+ candle pullback → renewed move → origin zone */
+          /* impulse → first 3+ candle pullback → renewed move → origin zone */
           function findOriginZone(b, atr) {
             const runs = candleRuns(b);
             let best = null;
@@ -145,7 +145,7 @@ jobs:
             return best;
           }
 
-          /* candle with a much longer upper shadow than the others */
+          /* upper price limit: shadow much longer than the others */
           function longShadow(bars, price) {
             const wick = x => x.h - Math.max(x.o, x.c);
             const sorted = bars.map(wick).sort((a, z) => a - z);
@@ -168,7 +168,7 @@ jobs:
             const high  = Math.max(...m1.map(x => x.h));
             const riskPct = stop => Math.abs(price - stop) / Math.abs(price) * 100;
 
-            /* Condition 1: zone holds, brief pierce = manipulation */
+            /* Condition 1: zone holds, brief pierce = manipulation entry */
             if (zone.brokeIdx < 0) {
               const pierced = low < zone.lo;
               const depth = Math.max(0, zone.lo - low) / atr;
@@ -242,7 +242,7 @@ jobs:
             if (!r.ok) throw new Error(`gist write failed ${r.status}`);
           }
 
-          /* ───────── PUSH (edit payload() to match your Worker) ───────── */
+          /* ───────── PUSH + CONFIRM (match to your Worker) ───────── */
           const roundTick = (v, tick) => {
             const decimals = (tick.split('.')[1] || '').length;
             return +(Math.round(v / +tick) * +tick).toFixed(decimals);
@@ -254,13 +254,23 @@ jobs:
             notional: s.setup === 'C2' ? C.notional / 2 : C.notional,
             ttlMin: C.ttlMin, ts: Date.now(),
           });
+          /* returns 'accepted' | 'rejected' | 'unknown' */
           async function push(url, body) {
             try {
               const r = await fetchT(url, { method: 'POST', body: JSON.stringify(body),
                 headers: { Authorization: `Bearer ${env('PUSH_TOKEN')}`, 'Content-Type': 'application/json' } }, 15000);
-              log(`push ${body.symbol} → ${r.status} ${(await r.text()).slice(0, 200)}`);
-              return r.ok;
-            } catch (e) { log('push error', e.message); return false; }
+              const text = await r.text();
+              let j = null;
+              try { j = JSON.parse(text); } catch {}
+              log(`worker reply ${body.symbol}: HTTP ${r.status} ${text.slice(0, 300)}`);
+              const no  = j && (j.ok === false || j.success === false || j.accepted === false || j.error);
+              const yes = j && (j.ok === true || j.success === true || j.accepted === true);
+              if ((r.status >= 400 && r.status < 500) || no) return 'rejected';
+              return r.ok && yes ? 'accepted' : 'unknown';
+            } catch (e) {
+              log('push error', e.message);
+              return 'unknown';
+            }
           }
 
           /* ───────── MAIN ───────── */
@@ -300,16 +310,28 @@ jobs:
             if (sent >= C.topN) break;
             const body = payload(s, ticks.get(s.symbol));
             if (C.dry) { log('DRY RUN', JSON.stringify(body)); sent++; continue; }
+
             state[s.symbol] = Date.now();
-            await saveState(state);   // save first so a rerun cannot double-push
-            if (await push(env('WORKER_PUSH_URL'), body)) {
+            await saveState(state);
+            const result = await push(env('WORKER_PUSH_URL'), body);
+
+            if (result === 'accepted') {
               sent++;
-              if (env('WORKER_PUSH_URL_V2')) await push(env('WORKER_PUSH_URL_V2'), body);
+              log(`✅ ${s.symbol} accepted by worker`);
+              if (env('WORKER_PUSH_URL_V2'))
+                log(`V2 ${s.symbol}: ${await push(env('WORKER_PUSH_URL_V2'), body)}`);
+            } else if (result === 'rejected') {
+              log(`❌ ${s.symbol} rejected, trying next setup`);
+              delete state[s.symbol];
+              await saveState(state);
+            } else {
+              sent++;   // counted so no extra trade is sent
+              log(`⚠️ ${s.symbol} not confirmed, check the worker manually`);
             }
           }
 
           if (!sent && !C.dry && flag('ENABLE_RUN_X', true)) {
-            log('no signal, rescanning after delay');
+            log('no signal accepted, rescanning after delay');
             await sleep(C.delayMs);
             const r = await fetchT(`https://api.github.com/repos/${env('GITHUB_REPOSITORY')}/dispatches`, {
               method: 'POST', body: JSON.stringify({ event_type: 'run_X' }),
