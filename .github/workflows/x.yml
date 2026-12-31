@@ -30,7 +30,7 @@ jobs:
       ENABLE_HEDGE:               ${{ vars.ENABLE_HEDGE || 'true' }}
       ENABLE_RUN_X:               ${{ vars.ENABLE_RUN_X || 'true' }}
       CHECK_LIVE_POSITIONS:       ${{ vars.CHECK_LIVE_POSITIONS || 'true' }}
-      CHECK_POSITIONS_TIMEOUT_MS: "60000"
+      CHECK_POSITIONS_TIMEOUT_MS: "120000"
       # ── Tuning ──
       TOP_N:                      ${{ vars.TOP_N }}
       NOTIONAL_USD:               ${{ vars.NOTIONAL_USD }}
@@ -42,10 +42,10 @@ jobs:
       KILL_SWITCH_ENABLED:        "true"
       NO_SIGNAL_DELAY_MS:         "300000"
       # ── 60m Best Entry (Extreme) ──
-      BEST_ENTRY_WINDOW_MIN:      "60"
-      BEST_ENTRY_TOLERANCE_BPS:   "30"
-      BEST_ENTRY_FORCE_QUALIFY:   "true"
-      BEST_ENTRY_MIN_SCORE:       "50"
+      BEST_ENTRY_WINDOW_MIN:      "60"    # lookback for 60m high (short) / 60m low (long)
+      BEST_ENTRY_TOLERANCE_BPS:   "30"    # max distance from extreme to count as "at extreme"
+      BEST_ENTRY_FORCE_QUALIFY:   "true"  # extreme hits push immediately (bypass MIN_SCORE_THRESHOLD)
+      BEST_ENTRY_MIN_SCORE:       "50"    # floor score required for forced extreme push
     steps:
       - name: Setup Node 20
         uses: actions/setup-node@v4
@@ -85,7 +85,7 @@ jobs:
             enableHedge:          flag('ENABLE_HEDGE', true),
             enableRunX:           flag('ENABLE_RUN_X', true),
             checkLivePositions:   flag('CHECK_LIVE_POSITIONS', true),
-            checkPositionsWaitMs: num('CHECK_POSITIONS_TIMEOUT_MS', 60000),
+            checkPositionsWaitMs: num('CHECK_POSITIONS_TIMEOUT_MS', 120000),
             universeSize:         num('UNIVERSE_SIZE', 60),
             minTurnover:          num('MIN_TURNOVER_24H', 2000000),
             binanceCheck:         flag('BINANCE_CROSSCHECK', true),
@@ -117,13 +117,6 @@ jobs:
             bestTolBps:           num('BEST_ENTRY_TOLERANCE_BPS', 30),
             bestForce:            flag('BEST_ENTRY_FORCE_QUALIFY', true),
             bestMinScore:         num('BEST_ENTRY_MIN_SCORE', 50),
-            /* ── 2-minute live tape watch ── */
-            watchMs:              120000,
-            watchCandidates:      6,
-            watchMinTrades:       20,
-            watchMaxRunR:         0.75,
-            watchAutoFailR:       0.50,
-            watchAdjMax:          20,
           };
           const W = {
             impulse: 9, hold: 9, tight: 9, compression: 7, location: 8, proximity: 8,
@@ -191,6 +184,9 @@ jobs:
             const pc = bars[i].c;
             return Math.max(b.h - b.l, Math.abs(b.h - pc), Math.abs(b.l - pc));
           });
+          /* ───────── 60m EXTREME REFERENCE ─────────
+             short → highest high of last N min
+             long  → lowest low of last N min        */
           function extremeRef(bars, side) {
             if (bars.length < C.bestWindowMin) return null;
             const win  = bars.slice(-C.bestWindowMin);
@@ -200,206 +196,6 @@ jobs:
               : Math.max(...win.map(b => b.h));
             const distBps = Math.abs((side === 'long' ? last.c - ref : ref - last.c) / ref) * 10000;
             return { ref, win, distBps, hit: distBps <= C.bestTolBps };
-          }
-          /* ═══════════════════════════════════════════════════════════════
-             2-MINUTE LIVE TAPE WATCH
-          ═══════════════════════════════════════════════════════════════ */
-          function computeWatchResult(r, startPrice, trades) {
-            const L        = r.side === 'long';
-            const riskAbs  = Math.abs(r.entry - r.stop);
-            const dirSign  = L ? 1 : -1;
-            if (trades.length < C.watchMinTrades) {
-              return { adjustment: 0, verdict: 'NEUTRAL', dropped: true, reason: 'few_watch_trades' };
-            }
-            const sorted    = [...trades].sort((a, b) => a.t - b.t);
-            const finalPrice = sorted[sorted.length - 1].p;
-            if (L ? finalPrice <= r.stop : finalPrice >= r.stop) {
-              return { adjustment: -C.watchAdjMax, verdict: 'WRONG', dropped: true, reason: 'stop_broken' };
-            }
-            const adverseAbs = Math.max(0, (L ? startPrice - finalPrice : finalPrice - startPrice));
-            if (adverseAbs >= C.watchAutoFailR * riskAbs) {
-              return { adjustment: -C.watchAdjMax, verdict: 'WRONG', dropped: true, reason: `adverse_${C.watchAutoFailR}R` };
-            }
-            let maxFav = 0, maxAdv = 0;
-            for (const t of sorted) {
-              const mov = (t.p - startPrice) * dirSign;
-              if (mov > 0) maxFav = Math.max(maxFav, mov);
-              else         maxAdv = Math.max(maxAdv, -mov);
-            }
-            const priceDeltaR = ((finalPrice - startPrice) * dirSign) / riskAbs;
-            const priceSig    = clamp(priceDeltaR, -1, 1);
-            let buyVol = 0, sellVol = 0;
-            for (const t of sorted) {
-              const vol = t.p * t.q;
-              if (t.buy) buyVol += vol; else sellVol += vol;
-            }
-            const totalVol  = buyVol + sellVol;
-            const flowRatio = totalVol > 0 ? (L ? buyVol / totalVol : sellVol / totalVol) : 0.5;
-            const flowSig = clamp((flowRatio - 0.5) * 4, -1, 1);
-            const inProfit  = sorted.filter(t => (L ? t.p > startPrice : t.p < startPrice)).length;
-            const timeSig   = clamp((inProfit / sorted.length - 0.5) * 4, -1, 1);
-            const favVsAdv = maxFav + maxAdv > 0 ? maxFav / (maxFav + maxAdv) : 0.5;
-            const favSig   = clamp((favVsAdv - 0.5) * 4, -1, 1);
-            const composite  = priceSig * 0.40 + flowSig * 0.25 + timeSig * 0.20 + favSig * 0.15;
-            const adjustment = +((composite * C.watchAdjMax).toFixed(1));
-            const verdict    = adjustment >= 5 ? 'RIGHT' : adjustment <= -5 ? 'WRONG' : 'NEUTRAL';
-            if (verdict === 'WRONG') {
-              return { adjustment, verdict, dropped: true, reason: 'watch_wrong' };
-            }
-            const favorableAbs = Math.max(0, (L ? finalPrice - startPrice : startPrice - finalPrice));
-            if (favorableAbs >= C.watchMaxRunR * riskAbs) {
-              return { adjustment, verdict, dropped: true, reason: `ran_${C.watchMaxRunR}R` };
-            }
-            const newRiskPct = (Math.abs(finalPrice - r.stop) / finalPrice) * 100;
-            const minRisk    = Math.max(C.minRiskPct, C.costPct * 2.5);
-            if (newRiskPct < minRisk || newRiskPct > C.maxRiskPct) {
-              return { adjustment, verdict, dropped: true, reason: 'risk_range_post_watch' };
-            }
-            return {
-              adjustment,
-              verdict,
-              dropped: false,
-              reason: null,
-              detail: {
-                n:         sorted.length,
-                priceSig:  +priceSig.toFixed(3),
-                flowSig:   +flowSig.toFixed(3),
-                timeSig:   +timeSig.toFixed(3),
-                favSig:    +favSig.toFixed(3),
-                flowRatio: +flowRatio.toFixed(3),
-                maxFavR:   +(maxFav / riskAbs).toFixed(3),
-                maxAdvR:   +(maxAdv / riskAbs).toFixed(3),
-              },
-            };
-          }
-          async function watchLiveTape(candidates) {
-            const watchMs      = C.watchMs;
-            const pollInterval = 15000;
-            const startTime    = Date.now();
-            const trackers = new Map();
-            for (const r of candidates) {
-              const key        = `${r.symbol}:${r.side}`;
-              const startPrice = r.tape?.lastPrice ?? r.entry;
-              trackers.set(key, { r, startPrice, trades: [], seen: new Set() });
-            }
-            const syms = candidates.map(r => r.symbol);
-            log(`👁 watch: ${syms.join(', ')} for ${watchMs / 1000}s`);
-            while (Date.now() - startTime < watchMs) {
-              const remaining = watchMs - (Date.now() - startTime);
-              await sleep(Math.min(pollInterval, remaining));
-              await Promise.all([...trackers.values()].map(async trk => {
-                const raw = await bybit(
-                  `/v5/market/recent-trade?category=linear&symbol=${trk.r.symbol}&limit=1000`
-                );
-                if (!Array.isArray(raw?.list)) return;
-                for (const t of raw.list) {
-                  if (+t.time < startTime) continue;
-                  const id = t.execId || `${t.time}|${t.price}|${t.size}|${t.side}`;
-                  if (trk.seen.has(id)) continue;
-                  trk.seen.add(id);
-                  trk.trades.push({
-                    p:   +t.price,
-                    q:   +t.size || 0,
-                    buy: String(t.side).toLowerCase() === 'buy',
-                    t:   +t.time,
-                  });
-                }
-              }));
-              const elapsed = ((Date.now() - startTime) / 1000).toFixed(0);
-              const counts  = [...trackers.values()].map(trk =>
-                `${trk.r.symbol}:${trk.trades.length}`).join(' ');
-              log(`👁 [${elapsed}s] trade counts — ${counts}`);
-            }
-            const results = new Map();
-            for (const [key, trk] of trackers) {
-              results.set(key, computeWatchResult(trk.r, trk.startPrice, trk.trades));
-            }
-            return results;
-          }
-          /* ═══════════════════════════════════════════════════════════════
-             WORKER 2 — LAST CLOSED TRADE
-             Returns { result: 'win'|'loss'|'timeout'|null, side: 'long'|'short'|null }
-             Tries every likely endpoint; first successful list wins.
-          ═══════════════════════════════════════════════════════════════ */
-          async function fetchWorker2LastClosedTrade() {
-            if (!WORKER_URL_2) {
-              log('⚠️ [W2] WORKER_URL_2 not configured — skipping last-trade check.');
-              return null;
-            }
-            const endpoints = [
-              `${WORKER_URL_2}/closed`,
-              `${WORKER_URL_2}/closed-trades`,
-              `${WORKER_URL_2}/api/closed`,
-              `${WORKER_URL_2}/history`,
-              `${WORKER_URL_2}/trades`,
-              `${WORKER_URL_2}/pnl`,
-              `${WORKER_URL_2}/json`,
-              `${WORKER_URL_2}/api/positions`,
-              `${WORKER_URL_2}/positions`,
-            ];
-            const authHeaders = {
-              'User-Agent': UA,
-              ...(PUSH_TOKEN ? { 'Authorization': `Bearer ${PUSH_TOKEN}` } : {}),
-            };
-            for (const ep of endpoints) {
-              try {
-                const res = await fetchT(ep, { headers: authHeaders }, 8000);
-                if (!res.ok) continue;
-                const data = await res.json();
-                const list = Array.isArray(data)
-                  ? data
-                  : (
-                      data?.closed_trades  ||
-                      data?.closedTrades   ||
-                      data?.closed         ||
-                      data?.history        ||
-                      data?.trades         ||
-                      data?.items          ||
-                      data?.result?.list   ||
-                      data?.data           ||
-                      null
-                    );
-                if (!Array.isArray(list) || list.length === 0) continue;
-                const sorted = [...list].sort((a, b) => {
-                  const tA = Number(
-                    a.closed_at || a.closedAt || a.close_time || a.closeTime ||
-                    a.updatedAt || a.updated_at || a.time || a.ts || 0
-                  );
-                  const tB = Number(
-                    b.closed_at || b.closedAt || b.close_time || b.closeTime ||
-                    b.updatedAt || b.updated_at || b.time || b.ts || 0
-                  );
-                  return tB - tA;
-                });
-                const last = sorted[0];
-                const pnl = Number(
-                  last.pnl ?? last.profit ?? last.realizedPnl ??
-                  last.realized_pnl ?? last.realised_pnl ?? NaN
-                );
-                let result = String(last.result || last.outcome || last.status || '').toLowerCase();
-                if (['filled', 'closed', 'done', 'completed'].includes(result)) result = '';
-                if (result === '') {
-                  if (!isNaN(pnl)) result = pnl > 0 ? 'win' : pnl < 0 ? 'loss' : 'timeout';
-                  else result = null;
-                }
-                const rawSide  = String(last.side || last.positionSide || last.direction || '').toLowerCase();
-                const normSide = rawSide === 'buy' ? 'long'
-                               : rawSide === 'sell' ? 'short'
-                               : (rawSide === 'long' || rawSide === 'short') ? rawSide : null;
-                log(
-                  `📊 [W2] Last closed trade from ${ep}:`,
-                  `symbol=${last.symbol || '?'}`,
-                  `side=${normSide || '?'}`,
-                  `result=${result || '?'}`,
-                  `pnl=${isNaN(pnl) ? 'n/a' : pnl}`
-                );
-                return { result: result || null, side: normSide, raw: last };
-              } catch (e) {
-                /* endpoint not available — try next */
-              }
-            }
-            log('⚠️ [W2] Could not fetch last closed trade from any endpoint.');
-            return null;
           }
           /* ═══════════════════════════════════════════════════════════════
              WORKER 2 POSITION CHECKER & DISPATCH TRIGGER
@@ -438,7 +234,7 @@ jobs:
               return false;
             }
           }
-          async function checkWorker2Positions(targetPicks, maxWaitMs = 60000) {
+          async function checkWorker2Positions(targetPicks, maxWaitMs = 120000) {
             if (!targetPicks || targetPicks.length === 0) {
               log('ℹ️ No ideas sent to verify. Skipping Worker 2 check.');
               return true;
@@ -529,6 +325,7 @@ jobs:
             const stabHi = Math.max(...stab.map(b => b.h));
             const stabLo = Math.min(...stab.map(b => b.l));
             const compression = avg(trueRanges(stab)) / Math.max(avg(trueRanges(pre)), 1e-12);
+            // Build setup from a (hi, lo) impulse pair
             const build = (hi, lo, viaExt) => {
               if (!viaExt) {
                 if (side === 'long'  && stabLo <= lo) return null;
@@ -547,6 +344,7 @@ jobs:
                        stabRangeAtr, holdAtr, compression, retrace,
                        extremeRef: ext.ref, extDistBps: ext.distBps, extremePath: viaExt };
             };
+            // Standard reversal structure (impulse → pullback inside pre-window)
             const stdStruct = (() => {
               let hi, lo, hiI, loI;
               if (side === 'long') {
@@ -562,6 +360,7 @@ jobs:
               for (let i = loI; i < pre.length; i++) if (pre[i].h > hi) { hi = pre[i].h; hiI = i; }
               return hiI > loI ? { hi, lo } : null;
             })();
+            // 60m extreme structure (impulse leading into the 60m extreme)
             const extStruct = (() => {
               const idx = ext.win.findIndex(b => (side === 'long' ? b.l === ext.ref : b.h === ext.ref));
               if (idx <= 0) return null;
@@ -630,6 +429,7 @@ jobs:
             const atExtreme  = extDistBps <= C.bestTolBps;
             if (setup.extremePath && !atExtreme) return { reject: 'extreme_lost' };
             if (!atExtreme && (L ? entry < setup.stabLo : entry > setup.stabHi)) return { reject: 'hold_broken' };
+            // At 60m extreme → invalidation = 60m extreme (tight stop); otherwise stab range
             const stopRef = atExtreme ? ref : (L ? setup.stabLo : setup.stabHi);
             const buffer  = Math.max(0.10, C.stopAtrBuffer * setup.atrPct) / 100;
             const stop    = L ? stopRef * (1 - buffer) : stopRef * (1 + buffer);
@@ -665,168 +465,36 @@ jobs:
                      entry, stop, tp, riskPct, rewardPct, sideIncl, accelSide, roomR, f, parts, score,
                      extreme: atExtreme, extDistBps, extremeRef: ref };
           }
-          /* ───────── STATE (Gist) — B-style I/O ───────── */
-          const GIST_STATE_V   = 'ideas-v4-gist';
-          const CLOSED_KEEP    = 10;                      // B: cleanExpiredClosedTrades
-          const COOLDOWN_GC_MS = 3 * 60 * 60 * 1000;      // B: COOLDOWN_MS (GC only)
-
-          const newestClosed = arr => [...(arr || [])]
-            .sort((a, b) => (b.closed_at || 0) - (a.closed_at || 0))
-            .slice(0, CLOSED_KEEP);
-
-          const shapeState = s => ({
-            v:           GIST_STATE_V,
-            run_counter: s.run_counter || 0,
-            cooldown:    s.cooldown || {},
-            open:        Array.isArray(s.open) ? s.open : [],
-            closed:      newestClosed(s.closed),
-          });
-
+          /* ───────── STATE (Gist) ───────── */
           async function loadState() {
-            const token = GIST_TOKEN, id = GIST_ID;
-            const init  = shapeState({});
-            if (!token || !id) return { ...init, persist: null };
+            if (!GIST_TOKEN || !GIST_ID) return { cooldown: {}, open: [], closed: [], persist: false };
             try {
-              const r = await fetchT(`https://api.github.com/gists/${id}`, {
-                headers: { Authorization: `Bearer ${token}`, Accept: 'application/vnd.github+json' }
-              }, 12000);
+              const r = await fetchT(`https://api.github.com/gists/${GIST_ID}`, {
+                headers: { Authorization: `Bearer ${GIST_TOKEN}`, Accept: 'application/vnd.github+json' }
+              });
               if (!r.ok) throw new Error(`gist GET ${r.status}`);
-              const etag = r.headers.get('etag');
-              const g    = await r.json();
-              const c    = g.files?.['state.json']?.content;
-              const s    = c ? JSON.parse(c) : {};
-              return { ...shapeState(s), persist: { id, token, etag } };
+              const g = await r.json();
+              const s = JSON.parse(g.files?.['state.json']?.content || '{}');
+              return { cooldown: s.cooldown || {}, open: s.open || [], closed: s.closed || [], persist: true };
             } catch (e) {
               log('⚠️ State load failed, running without persistence:', e?.message || e);
-              return { ...init, persist: null };
+              return { cooldown: {}, open: [], closed: [], persist: false };
             }
           }
-
-          function mergeStates(remote, local) {
-            const closedMap = new Map();
-            for (const c of [...(remote.closed || []), ...(local.closed || [])]) {
-              closedMap.set(`${c.id}|${c.closed_at}`, c);
-            }
-            const allClosed = [...closedMap.values()];
-            const closedIds = new Set(allClosed.map(c => c.id));
-            const openMap   = new Map();
-            for (const o of [...(remote.open || []), ...(local.open || [])]) {
-              if (!closedIds.has(o.id)) openMap.set(o.id, o);
-            }
-            const merged = shapeState({
-              run_counter: Math.max(local.run_counter || 0, remote.run_counter || 0),
-              cooldown:    local.cooldown || {},
-              open:        [...openMap.values()],
-              closed:      allClosed,
-            });
-            log('[gha] mergeStates: remote_open', (remote.open || []).length,
-                'local_open', (local.open || []).length, 'merged_open', merged.open.length);
-            return merged;
-          }
-
-          async function saveStateCore(persist, state, retries = 2, blindFallback = true) {
-            if (!persist) { log('WARN: No persist—skipping Gist save.'); return; }
-            const gistUrl     = `https://api.github.com/gists/${persist.id}`;
-            const mkFiles     = s => ({ 'state.json': { content: JSON.stringify(s) } });
-            const wipeToEmpty = Object.keys(state).length === 1 && state.run_counter === 0;
-            const authH       = { Authorization: `Bearer ${persist.token}`, Accept: 'application/vnd.github+json', 'User-Agent': UA };
-            const patch       = (files, etag) => fetchT(gistUrl, {
-              method: 'PATCH',
-              headers: { ...authH, 'Content-Type': 'application/json', ...(etag ? { 'If-Match': etag } : {}) },
-              body: JSON.stringify({ files })
-            }, 15000);
-            const getRemote   = () => fetchT(gistUrl, { headers: authH }, 12000);
-            const remoteStateOf = async r => {
-              const g = await r.json();
-              const c = g.files?.['state.json']?.content;
-              return c ? JSON.parse(c) : {};
-            };
-
-            let toSave = wipeToEmpty ? { run_counter: 0 } : shapeState(state);
-            let etag   = persist.etag || null;
-
-            for (let attempt = 0; attempt <= retries; attempt++) {
-              log('DEBUG: saveState attempt', attempt, 'etag?', !!etag, 'open=', (toSave.open || []).length);
-              const r = await patch(mkFiles(toSave), etag);
-              if (r.ok) {
-                persist.etag = r.headers.get('etag') || persist.etag;
-                log('SUCCESS: Gist updated! Status=', r.status, 'open now=', (toSave.open || []).length);
-                return;
-              }
-              const body = (await r.text().catch(() => '')).slice(0, 300);
-              log('WARN: saveState failed status=', r.status, 'body=', body);
-              if (r.status === 429) {
-                const ra = Number(r.headers.get('retry-after') || 2);
-                log('WARN: Rate limited. Backing off', ra, 's');
-                await sleep(ra * 1000);
-                continue;
-              }
-              if (r.status === 412) {
-                if (wipeToEmpty) { log('DEBUG: 412 during wipe - skipping merge'); break; }
-                const r2 = await getRemote();
-                if (!r2.ok) { log('ERROR: Refetch for merge failed status=', r2.status); break; }
-                const remoteEtag = r2.headers.get('etag');
-                toSave = mergeStates(await remoteStateOf(r2), state);
-                etag   = remoteEtag || null;
-                await sleep(250 + Math.floor(Math.random() * 250));
-                continue;
-              }
-              break;
-            }
-
-            if (blindFallback) {
-              log('WARN: Falling back to blind PATCH (no If-Match).');
-              if (!wipeToEmpty) {
-                try {
-                  const r2 = await getRemote();
-                  if (r2.ok) {
-                    toSave = mergeStates(await remoteStateOf(r2), state);
-                    log('DEBUG: Pre-blind-patch merge successful.');
-                  } else {
-                    log('WARN: Pre-blind-patch re-fetch failed status=', r2.status, '. Will save local state.');
-                  }
-                } catch (e) {
-                  log('ERROR: Exception during pre-blind-patch re-fetch:', e?.message || String(e));
-                }
-              } else {
-                toSave = { run_counter: 0 };
-                log('DEBUG: WipeToEmpty=true → skipping pre-merge, forcing {run_counter:0}');
-              }
-              const r3 = await patch(mkFiles(toSave), null);
-              if (r3.ok) {
-                persist.etag = r3.headers.get('etag') || persist.etag;
-                log('SUCCESS: Blind Gist update ok. open=', (toSave.open || []).length);
-              } else {
-                const body = (await r3.text().catch(() => '')).slice(0, 300);
-                log('ERROR: Blind save failed status=', r3.status, 'body=', body);
-              }
-            }
-          }
-
-          // Same signature as before: saveState(st) — call sites unchanged
           async function saveState(st) {
-            try { await saveStateCore(st.persist, st); }
-            catch (e) { log('⚠️ State save failed:', e?.message || e); }
-          }
-
-          function cleanExpiredCooldowns(state) {
+            if (!GIST_TOKEN || !GIST_ID || !st.persist) return;
             const now = Date.now();
-            for (const [sym, ts] of Object.entries(state.cooldown || {})) {
-              if (now - ts >= COOLDOWN_GC_MS) delete state.cooldown[sym];
-            }
-            log(`🧹 Cleaned cooldowns: ${Object.keys(state.cooldown || {}).length} symbol`);
+            for (const k of Object.keys(st.cooldown)) if (now - st.cooldown[k] > 86400000) delete st.cooldown[k];
+            const body = { cooldown: st.cooldown, open: st.open, closed: st.closed.slice(-500) };
+            try {
+              await fetchT(`https://api.github.com/gists/${GIST_ID}`, {
+                method: 'PATCH',
+                headers: { Authorization: `Bearer ${GIST_TOKEN}`, 'Content-Type': 'application/json',
+                           Accept: 'application/vnd.github+json' },
+                body: JSON.stringify({ files: { 'state.json': { content: JSON.stringify(body) } } })
+              }, 10000);
+            } catch (e) { log('⚠️ State save failed:', e?.message || e); }
           }
-
-          function cleanExpiredClosedTrades(state) {
-            const before = state.closed.length;
-            if (before <= CLOSED_KEEP) {
-              log(`📦 Closed trades: ${before}/${CLOSED_KEEP} (no cleanup needed)`);
-              return;
-            }
-            state.closed = newestClosed(state.closed);
-            log(`🗑️  Kept ${CLOSED_KEEP} most recent closed trades, removed ${before - state.closed.length} old ones`);
-          }
-
           function stats(closed) {
             const n       = closed.length;
             const wins    = closed.filter(c => c.result === 'win').length;
@@ -853,19 +521,6 @@ jobs:
               `standard:    ${fmt(closed.filter(c => !c.extreme))}`,
             ];
           }
-          function watchSplit(closed) {
-            const fmt = arr => { const s = stats(arr); return `n${s.n} WR ${s.wr.toFixed(0)}% avgR ${s.avgR.toFixed(2)}`; };
-            const right   = closed.filter(c => c.watchVerdict === 'RIGHT');
-            const neutral = closed.filter(c => c.watchVerdict === 'NEUTRAL');
-            const wrong   = closed.filter(c => c.watchVerdict === 'WRONG');
-            const none    = closed.filter(c => !c.watchVerdict);
-            return [
-              `watch RIGHT:   ${fmt(right)}`,
-              `watch NEUTRAL: ${fmt(neutral)}`,
-              `watch WRONG:   ${fmt(wrong)}`,
-              `watch none:    ${fmt(none)}`,
-            ];
-          }
           /* ───────── RESOLVE OPEN SIGNALS ───────── */
           async function resolveOpen(st, now) {
             const stillOpen = [];
@@ -890,7 +545,6 @@ jobs:
               }
               if (out) st.closed.push({ id: sig.id, symbol: sig.symbol_full, side: sig.side,
                                         score: sig.score ?? null, extreme: sig.extreme ?? false,
-                                        watchVerdict: sig.watchVerdict ?? null,
                                         opened_at: sig.opened_at, closed_at: out.at, ...out });
               else stillOpen.push(sig);
             }
@@ -931,31 +585,14 @@ jobs:
           async function main() {
             const now = Date.now();
             log(`⚙️ Config: Hedge=${C.enableHedge} | Run_X=${C.enableRunX} | CheckLivePositions=${C.checkLivePositions} | ` +
-                `60m-Extreme window=${C.bestWindowMin}m tol=${C.bestTolBps}bps force=${C.bestForce} (min ${C.bestMinScore}) | ` +
-                `watch=${C.watchMs/1000}s top${C.watchCandidates} floor${C.bestMinScore}`);
+                `60m-Extreme window=${C.bestWindowMin}m tol=${C.bestTolBps}bps force=${C.bestForce} (min ${C.bestMinScore})`);
             const st  = await loadState();
-            // B-style run counter + wipe on run 3
-            st.run_counter = (st.run_counter || 0) + 1;
-            log(`🔄 Run ${st.run_counter}/3`);
-            if (st.run_counter >= 3) {
-              log('🗑️  RUN 3: WIPE GIST AND RESTART FRESH');
-              await saveStateCore(st.persist, { run_counter: 0 }, 2, true)
-                .catch(e => log('⚠️ State wipe save failed:', e?.message || e));
-              st.run_counter = 1;
-              st.cooldown    = {};
-              st.open        = [];
-              st.closed      = [];
-              log('♻️  State reset to fresh. Continuing with idea generation...');
-            }
-            cleanExpiredCooldowns(st);
             await resolveOpen(st, now);
-            cleanExpiredClosedTrades(st);
             const live = stats(st.closed);
             log(`📒 Live record: ${live.n} resolved | WR ${live.wr.toFixed(1)}% | ` +
                 `W ${live.wins} / L ${live.losses} / T ${live.timeouts} | avgR ${live.avgR.toFixed(2)} | open ${st.open.length}`);
-            for (const line of bucketStats(st.closed))  log(`   by score ${line}`);
-            for (const line of extremeSplit(st.closed))  log(`   ${line}`);
-            for (const line of watchSplit(st.closed))    log(`   ${line}`);
+            for (const line of bucketStats(st.closed)) log(`   by score ${line}`);
+            for (const line of extremeSplit(st.closed)) log(`   ${line}`);
             if (C.killEnabled && live.n >= C.killMinSample && live.avgR < 0) {
               log(`🧯 KILL SWITCH: negative expectancy (avgR ${live.avgR.toFixed(2)}). Not pushing.`);
               await saveState(st);
@@ -981,10 +618,11 @@ jobs:
               for (const r of res) setups.push(...r);
               await sleep(150);
             }
+            // Closest-to-60m-extreme first so the immediate fast-path triggers earliest
             setups.sort((a, b) => a.extDistBps - b.extDistBps);
             const nearExt = setups.filter(s => s.extDistBps <= C.bestTolBps).length;
             log(`📐 Pass 1: ${setups.length} structures | at 60m extreme (≤${C.bestTolBps}bps): ${nearExt}`);
-            /* ── Pass 2: tape + score ── */
+            /* ── Pass 2: tape + score (with immediate extreme fast-path) ── */
             const tapeCache = new Map();
             const getTape   = sym => {
               if (!tapeCache.has(sym)) tapeCache.set(sym, tapeFlow(sym, Date.now()));
@@ -1024,37 +662,7 @@ jobs:
             for (const r of scoredAll) { const k = bucketLabel(r.score); hist[k] = (hist[k] || 0) + 1; }
             log(`🔎 Hard rejects: ${JSON.stringify(rejects)}`);
             log(`📊 Scored ${scoredAll.length} | distribution: ${JSON.stringify(hist)}`);
-            /* ── Pass 2.5: 2-minute live tape watch ── */
-            const watchPool = [...scoredAll]
-              .filter(r => r.score >= C.bestMinScore)
-              .sort((a, b) => b.score - a.score)
-              .slice(0, C.watchCandidates);
-            if (watchPool.length > 0) {
-              log(`\n🔭 Pass 2.5 — live tape watch: ${watchPool.length} coin(s) for ${C.watchMs / 1000}s`);
-              log(`   ${watchPool.map(r => `${r.symbol} ${r.side.toUpperCase()} (${r.score.toFixed(1)})`).join(', ')}`);
-              const watchMap = await watchLiveTape(watchPool);
-              log('📋 Watch results:');
-              for (const r of scoredAll) {
-                const wr = watchMap.get(`${r.symbol}:${r.side}`);
-                if (!wr) continue;
-                const scoreBefore = r.score;
-                r.score        += wr.adjustment;
-                r.watchVerdict  = wr.verdict;
-                r.watchAdj      = wr.adjustment;
-                r.watchDropped  = wr.dropped;
-                r.watchReason   = wr.reason;
-                r.watchDetail   = wr.detail ?? null;
-                const adjStr  = `${wr.adjustment >= 0 ? '+' : ''}${wr.adjustment.toFixed(1)}`;
-                const dropStr = wr.dropped ? ` → DROPPED (${wr.reason})` : '';
-                log(`   ${r.symbol} ${r.side.toUpperCase()} | ` +
-                    `${scoreBefore.toFixed(1)} → ${r.score.toFixed(1)} (${adjStr}) | ` +
-                    `${wr.verdict}${dropStr}`);
-              }
-              log('');
-            } else {
-              log('🔭 Pass 2.5: no candidates reached the watch floor — skipping live tape watch.');
-            }
-            /* ── Rank by best side score (post-watch) ── */
+            /* ── Rank by best side score ── */
             const bestPerSym = [...scoredPerSym.values()]
               .map(b => b.long && b.short
                 ? (b.long.score >= b.short.score ? b.long : b.short)
@@ -1063,74 +671,31 @@ jobs:
               .sort((a, b) => b.score - a.score);
             log(`🏆 Top candidates (threshold ${C.minScore}, extreme floor ${C.bestMinScore}):`);
             bestPerSym.slice(0, 10).forEach((r, i) => log(
-              `  ${i+1}. ${r.symbol} ${r.side.toUpperCase()}` +
-              `${r.extreme ? ' ⚡EXTREME' : ''}` +
-              `${r.watchVerdict ? ` 👁${r.watchVerdict}` : ''}` +
-              `${r.watchDropped ? ' ❌DROPPED' : ''} | ` +
-              `score ${r.score.toFixed(1)}${r.watchAdj != null ? ` (watch ${r.watchAdj >= 0 ? '+' : ''}${r.watchAdj})` : ''} | ` +
+              `  ${i+1}. ${r.symbol} ${r.side.toUpperCase()}${r.extreme ? ' ⚡EXTREME' : ''} | score ${r.score.toFixed(1)} | ` +
               `dist60m ${r.extDistBps.toFixed(1)}bps | tilt ${r.sideIncl.toFixed(1)}% | accel ${r.accelSide.toFixed(2)} | ` +
               `impulse ${r.setup.impulseAtr.toFixed(1)} ATR | hold ${r.setup.holdAtr.toFixed(2)} ATR | ` +
               `room ${r.roomR.toFixed(1)}R | risk ${r.riskPct.toFixed(2)}%`));
             const qualified = bestPerSym
-              .filter(r =>
-                !r.watchDropped &&
-                (r.score >= C.minScore || (C.bestForce && r.extreme && r.score >= C.bestMinScore)))
+              .filter(r => r.score >= C.minScore || (C.bestForce && r.extreme && r.score >= C.bestMinScore))
               .sort((a, b) => (Number(b.extreme) - Number(a.extreme)) || (b.score - a.score));
-            const slots = Math.max(0, Math.min(TOP_N, C.maxOpen - st.open.length));
+            const slots     = Math.max(0, Math.min(TOP_N, C.maxOpen - st.open.length));
             if (slots === 0) {
               log(`⏸ Max open signals reached (${st.open.length}). Not re-dispatching.`);
               await saveState(st);
               return 'busy';
             }
             if (qualified.length === 0) {
-              log(`🛑 No setup ≥ ${C.minScore} (or extreme ≥ ${C.bestMinScore}) after watch filter. ` +
-                  `Best: ${bestPerSym[0] ? bestPerSym[0].score.toFixed(1) : 'n/a'}`);
+              log(`🛑 No setup ≥ ${C.minScore} (or extreme ≥ ${C.bestMinScore}). Best: ${bestPerSym[0] ? bestPerSym[0].score.toFixed(1) : 'n/a'}`);
               await saveState(st);
               return 'none';
             }
-            /* ════════════════════════════════════════════════════════════
-               LAST STAGE — Worker 2 last-trade gate
-               ─────────────────────────────────────────────────────────
-               • Fetch the most-recent closed trade from Worker 2.
-               • WIN  → take top-ranked qualified picks as normal.
-               • LOSS → Fisher-Yates random draw from the qualified pool
-                        (no side flip — ~50/50 long/short, unbiased).
-               • NULL/unknown → keep top-ranked (safe default).
-            ════════════════════════════════════════════════════════════ */
-            log('\n🔎 [W2] Fetching last closed trade to decide selection mode...');
-            const w2Last     = await fetchWorker2LastClosedTrade();
-            const w2RandPick = w2Last?.result === 'loss';
-            if (w2RandPick) {
-              log(`🎲 [W2] Last trade = LOSS → random pick from qualified pool (sides unbiased).`);
-            } else if (w2Last?.result === 'win') {
-              log(`✅ [W2] Last trade = WIN  → keeping top-ranked picks.`);
-            } else {
-              log(`⚠️ [W2] Last trade result unclear (${w2Last?.result ?? 'no data'}) → keeping top-ranked picks.`);
-            }
-            /* ── Select base picks: top-ranked on WIN, random on LOSS ── */
-            const selectedBase = (() => {
-              if (!w2RandPick) {
-                /* WIN / unknown — normal top-N */
-                return qualified.slice(0, slots).map(r => ({ ...r, w2Reversed: false }));
-              }
-              /* LOSS — Fisher-Yates shuffle, draw `slots` without replacement */
-              const pool   = [...qualified];
-              const picked = [];
-              while (picked.length < slots && pool.length > 0) {
-                const idx = Math.floor(Math.random() * pool.length);
-                picked.push(pool.splice(idx, 1)[0]);
-              }
-              const longCount  = picked.filter(r => r.side === 'long').length;
-              const shortCount = picked.filter(r => r.side === 'short').length;
-              log(`🎲 [W2] Random pick (${picked.length}): ` +
-                  picked.map(r => `${r.symbol} ${r.side.toUpperCase()} (${r.score.toFixed(1)})`).join(', '));
-              log(`🎲 [W2] Direction split: ${longCount} LONG / ${shortCount} SHORT`);
-              return picked.map(r => ({ ...r, w2Reversed: true }));
-            })();
             /* ── Build Ideas: One-sided vs Hedge (Configurable) ── */
-            const finalPicks = [];
+            const selectedBase = qualified.slice(0, slots);
+            const finalPicks   = [];
             for (const primary of selectedBase) {
+              // Primary side
               finalPicks.push({ ...primary, flipped: false });
+              // If Hedge enabled, also push opposite side
               if (C.enableHedge) {
                 const sym     = primary.symbol;
                 const bucket  = scoredPerSym.get(sym);
@@ -1139,6 +704,7 @@ jobs:
                 if (opp) {
                   finalPicks.push({ ...opp, flipped: false });
                 } else {
+                  // Mirror flip (opposite side is not 60m-extreme by construction)
                   const buffer   = Math.max(0.10, C.stopAtrBuffer * primary.setup.atrPct) / 100;
                   const entry    = primary.entry;
                   const flipStop = oppSide === 'long' ? entry * (1 - buffer) : entry * (1 + buffer);
@@ -1147,18 +713,14 @@ jobs:
                     : entry * (1 - (primary.rewardPct / 100));
                   finalPicks.push({
                     ...primary,
-                    side:         oppSide,
-                    stop:         flipStop,
-                    tp:           flipTp,
-                    sideIncl:     100 - primary.sideIncl,
-                    accelSide:    -primary.accelSide,
-                    extreme:      false,
-                    extDistBps:   null,
-                    flipped:      true,
-                    watchVerdict: primary.watchVerdict ? `FLIP:${primary.watchVerdict}` : null,
-                    watchAdj:     null,
-                    watchDropped: false,
-                    watchDetail:  null,
+                    side:        oppSide,
+                    stop:        flipStop,
+                    tp:          flipTp,
+                    sideIncl:    100 - primary.sideIncl,
+                    accelSide:   -primary.accelSide,
+                    extreme:     false,
+                    extDistBps:  null,
+                    flipped:     true,
                   });
                 }
               }
@@ -1197,16 +759,8 @@ jobs:
                                  : (C.enableHedge ? 'reversal_accumulation_hedge' : 'reversal_accumulation'),
                 calib_key:       `side:${r.side}|strategy:reversal_tilt_scored`,
                 flipped:         r.flipped || false,
-                /* ── W2 random-pick fields ── */
-                w2_random_pick:  r.w2Reversed ?? false,
-                w2_last_result:  w2Last?.result ?? null,
                 best_entry_extreme: !!r.extreme,
                 extreme_dist_bps:   dist,
-                /* ── watch fields ── */
-                watch_verdict:   r.watchVerdict  ?? null,
-                watch_adj:       r.watchAdj      ?? null,
-                watch_dropped:   r.watchDropped  ?? false,
-                watch_detail:    r.watchDetail   ?? null,
                 score_breakdown: r.parts
                   ? Object.fromEntries(Object.entries(r.parts).map(([k, v]) => [k, +v.toFixed(2)]))
                   : {},
@@ -1234,13 +788,7 @@ jobs:
                   `Hold: ${(r.setup?.holdAtr ?? 0).toFixed(2)} ATR, range ${(r.setup?.stabRangeAtr ?? 0).toFixed(2)} ATR, compression ${(r.setup?.compression ?? 0).toFixed(2)}`,
                   `Tape: ${(r.sideIncl ?? 0).toFixed(1)}% ${r.side === 'long' ? 'buy' : 'sell'} incline, accel ${(r.accelSide ?? 0).toFixed(2)}`,
                   `${C.bestWindowMin}m ${r.side === 'long' ? 'low' : 'high'} ${r.extreme ? `AT extreme (${dist} bps)` : `not at extreme (${dist ?? 'n/a'} bps)`}`,
-                  `Score ${r.score.toFixed(1)} | room ${(r.roomR ?? 0).toFixed(1)}R | risk ${r.riskPct.toFixed(2)}% | ${C.rrTarget}R target${r.flipped ? ' [HEDGE-FLIP]' : ''}${r.w2Reversed ? ' [W2-RANDOM]' : ''}`,
-                  r.watchVerdict
-                    ? `Watch ${r.watchVerdict} (adj ${r.watchAdj >= 0 ? '+' : ''}${r.watchAdj ?? 0})`
-                    : 'Watch: not observed',
-                  w2Last?.result
-                    ? `W2 last trade: ${w2Last.result.toUpperCase()}${r.w2Reversed ? ' → random pick' : ' → top-ranked pick'}`
-                    : 'W2 last trade: unknown',
+                  `Score ${r.score.toFixed(1)} | room ${(r.roomR ?? 0).toFixed(1)}R | risk ${r.riskPct.toFixed(2)}% | ${C.rrTarget}R target${r.flipped ? ' [HEDGE-FLIP]' : ''}`,
                 ],
               };
             });
@@ -1261,53 +809,14 @@ jobs:
                   force_qualify:  C.bestForce,
                   min_score:      C.bestMinScore,
                 },
-                watch: {
-                  window_sec:     C.watchMs / 1000,
-                  candidates:     C.watchCandidates,
-                  min_trades:     C.watchMinTrades,
-                  auto_fail_r:    C.watchAutoFailR,
-                  max_run_r:      C.watchMaxRunR,
-                  adj_max:        C.watchAdjMax,
-                },
-                w2_last_trade: {
-                  result:       w2Last?.result  ?? null,
-                  side:         w2Last?.side    ?? null,
-                  random_pick:  w2RandPick,
-                },
                 live_record:      { n: live.n, wr_pct: +live.wr.toFixed(1), avg_r: +live.avgR.toFixed(2) },
                 ideas_count:      ideas.length,
               },
               top_n: ideas.length,
               ideas,
             };
-            /* ── State update BEFORE push (B behavior) ── */
-            for (const idea of ideas) {
-              st.open.push({
-                id:           crypto.randomUUID(),
-                symbol_full:  idea.symbol_full,
-                side:         idea.side,
-                entry:        idea.entry_mid,
-                stop:         idea.sl_abs,
-                tp:           idea.tp_abs,
-                score:        idea.confidence,
-                extreme:      idea.best_entry_extreme,
-                watchVerdict: idea.watch_verdict   ?? null,
-                w2RandomPick: idea.w2_random_pick  ?? false,
-                opened_at:    ts,
-                expires_at:   ts + C.ttlMin * 60000
-              });
-              st.cooldown[idea.symbol_full] = ts;
-            }
-            await saveState(st);
-            log(`📤 Pushing ${ideas.length} ideas (${selectedBase.length} symbol(s), hedge=${C.enableHedge}, w2RandPick=${w2RandPick}):`);
-            log(`   ${ideas.map(i =>
-              `${i.symbol} ${i.side.toUpperCase()}` +
-              `${i.flipped ? '↔' : ''}` +
-              `${i.w2_random_pick ? '🎲' : ''}` +
-              `${i.best_entry_extreme ? '⚡' : ''}` +
-              `${i.watch_verdict ? ` 👁${i.watch_verdict}` : ''}` +
-              ` (${i.confidence})`
-            ).join(', ')}`);
+            log(`📤 Pushing ${ideas.length} ideas (${selectedBase.length} symbol(s), hedge=${C.enableHedge}):`);
+            log(`   ${ideas.map(i => `${i.symbol} ${i.side.toUpperCase()}${i.flipped ? '↔' : ''}${i.best_entry_extreme ? '⚡' : ''} (${i.confidence})`).join(', ')}`);
             const resp = await fetchT(PUSH_URL, {
               method: 'POST',
               headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${PUSH_TOKEN}` },
@@ -1315,7 +824,7 @@ jobs:
             }, 12000);
             const txt = await resp.text().catch(() => '');
             log('✅ Push response:', resp.status, txt.slice(0, 300));
-            if (!resp.ok) return 'push_failed';
+            if (!resp.ok) { await saveState(st); return 'push_failed'; }
             if (PUSH_URL_V2) {
               await fetchT(PUSH_URL_V2, {
                 method: 'POST',
@@ -1323,6 +832,23 @@ jobs:
                 body: JSON.stringify(payload)
               }, 12000).catch(() => {});
             }
+            /* ── Update state ── */
+            for (const idea of ideas) {
+              st.open.push({
+                id:          crypto.randomUUID(),
+                symbol_full: idea.symbol_full,
+                side:        idea.side,
+                entry:       idea.entry_mid,
+                stop:        idea.sl_abs,
+                tp:          idea.tp_abs,
+                score:       idea.confidence,
+                extreme:     idea.best_entry_extreme,
+                opened_at:   ts,
+                expires_at:  ts + C.ttlMin * 60000
+              });
+              st.cooldown[idea.symbol_full] = ts;
+            }
+            await saveState(st);
             /* ── Configurable Live Position Check (Worker 2) ── */
             if (C.checkLivePositions) {
               log(`⏳ Starting live position check on Worker 2 (${C.checkPositionsWaitMs / 1000}s window)...`);
